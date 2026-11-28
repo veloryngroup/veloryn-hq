@@ -1,8 +1,12 @@
 /**
  * Veloryn Group - Automated D1 Backup Export and Restoration Verification
  */
-const fs = require('fs');
-const path = require('path');
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 console.log('Running Veloryn Group D1 backup export and restore drill...');
 

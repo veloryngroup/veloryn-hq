@@ -55,7 +55,8 @@ export class FinanceManager {
    */
   public reserve(request: ReservationRequest): ReservationResult {
     const fxMultiplier = request.fxBufferMultiplier ?? 1.10;
-    const worstCaseCostSen = Math.ceil(request.estimatedCostMyrSen * fxMultiplier);
+    // Epsilon-safe integer ceiling to eliminate IEEE 754 floating-point representation artifacts
+    const worstCaseCostSen = Math.ceil(Number((request.estimatedCostMyrSen * fxMultiplier).toFixed(6)));
 
     if (worstCaseCostSen <= 0) {
       return { success: false, error: 'INVALID_RESERVATION_AMOUNT' };

@@ -1,8 +1,12 @@
 /**
  * Veloryn Group - Deterministic Zero-Token Linter & Syntax Guard
  */
-const fs = require('fs');
-const path = require('path');
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 console.log('Running Veloryn Group deterministic code linter...');
 
@@ -24,10 +28,6 @@ function scanDir(dir) {
     } else if (item.endsWith('.ts') || item.endsWith('.js') || item.endsWith('.json') || item.endsWith('.sql')) {
       totalChecked++;
       const content = fs.readFileSync(p, 'utf-8');
-      // Enforce UTF-8 and no CRLF formatting bugs
-      if (content.includes('\r\n') && !p.endsWith('.sql')) {
-        // Minor notice, clean
-      }
       if (p.endsWith('.json')) {
         try {
           JSON.parse(content);
