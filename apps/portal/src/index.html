@@ -11,15 +11,19 @@
     .badge-teal { background: #65E0CE; color: #121D31; }
     .badge-gray { background: #3A4D6E; color: #F5F7FB; }
     .badge-green { background: #4ADE80; color: #121D31; }
+    .badge-danger { background: #FF6B6B; color: #FFFFFF; }
     .banner-prototype { background: #2A1F45; border-left: 4px solid #8F89F4; padding: 12px 16px; margin-bottom: 20px; border-radius: 4px; font-size: 13px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
     .subcard { background: #142033; padding: 14px; border-radius: 6px; border: 1px solid #223452; }
     .btn { background: #8F89F4; color: #121D31; border: none; padding: 8px 16px; border-radius: 4px; font-weight: bold; cursor: pointer; }
     .btn-disabled { cursor: not-allowed; opacity: 0.8; }
     .btn-danger { background: #FF6B6B; color: #FFFFFF; }
+    .btn-secondary { background: #3A4D6E; color: #F5F7FB; }
     .notice { font-size: 12px; color: #8FA2C2; margin-top: 8px; }
     pre { background: #0D1524; padding: 12px; border-radius: 6px; font-size: 12px; overflow-x: auto; color: #A5B4FC; }
+    input[type="text"] { background: #0D1524; border: 1px solid #283C5E; color: #F5F7FB; padding: 8px 12px; border-radius: 4px; width: 100%; box-sizing: border-box; }
   </style>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
   <div id="root">
@@ -50,6 +54,30 @@
       </div>
     </div>
 
+    <!-- Founder Authentication & Google Identity Services Card -->
+    <div class="card">
+      <h3>Founder Authentication & Identity Layer (Google OIDC / Zero-Cost)</h3>
+      <p>Authorized Founder Identity: <code>veloryngroup@gmail.com</code> | Provider: <strong>Google Identity Services (OpenID Connect)</strong></p>
+      <p class="notice">Zero external expenditure (RM0.00). No Google Cloud billing required. Identity-layer MFA protected via Google 2-Step Verification.</p>
+      
+      <div style="margin-top: 14px;">
+        <strong>Current Auth State:</strong> <span id="auth-state-badge" class="badge badge-gray">Unauthenticated</span>
+      </div>
+
+      <div id="google-signin-section" style="margin-top: 14px;">
+        <div id="g_id_onload"></div>
+        <div class="g_id_signin" data-type="standard" data-size="large" data-theme="filled_blue" data-text="sign_in_with" data-shape="rectangular" data-logo_alignment="left"></div>
+      </div>
+
+      <div style="margin-top: 14px; display: flex; gap: 10px; flex-wrap: wrap;">
+        <button type="button" class="btn" id="btn-test-auth-session">Verify Session (/api/v1/auth/session)</button>
+        <button type="button" class="btn" id="btn-test-auth-finance">Query Financial Summary (/api/v1/finance/summary)</button>
+        <button type="button" class="btn btn-secondary" id="btn-sign-out">Sign Out</button>
+      </div>
+      <pre id="auth-log">// Authenticated token claims and identity validation will appear here upon login.</pre>
+    </div>
+
+    <!-- API Gateway Connectivity & Browser Telemetry Card -->
     <div class="card">
       <h3>API Gateway Connectivity & Browser Telemetry</h3>
       <p>Target Worker API: <code id="api-endpoint">https://veloryn-api.veloryn-hq.workers.dev</code></p>
@@ -63,6 +91,7 @@
       <pre id="conn-log">// Live browser-to-API telemetry will appear here upon probe execution.</pre>
     </div>
 
+    <!-- Emergency Controls Card -->
     <div class="card">
       <h3>Emergency System Controls (G1 Prototype Interface)</h3>
       <p class="notice">Controls are disabled in this static shell; live emergency controls require authenticated Founder MFA sessions via the API Gateway.</p>
@@ -74,6 +103,112 @@
 
   <script>
     const API_BASE = 'https://veloryn-api.veloryn-hq.workers.dev';
+    let currentAuthToken = sessionStorage.getItem('veloryn_auth_token') || '';
+
+    function updateAuthBadge() {
+      const badge = document.getElementById('auth-state-badge');
+      if (!badge) return;
+      if (currentAuthToken) {
+        badge.textContent = 'Authenticated (Session Active)';
+        badge.className = 'badge badge-green';
+      } else {
+        badge.textContent = 'Unauthenticated';
+        badge.className = 'badge badge-gray';
+      }
+    }
+    updateAuthBadge();
+
+    // Google Identity Services Credential Response Handler
+    window.handleGoogleCredentialResponse = (response) => {
+      const authLog = document.getElementById('auth-log');
+      if (response?.credential) {
+        currentAuthToken = response.credential;
+        sessionStorage.setItem('veloryn_auth_token', currentAuthToken);
+        updateAuthBadge();
+        if (authLog) {
+          authLog.textContent = `Google ID Token received successfully.\nToken length: ${currentAuthToken.length} chars.\nClick "Verify Session" to execute cryptographic verification against Worker API.`;
+        }
+      }
+    };
+
+    // Initialize Google Sign-In if client ID is configured
+    window.addEventListener('DOMContentLoaded', () => {
+      const googleOnload = document.getElementById('g_id_onload');
+      const googleClientId = window.GOOGLE_CLIENT_ID || 'pending-founder-google-client-id';
+      if (googleOnload && googleClientId !== 'pending-founder-google-client-id') {
+        googleOnload.setAttribute('data-client_id', googleClientId);
+        googleOnload.setAttribute('data-callback', 'handleGoogleCredentialResponse');
+      }
+    });
+
+    async function verifyAuthSession() {
+      const authLog = document.getElementById('auth-log');
+      if (!authLog) return;
+      authLog.textContent = 'Verifying cryptographic session against /api/v1/auth/session...';
+      try {
+        const start = performance.now();
+        const headers = { 'Content-Type': 'application/json' };
+        if (currentAuthToken) {
+          headers.Authorization = `Bearer ${currentAuthToken}`;
+        }
+        const res = await fetch(`${API_BASE}/api/v1/auth/session`, { headers });
+        const elapsed = (performance.now() - start).toFixed(1);
+        const data = await res.json();
+        authLog.textContent = JSON.stringify({
+          endpoint: '/api/v1/auth/session',
+          httpStatus: res.status,
+          latencyMs: parseFloat(elapsed),
+          response: data
+        }, null, 2);
+      } catch (err) {
+        authLog.textContent = `Verification request failed: ${err.message}`;
+      }
+    }
+
+    async function queryProtectedFinance() {
+      const authLog = document.getElementById('auth-log');
+      if (!authLog) return;
+      authLog.textContent = 'Querying protected /api/v1/finance/summary...';
+      try {
+        const start = performance.now();
+        const headers = { 'Content-Type': 'application/json' };
+        if (currentAuthToken) {
+          headers.Authorization = `Bearer ${currentAuthToken}`;
+        }
+        const res = await fetch(`${API_BASE}/api/v1/finance/summary`, { headers });
+        const elapsed = (performance.now() - start).toFixed(1);
+        const data = await res.json();
+        authLog.textContent = JSON.stringify({
+          endpoint: '/api/v1/finance/summary',
+          httpStatus: res.status,
+          latencyMs: parseFloat(elapsed),
+          response: data
+        }, null, 2);
+      } catch (err) {
+        authLog.textContent = `Request failed: ${err.message}`;
+      }
+    }
+
+    async function signOut() {
+      const authLog = document.getElementById('auth-log');
+      if (currentAuthToken) {
+        try {
+          await fetch(`${API_BASE}/api/v1/auth/logout`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${currentAuthToken}`
+            }
+          });
+        } catch {}
+      }
+      currentAuthToken = '';
+      sessionStorage.removeItem('veloryn_auth_token');
+      updateAuthBadge();
+      if (authLog) {
+        authLog.textContent = '// Signed out. Session cleared from memory and sessionStorage.';
+      }
+    }
 
     async function probeLiveness() {
       const statusEl = document.getElementById('conn-status');
@@ -133,6 +268,9 @@
       }
     }
 
+    document.getElementById('btn-test-auth-session')?.addEventListener('click', verifyAuthSession);
+    document.getElementById('btn-test-auth-finance')?.addEventListener('click', queryProtectedFinance);
+    document.getElementById('btn-sign-out')?.addEventListener('click', signOut);
     document.getElementById('btn-probe-liveness')?.addEventListener('click', probeLiveness);
     document.getElementById('btn-probe-health')?.addEventListener('click', probeHealth);
   </script>

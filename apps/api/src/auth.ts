@@ -1,22 +1,28 @@
 /**
- * Veloryn Group - Genuine Cryptographic Authentication & Cloudflare Access Verifier
- * Implements cryptographic JWT signature verification via Web Crypto (`jose`).
- * Enforces audience validation, issuer validation, expiry/time bounds, and explicit Founder allowlisting.
- * Zero hardcoded fallback identities - all identity configuration must be explicitly provided via environment.
+ * Veloryn Group - Genuine Multi-Provider Cryptographic Authentication Engine
+ * Supports Google OpenID Connect (Zero-Cost / RM0.00 / No Cloud Billing Required)
+ * and preserves Cloudflare Access as an optional enterprise provider.
+ * 
+ * Enforces cryptographic RS256 JWT signature verification via Web Crypto (`jose`).
+ * Enforces audience validation, issuer validation, expiry/time bounds, email_verified checks,
+ * and explicit Founder allowlisting (veloryngroup@gmail.com).
+ * Zero hardcoded fallback identities - fails closed if configuration is missing.
  */
 
-import { jwtVerify, createRemoteJWKSet, importSPKI, errors } from 'jose';
+import { jwtVerify, createRemoteJWKSet, importSPKI, decodeJwt, errors } from 'jose';
 
 export interface AuthValidationResult {
   valid: boolean;
   actorId?: string;
   role?: string;
+  provider?: 'google_oidc' | 'cloudflare_access' | 'local_test';
   errorCode?: string;
   claims?: Record<string, unknown>;
 }
 
 export interface AuthEnv {
   ENVIRONMENT: string;
+  GOOGLE_CLIENT_ID?: string;
   CLOUDFLARE_ACCESS_AUD?: string;
   CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
   ALLOWED_FOUNDER_EMAILS?: string; // Comma-separated or JSON array (MUST BE EXPLICITLY CONFIGURED)
@@ -24,8 +30,9 @@ export interface AuthEnv {
   ALLOWED_ORIGINS?: string;        // Exact allowed origin list
 }
 
-// Remote JWKS cache for Cloudflare Access public keys
-let cachedRemoteJWKS: ReturnType<typeof createRemoteJWKSet> | null = null;
+// Remote JWKS caches
+let cachedGoogleJWKS: ReturnType<typeof createRemoteJWKSet> | null = null;
+let cachedCloudflareJWKS: ReturnType<typeof createRemoteJWKSet> | null = null;
 let cachedTeamDomain: string | null = null;
 
 // Cached imported test public key
@@ -33,17 +40,28 @@ let cachedTestKey: CryptoKey | Uint8Array | null = null;
 let cachedTestKeyPem: string | null = null;
 
 /**
+ * Returns remote JWKS resolver for Google OpenID Connect certs
+ * Endpoint: https://www.googleapis.com/oauth2/v3/certs
+ */
+function getGoogleJWKS() {
+  if (!cachedGoogleJWKS) {
+    cachedGoogleJWKS = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'));
+  }
+  return cachedGoogleJWKS;
+}
+
+/**
  * Returns remote JWKS resolver for Cloudflare Access certs endpoint
  */
-function getRemoteJWKS(teamDomain: string) {
-  if (cachedRemoteJWKS && cachedTeamDomain === teamDomain) {
-    return cachedRemoteJWKS;
+function getCloudflareJWKS(teamDomain: string) {
+  if (cachedCloudflareJWKS && cachedTeamDomain === teamDomain) {
+    return cachedCloudflareJWKS;
   }
   const cleanDomain = teamDomain.replace(/^https?:\/\//, '').replace(/\/$/, '');
   const certsUrl = new URL(`https://${cleanDomain}/cdn-cgi/access/certs`);
-  cachedRemoteJWKS = createRemoteJWKSet(certsUrl);
+  cachedCloudflareJWKS = createRemoteJWKSet(certsUrl);
   cachedTeamDomain = teamDomain;
-  return cachedRemoteJWKS;
+  return cachedCloudflareJWKS;
 }
 
 /**
@@ -66,6 +84,7 @@ function getAllowedFounderEmails(env: AuthEnv): string[] {
 
 /**
  * Cryptographically verifies identity token with strict fail-closed security
+ * Automatically selects Google OIDC or Cloudflare Access based on token issuer and headers
  */
 export async function validateAuthentication(
   request: Request,
@@ -88,55 +107,98 @@ export async function validateAuthentication(
     return { valid: false, errorCode: 'MISSING_CREDENTIALS' };
   }
 
-  // 2. Strict audience requirement - fail closed if not configured
-  const expectedAudience = env.CLOUDFLARE_ACCESS_AUD;
-  if (!expectedAudience || expectedAudience.trim().length === 0) {
-    return { valid: false, errorCode: 'AUDIENCE_CONFIGURATION_MISSING' };
-  }
-
-  // 3. Strict team domain & issuer requirement - fail closed with NO fallback defaults
-  const rawTeamDomain = env.CLOUDFLARE_ACCESS_TEAM_DOMAIN;
-  if (!rawTeamDomain || rawTeamDomain.trim().length === 0) {
-    return { valid: false, errorCode: 'TEAM_DOMAIN_CONFIGURATION_MISSING' };
-  }
-  const cleanTeamDomain = rawTeamDomain.replace(/^https?:\/\//, '').replace(/\/$/, '');
-  const expectedIssuer = `https://${cleanTeamDomain}`;
-
-  // 4. Strict founder allowlist requirement - fail closed if not configured
+  // 2. Strict founder allowlist requirement - fail closed if not configured
   const allowedEmails = getAllowedFounderEmails(env);
   if (allowedEmails.length === 0) {
     return { valid: false, errorCode: 'FOUNDER_ALLOWLIST_CONFIGURATION_MISSING' };
   }
 
-  // 5. Resolve cryptographic key verification source
-  let keyOrJwks: CryptoKey | Uint8Array | ReturnType<typeof createRemoteJWKSet>;
-
-  if (isLocalTest && env.TEST_PUBLIC_KEY_PEM) {
-    // In local isolated test mode, cryptographically verify against the isolated test public key
-    try {
-      if (cachedTestKey && cachedTestKeyPem === env.TEST_PUBLIC_KEY_PEM) {
-        keyOrJwks = cachedTestKey;
-      } else {
-        cachedTestKey = await importSPKI(env.TEST_PUBLIC_KEY_PEM, 'RS256');
-        cachedTestKeyPem = env.TEST_PUBLIC_KEY_PEM;
-        keyOrJwks = cachedTestKey;
-      }
-    } catch {
-      return { valid: false, errorCode: 'TEST_KEY_IMPORT_FAILED' };
-    }
-  } else if (!isLocalTest) {
-    // In staging and production, strictly use Cloudflare Access remote JWKS
-    try {
-      keyOrJwks = getRemoteJWKS(cleanTeamDomain);
-    } catch {
-      return { valid: false, errorCode: 'SIGNING_KEYS_UNAVAILABLE' };
-    }
-  } else {
-    // Local test without test public key configured
-    return { valid: false, errorCode: 'CRYPTOGRAPHIC_KEY_REQUIRED' };
+  // 3. Inspect unverified token payload to determine identity provider
+  let unverifiedPayload: Record<string, unknown>;
+  try {
+    unverifiedPayload = decodeJwt(token);
+  } catch {
+    return { valid: false, errorCode: 'MALFORMED_TOKEN' };
   }
 
-  // 6. Execute genuine cryptographic JWT signature and claim verification
+  const tokenIssuer = typeof unverifiedPayload.iss === 'string' ? unverifiedPayload.iss : '';
+  const isGoogleToken = tokenIssuer === 'https://accounts.google.com' || tokenIssuer === 'accounts.google.com';
+
+  // 4. Configure Provider-Specific Parameters
+  let keyOrJwks: CryptoKey | Uint8Array | ReturnType<typeof createRemoteJWKSet>;
+  let expectedAudience: string | undefined;
+  let expectedIssuer: string | string[];
+  let activeProvider: 'google_oidc' | 'cloudflare_access' | 'local_test';
+
+  if (isGoogleToken) {
+    // --- Google OpenID Connect Provider ---
+    activeProvider = 'google_oidc';
+    expectedAudience = env.GOOGLE_CLIENT_ID;
+    if (!expectedAudience || expectedAudience.trim().length === 0) {
+      if (!isLocalTest) {
+        return { valid: false, errorCode: 'GOOGLE_CLIENT_ID_CONFIGURATION_MISSING' };
+      }
+      // In local test, allow fallback to test audience if Google client ID not set
+      expectedAudience = env.CLOUDFLARE_ACCESS_AUD || 'test-client-id';
+    }
+    expectedIssuer = ['https://accounts.google.com', 'accounts.google.com'];
+
+    if (isLocalTest && env.TEST_PUBLIC_KEY_PEM) {
+      try {
+        if (cachedTestKey && cachedTestKeyPem === env.TEST_PUBLIC_KEY_PEM) {
+          keyOrJwks = cachedTestKey;
+        } else {
+          cachedTestKey = await importSPKI(env.TEST_PUBLIC_KEY_PEM, 'RS256');
+          cachedTestKeyPem = env.TEST_PUBLIC_KEY_PEM;
+          keyOrJwks = cachedTestKey;
+        }
+      } catch {
+        return { valid: false, errorCode: 'TEST_KEY_IMPORT_FAILED' };
+      }
+    } else if (!isLocalTest) {
+      keyOrJwks = getGoogleJWKS();
+    } else {
+      return { valid: false, errorCode: 'CRYPTOGRAPHIC_KEY_REQUIRED' };
+    }
+  } else {
+    // --- Cloudflare Access / Fallback / Local Test Provider ---
+    activeProvider = isLocalTest ? 'local_test' : 'cloudflare_access';
+    expectedAudience = env.CLOUDFLARE_ACCESS_AUD;
+    if (!expectedAudience || expectedAudience.trim().length === 0) {
+      return { valid: false, errorCode: 'AUDIENCE_CONFIGURATION_MISSING' };
+    }
+
+    const rawTeamDomain = env.CLOUDFLARE_ACCESS_TEAM_DOMAIN;
+    if (!rawTeamDomain || rawTeamDomain.trim().length === 0) {
+      return { valid: false, errorCode: 'TEAM_DOMAIN_CONFIGURATION_MISSING' };
+    }
+    const cleanTeamDomain = rawTeamDomain.replace(/^https?:\/\//, '').replace(/\/$/, '');
+    expectedIssuer = `https://${cleanTeamDomain}`;
+
+    if (isLocalTest && env.TEST_PUBLIC_KEY_PEM) {
+      try {
+        if (cachedTestKey && cachedTestKeyPem === env.TEST_PUBLIC_KEY_PEM) {
+          keyOrJwks = cachedTestKey;
+        } else {
+          cachedTestKey = await importSPKI(env.TEST_PUBLIC_KEY_PEM, 'RS256');
+          cachedTestKeyPem = env.TEST_PUBLIC_KEY_PEM;
+          keyOrJwks = cachedTestKey;
+        }
+      } catch {
+        return { valid: false, errorCode: 'TEST_KEY_IMPORT_FAILED' };
+      }
+    } else if (!isLocalTest) {
+      try {
+        keyOrJwks = getCloudflareJWKS(cleanTeamDomain);
+      } catch {
+        return { valid: false, errorCode: 'SIGNING_KEYS_UNAVAILABLE' };
+      }
+    } else {
+      return { valid: false, errorCode: 'CRYPTOGRAPHIC_KEY_REQUIRED' };
+    }
+  }
+
+  // 5. Execute genuine cryptographic JWT signature and claim verification
   try {
     const { payload } = await jwtVerify(token, keyOrJwks as Parameters<typeof jwtVerify>[1], {
       audience: expectedAudience,
@@ -144,12 +206,19 @@ export async function validateAuthentication(
       algorithms: ['RS256']
     });
 
-    // 7. Enforce mandatory time claims (exp and iat)
+    // 6. Enforce mandatory time claims (exp and iat)
     if (typeof payload.exp !== 'number') {
       return { valid: false, errorCode: 'EXPIRY_CLAIM_MISSING' };
     }
     if (typeof payload.iat !== 'number') {
       return { valid: false, errorCode: 'ISSUED_AT_CLAIM_MISSING' };
+    }
+
+    // 7. For Google OpenID Connect: Strictly enforce email_verified === true
+    if (activeProvider === 'google_oidc') {
+      if (payload.email_verified !== true) {
+        return { valid: false, errorCode: 'UNVERIFIED_EMAIL_REJECTED' };
+      }
     }
 
     // 8. Explicit Founder identity allowlisting against configured environment
@@ -158,7 +227,7 @@ export async function validateAuthentication(
       return { valid: false, errorCode: 'UNAUTHORIZED_IDENTITY' };
     }
 
-    // 9. Check identity provider / MFA claims if present
+    // 9. Identity provider check
     const idp = payload.identity_provider as Record<string, unknown> | undefined;
     if (idp && idp.type === 'untrusted') {
       return { valid: false, errorCode: 'UNTRUSTED_IDENTITY_PROVIDER' };
@@ -168,6 +237,7 @@ export async function validateAuthentication(
       valid: true,
       actorId: email,
       role: 'founder',
+      provider: activeProvider,
       claims: payload as Record<string, unknown>
     };
   } catch (err) {

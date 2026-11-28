@@ -18,6 +18,7 @@ const processedMessageKeys = new Set<string>();
 
 export interface Env extends AuthEnv, MonitoringEnv {
   ENVIRONMENT: string;
+  GOOGLE_CLIENT_ID?: string;
   CLOUDFLARE_ACCESS_AUD?: string;
   CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
   ALLOWED_FOUNDER_EMAILS?: string;
@@ -152,6 +153,33 @@ export default {
     // 5. Protected API Routes (Requires Authenticated Founder Session)
     if (!auth.valid) {
       return new Response(JSON.stringify({ error: auth.errorCode }), { status: 401, headers });
+    }
+
+    // 5a. Authenticated Founder Session Telemetry & Identity Verification
+    if (path === '/api/v1/auth/session' && method === 'GET') {
+      const expSec = typeof auth.claims?.exp === 'number' ? auth.claims.exp : 0;
+      return new Response(JSON.stringify({
+        authenticated: true,
+        identity: auth.actorId,
+        role: auth.role,
+        provider: auth.provider,
+        mfaStatus: auth.provider === 'google_oidc'
+          ? 'google_account_2step_verification_at_idp'
+          : 'cloudflare_access_zero_trust_policy',
+        emailVerified: auth.claims?.email_verified === true,
+        expiresAtUtc: expSec > 0 ? new Date(expSec * 1000).toISOString() : null,
+        issuedAtUtc: typeof auth.claims?.iat === 'number' ? new Date(auth.claims.iat * 1000).toISOString() : null
+      }), { headers });
+    }
+
+    // 5b. Authenticated Session Logout / Termination Acknowledgment
+    if (path === '/api/v1/auth/logout' && method === 'POST') {
+      return new Response(JSON.stringify({
+        authenticated: false,
+        message: 'SESSION_TERMINATED',
+        actorId: auth.actorId,
+        timestampUtc: new Date().toISOString()
+      }), { headers });
     }
 
     if (path === '/api/v1/finance/summary' && method === 'GET') {

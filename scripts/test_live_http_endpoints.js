@@ -29,6 +29,7 @@ const ALLOWED_ORIGINS = 'https://staging.veloryn.pages.dev,https://veloryn.pages
 // Configurable environment passed into Worker
 let currentEnv = {
   ENVIRONMENT: 'local_test',
+  GOOGLE_CLIENT_ID: 'test-google-client-id.apps.googleusercontent.com',
   CLOUDFLARE_ACCESS_AUD: AUDIENCE,
   CLOUDFLARE_ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
   ALLOWED_FOUNDER_EMAILS: FOUNDER_EMAIL,
@@ -38,6 +39,32 @@ let currentEnv = {
   ASSETS: null,
   VELORYN_JOBS: null
 };
+
+// Helper to sign cryptographically valid test Google OIDC ID tokens
+async function createGoogleToken(overrides = {}) {
+  const email = overrides.email ?? FOUNDER_EMAIL;
+  const aud = overrides.aud ?? 'test-google-client-id.apps.googleusercontent.com';
+  const iss = overrides.iss ?? 'https://accounts.google.com';
+  const key = overrides.key ?? privateKey;
+  const exp = overrides.exp !== undefined ? overrides.exp : '1h';
+  const emailVerified = overrides.email_verified !== undefined ? overrides.email_verified : true;
+
+  const jwt = new SignJWT({
+    email,
+    email_verified: emailVerified,
+    sub: 'google-sub-founder-1234567890'
+  })
+    .setProtectedHeader({ alg: 'RS256' })
+    .setIssuedAt()
+    .setIssuer(iss)
+    .setAudience(aud);
+
+  if (exp) {
+    jwt.setExpirationTime(exp);
+  }
+
+  return await jwt.sign(key);
+}
 
 // Helper to sign cryptographically valid test JWTs
 async function createToken(overrides = {}) {
@@ -292,6 +319,73 @@ async function runTestSuite() {
     }
     if (!data.isSimulated || data.storageMode !== 'simulated_local_memory') {
       throw new Error(`Expected simulated state label, got: ${data.storageMode}`);
+    }
+  });
+
+  // 13. Google OpenID Connect Cryptographic Verification
+  await assertCase('T-GOOG-01: Valid Google OIDC token verified as Founder veloryngroup@gmail.com', async () => {
+    const googleToken = await createGoogleToken();
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${googleToken}` }
+    });
+    if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+    const data = await res.json();
+    if (data.totalCapitalMyrSen !== 20000) throw new Error(`Expected totalCapitalMyrSen=20000`);
+  });
+
+  await assertCase('T-GOOG-02: Google OIDC unverified email rejected with 401 UNVERIFIED_EMAIL_REJECTED', async () => {
+    const unverifiedToken = await createGoogleToken({ email_verified: false });
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${unverifiedToken}` }
+    });
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'UNVERIFIED_EMAIL_REJECTED') throw new Error(`Expected UNVERIFIED_EMAIL_REJECTED, got ${data.error}`);
+  });
+
+  await assertCase('T-GOOG-03: Google OIDC unauthorized identity rejected with 401 UNAUTHORIZED_IDENTITY', async () => {
+    const unauthorizedToken = await createGoogleToken({ email: 'intruder@gmail.com' });
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${unauthorizedToken}` }
+    });
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'UNAUTHORIZED_IDENTITY') throw new Error(`Expected UNAUTHORIZED_IDENTITY, got ${data.error}`);
+  });
+
+  await assertCase('T-GOOG-04: Google OIDC audience mismatch rejected with 401 AUDIENCE_MISMATCH', async () => {
+    const wrongAudToken = await createGoogleToken({ aud: 'wrong-client-id.apps.googleusercontent.com' });
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${wrongAudToken}` }
+    });
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'AUDIENCE_MISMATCH') throw new Error(`Expected AUDIENCE_MISMATCH, got ${data.error}`);
+  });
+
+  // 14. Session Management & Logout
+  await assertCase('T-SESSION-01: GET /api/v1/auth/session returns authenticated identity and google_oidc provider', async () => {
+    const googleToken = await createGoogleToken();
+    const res = await fetch(`${BASE_URL}/api/v1/auth/session`, {
+      headers: { 'Authorization': `Bearer ${googleToken}` }
+    });
+    if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+    const data = await res.json();
+    if (!data.authenticated || data.identity !== 'veloryngroup@gmail.com' || data.provider !== 'google_oidc') {
+      throw new Error(`Unexpected session payload: ${JSON.stringify(data)}`);
+    }
+  });
+
+  await assertCase('T-SESSION-02: POST /api/v1/auth/logout terminates authenticated session', async () => {
+    const googleToken = await createGoogleToken();
+    const res = await fetch(`${BASE_URL}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${googleToken}` }
+    });
+    if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+    const data = await res.json();
+    if (data.authenticated !== false || data.message !== 'SESSION_TERMINATED') {
+      throw new Error(`Unexpected logout payload: ${JSON.stringify(data)}`);
     }
   });
 
