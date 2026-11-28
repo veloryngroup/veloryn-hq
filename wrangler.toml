@@ -4,6 +4,7 @@ compatibility_date = "2024-04-03"
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
+STAGE = "G2"
 ENVIRONMENT = "staging"
 BUSINESS_UNIT_DEFAULT = "HQ"
 MAX_CUMULATIVE_CAPITAL_MYR_SEN = 20000

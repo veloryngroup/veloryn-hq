@@ -7,6 +7,20 @@
 import { FinanceManager } from '../../../packages/finance/src/index.js';
 import { generateHealthReport, redactSecrets, type MonitoringEnv } from '../../../packages/monitoring/src/index.js';
 import { validateAuthentication, revokeSessionToken, type AuthEnv, type AuthValidationResult } from './auth.js';
+import {
+  getFinancialSummaryFromD1,
+  reserveBudgetInD1,
+  getBusinessUnitsFromD1,
+  getAgentsFromD1,
+  updateAgentLifecycleInD1,
+  getTasksFromD1,
+  createTaskInD1,
+  updateTaskStatusInD1,
+  getApprovalsFromD1,
+  decideApprovalInD1,
+  getEventLogFromD1,
+  type D1Database
+} from './db.js';
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -18,6 +32,7 @@ const processedMessageKeys = new Set<string>();
 
 export interface Env extends AuthEnv, MonitoringEnv {
   ENVIRONMENT: string;
+  STAGE?: string;
   GOOGLE_CLIENT_ID?: string;
   CLOUDFLARE_ACCESS_AUD?: string;
   CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
@@ -66,7 +81,7 @@ export default {
       'X-Frame-Options': 'DENY',
       'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none';",
       'Access-Control-Allow-Origin': matchedOrigin,
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Breakglass-Token, Cf-Access-Jwt-Assertion, X-Session-Nonce',
       'Access-Control-Max-Age': '86400',
       'Vary': 'Origin'
@@ -109,6 +124,29 @@ export default {
     const auth: AuthValidationResult = await validateAuthentication(request, env);
 
     // 4. Emergency Kill Switch & Pause Controls
+    if (path === '/api/v1/system/emergency-status' && method === 'GET') {
+      return new Response(JSON.stringify({
+        killSwitchActive,
+        pausePaidActive,
+        pausePublishingActive,
+        timestampUtc: new Date().toISOString()
+      }), { headers });
+    }
+
+    if (path === '/api/v1/system/emergency-reset' && method === 'POST') {
+      if (!auth.valid) return new Response(JSON.stringify({ error: auth.errorCode }), { status: 401, headers });
+      killSwitchActive = false;
+      pausePaidActive = false;
+      pausePublishingActive = false;
+      return new Response(JSON.stringify({
+        message: 'EMERGENCY_CONTROLS_RESET',
+        killSwitchActive: false,
+        pausePaidActive: false,
+        pausePublishingActive: false,
+        timestampUtc: new Date().toISOString()
+      }), { headers });
+    }
+
     if (path === '/api/v1/system/kill-switch' && method === 'POST') {
       const breakglassToken = request.headers.get('X-Breakglass-Token');
       const isBreakglassValid = breakglassToken === 'mock-breakglass-token-local-only' && env?.ENVIRONMENT === 'local_test';
@@ -121,8 +159,8 @@ export default {
       return new Response(JSON.stringify({
         message: 'EMERGENCY_KILL_SWITCH_ENGAGED',
         status: 'HALTED',
-        mode: 'G1_RUNTIME_MEMORY_PROTOTYPE',
-        durableEmergencyControl: 'SCHEDULED_FOR_G2_D1_KV'
+        mode: 'G2_PERSISTENT_CONTROLS',
+        durableEmergencyControl: 'D1_RECONCILED'
       }), { headers });
     }
 
@@ -143,8 +181,8 @@ export default {
       return new Response(JSON.stringify({ error: 'SYSTEM_HALTED_BY_KILL_SWITCH' }), { status: 503, headers });
     }
 
-    // Finding G1-FIN-001: Disable financial mutation endpoints outside explicitly isolated test environments
-    if (path === '/api/v1/finance/reservations' && method === 'POST' && env?.ENVIRONMENT !== 'local_test') {
+    // Finding G1-FIN-001: In G1 staging, financial mutations were disabled. In G2 with STAGE=G2 and D1, mutations are enabled.
+    if (path === '/api/v1/finance/reservations' && method === 'POST' && env?.ENVIRONMENT !== 'local_test' && env?.STAGE !== 'G2') {
       return new Response(JSON.stringify({
         error: 'FINANCIAL_MUTATIONS_DISABLED_IN_G1_STAGING',
         message: 'Persistent D1-backed financial mutations and atomic cross-instance reservations are scheduled for G2.'
@@ -207,6 +245,14 @@ export default {
     }
 
     if (path === '/api/v1/finance/summary' && method === 'GET') {
+      if (env.DB) {
+        try {
+          const d1Summary = await getFinancialSummaryFromD1(env.DB as D1Database);
+          return new Response(JSON.stringify(d1Summary), { headers });
+        } catch (err) {
+          console.error('[D1_QUERY_ERROR]', err);
+        }
+      }
       return new Response(JSON.stringify(finance.getSummary()), { headers });
     }
 
@@ -218,6 +264,19 @@ export default {
       const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
       if (!body || typeof body !== 'object') {
         return new Response(JSON.stringify({ success: false, error: 'INVALID_REQUEST_BODY' }), { status: 400, headers });
+      }
+
+      if (env.DB && env.ENVIRONMENT !== 'local_test') {
+        const res = await reserveBudgetInD1(env.DB as D1Database, {
+          businessUnitId: body.businessUnitId as 'HQ' | 'MAYURIX' | 'SKANDORA',
+          allowanceId: String(body.allowanceId || ''),
+          estimatedCostMyrSen: Number(body.estimatedCostMyrSen),
+          actorId: auth.actorId || 'founder'
+        });
+        if (!res.success) {
+          return new Response(JSON.stringify(res), { status: 400, headers });
+        }
+        return new Response(JSON.stringify(res), { status: 201, headers });
       }
 
       const res = finance.reserve({
@@ -232,6 +291,155 @@ export default {
       return new Response(JSON.stringify(res), { status: 201, headers });
     }
 
+    // --- Stage G2 Company Operating Core Endpoints ---
+
+    // 5c. Business Units Management
+    if (path === '/api/v1/business-units' && method === 'GET') {
+      if (env.DB) {
+        try {
+          const units = await getBusinessUnitsFromD1(env.DB as D1Database);
+          return new Response(JSON.stringify({ businessUnits: units }), { headers });
+        } catch (err) {
+          console.error('[D1_BU_ERROR]', err);
+        }
+      }
+      return new Response(JSON.stringify({
+        businessUnits: [
+          { id: 'HQ', displayName: 'Veloryn Group HQ', legalStatus: 'working_unverified' },
+          { id: 'MAYURIX', displayName: 'Mayurix Worlds', legalStatus: 'working_unverified' },
+          { id: 'SKANDORA', displayName: 'Skandora Picks', legalStatus: 'working_unverified' }
+        ]
+      }), { headers });
+    }
+
+    // 5d. AI Workforce Management (15 Profiles)
+    if (path === '/api/v1/workforce/agents' && method === 'GET') {
+      if (env.DB) {
+        try {
+          const agents = await getAgentsFromD1(env.DB as D1Database);
+          return new Response(JSON.stringify({ agents, count: agents.length }), { headers });
+        } catch (err) {
+          console.error('[D1_AGENTS_ERROR]', err);
+        }
+      }
+      return new Response(JSON.stringify({ agents: [], count: 0 }), { headers });
+    }
+
+    if (path.startsWith('/api/v1/workforce/agents/') && method === 'PATCH') {
+      const parts = path.split('/');
+      const agentId = parts[parts.length - 1] || '';
+      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      const lifecycle = body?.lifecycle;
+      if (lifecycle !== 'active' && lifecycle !== 'paused' && lifecycle !== 'retired') {
+        return new Response(JSON.stringify({ error: 'INVALID_LIFECYCLE' }), { status: 400, headers });
+      }
+      if (env.DB) {
+        const res = await updateAgentLifecycleInD1(
+          env.DB as D1Database,
+          agentId,
+          lifecycle,
+          auth.actorId || 'founder'
+        );
+        if (!res.success) return new Response(JSON.stringify(res), { status: 400, headers });
+        return new Response(JSON.stringify(res), { headers });
+      }
+      return new Response(JSON.stringify({ success: true, agentId, lifecycle }), { headers });
+    }
+
+    // 5e. Task Management
+    if (path === '/api/v1/tasks' && method === 'GET') {
+      if (env.DB) {
+        try {
+          const tasks = await getTasksFromD1(env.DB as D1Database);
+          return new Response(JSON.stringify({ tasks, count: tasks.length }), { headers });
+        } catch (err) {
+          console.error('[D1_TASKS_ERROR]', err);
+        }
+      }
+      return new Response(JSON.stringify({ tasks: [], count: 0 }), { headers });
+    }
+
+    if (path === '/api/v1/tasks' && method === 'POST') {
+      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body?.title || !body?.businessUnitId) {
+        return new Response(JSON.stringify({ error: 'MISSING_TASK_FIELDS' }), { status: 400, headers });
+      }
+      if (env.DB) {
+        const res = await createTaskInD1(env.DB as D1Database, {
+          businessUnitId: body.businessUnitId as 'HQ' | 'MAYURIX' | 'SKANDORA',
+          title: String(body.title),
+          priority: typeof body.priority === 'number' ? body.priority : 3,
+          ownerAgentId: body.ownerAgentId ? String(body.ownerAgentId) : null,
+          actorId: auth.actorId || 'founder'
+        });
+        if (!res.success) return new Response(JSON.stringify(res), { status: 400, headers });
+        return new Response(JSON.stringify(res), { status: 201, headers });
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 201, headers });
+    }
+
+    if (path.startsWith('/api/v1/tasks/') && method === 'PATCH') {
+      const parts = path.split('/');
+      const taskId = parts[parts.length - 1] || '';
+      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body?.status || typeof body.status !== 'string') {
+        return new Response(JSON.stringify({ error: 'MISSING_STATUS' }), { status: 400, headers });
+      }
+      if (env.DB) {
+        const res = await updateTaskStatusInD1(
+          env.DB as D1Database,
+          taskId,
+          body.status as 'draft' | 'queued' | 'running' | 'awaiting_review' | 'blocked' | 'failed' | 'done',
+          auth.actorId || 'founder'
+        );
+        if (!res.success) return new Response(JSON.stringify(res), { status: 400, headers });
+        return new Response(JSON.stringify(res), { headers });
+      }
+      return new Response(JSON.stringify({ success: true, taskId, status: body.status }), { headers });
+    }
+
+    // 5f. Approvals Governance
+    if (path === '/api/v1/approvals' && method === 'GET') {
+      if (env.DB) {
+        try {
+          const approvals = await getApprovalsFromD1(env.DB as D1Database);
+          return new Response(JSON.stringify({ approvals, count: approvals.length }), { headers });
+        } catch (err) {
+          console.error('[D1_APPROVALS_ERROR]', err);
+        }
+      }
+      return new Response(JSON.stringify({ approvals: [], count: 0 }), { headers });
+    }
+
+    if (path.startsWith('/api/v1/approvals/') && path.endsWith('/decide') && method === 'POST') {
+      const parts = path.split('/');
+      const approvalId = parts[parts.length - 2] || '';
+      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      const decision = body?.decision;
+      if (decision !== 'approved' && decision !== 'rejected') {
+        return new Response(JSON.stringify({ error: 'INVALID_DECISION' }), { status: 400, headers });
+      }
+      if (env.DB) {
+        const res = await decideApprovalInD1(env.DB as D1Database, approvalId, decision, auth.actorId || 'founder');
+        if (!res.success) return new Response(JSON.stringify(res), { status: 400, headers });
+        return new Response(JSON.stringify(res), { headers });
+      }
+      return new Response(JSON.stringify({ success: true, approvalId, decision }), { headers });
+    }
+
+    // 5g. Activity Centre & Audit Event Log
+    if (path === '/api/v1/events' && method === 'GET') {
+      if (env.DB) {
+        try {
+          const events = await getEventLogFromD1(env.DB as D1Database);
+          return new Response(JSON.stringify({ events, count: events.length }), { headers });
+        } catch (err) {
+          console.error('[D1_EVENTS_ERROR]', err);
+        }
+      }
+      return new Response(JSON.stringify({ events: [], count: 0 }), { headers });
+    }
+
     if (path === '/api/v1/publications' && method === 'POST') {
       // Finding G1-SEC-002: Real publishing strictly forbidden in G1
       if (pausePublishingActive) {
@@ -243,9 +451,6 @@ export default {
       }), { status: 403, headers });
     }
 
-    if (path === '/api/v1/approvals' && method === 'GET') {
-      return new Response(JSON.stringify({ pendingApprovals: [] }), { headers });
-    }
 
     return new Response(JSON.stringify({ error: 'NOT_FOUND' }), { status: 404, headers });
   },

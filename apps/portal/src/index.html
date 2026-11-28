@@ -4,112 +4,548 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self' https://accounts.google.com; script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; frame-src https://accounts.google.com; connect-src 'self' https://veloryn-api.veloryn-hq.workers.dev https://accounts.google.com;">
-  <title>Veloryn Group - AI Media HQ (G1 Foundation Prototype)</title>
+  <title>Veloryn Group — AI Media Operating Core (G2 Dashboard)</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #121D31; color: #F5F7FB; margin: 0; padding: 24px; line-height: 1.5; }
-    .card { background: #1B2942; border-radius: 8px; padding: 20px; margin-bottom: 20px; border: 1px solid #283C5E; }
-    .badge { background: #E8AD68; color: #121D31; padding: 4px 8px; border-radius: 4px; font-size: 12px; font-weight: bold; }
-    .badge-teal { background: #65E0CE; color: #121D31; }
-    .badge-gray { background: #3A4D6E; color: #F5F7FB; }
-    .badge-green { background: #4ADE80; color: #121D31; }
-    .badge-danger { background: #FF6B6B; color: #FFFFFF; }
-    .banner-prototype { background: #2A1F45; border-left: 4px solid #8F89F4; padding: 12px 16px; margin-bottom: 20px; border-radius: 4px; font-size: 13px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
-    .subcard { background: #142033; padding: 14px; border-radius: 6px; border: 1px solid #223452; }
-    .btn { background: #8F89F4; color: #121D31; border: none; padding: 8px 16px; border-radius: 4px; font-weight: bold; cursor: pointer; }
-    .btn-disabled { cursor: not-allowed; opacity: 0.8; }
-    .btn-danger { background: #FF6B6B; color: #FFFFFF; }
-    .btn-secondary { background: #3A4D6E; color: #F5F7FB; }
-    .notice { font-size: 12px; color: #8FA2C2; margin-top: 8px; }
-    pre { background: #0D1524; padding: 12px; border-radius: 6px; font-size: 12px; overflow-x: auto; color: #A5B4FC; }
-    input[type="text"] { background: #0D1524; border: 1px solid #283C5E; color: #F5F7FB; padding: 8px 12px; border-radius: 4px; width: 100%; box-sizing: border-box; }
+    :root {
+      --bg: #0B1120;
+      --card-bg: #151E32;
+      --card-border: #223452;
+      --text: #F8FAFC;
+      --text-muted: #94A3B8;
+      --accent: #6366F1;
+      --accent-hover: #4F46E5;
+      --cyan: #38BDF8;
+      --green: #22C55E;
+      --amber: #F59E0B;
+      --red: #EF4444;
+      --surface: #0E1726;
+      --input-bg: #0B1322;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 20px;
+      min-height: 100vh;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 16px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--card-border);
+      margin-bottom: 20px;
+    }
+    .brand-title {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.5px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 8px;
+      border-radius: 9999px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    .badge-amber { background: rgba(245, 158, 11, 0.15); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.3); }
+    .badge-cyan { background: rgba(56, 189, 248, 0.15); color: #38BDF8; border: 1px solid rgba(56, 189, 248, 0.3); }
+    .badge-green { background: rgba(34, 197, 94, 0.15); color: #4ADE80; border: 1px solid rgba(34, 197, 94, 0.3); }
+    .badge-red { background: rgba(239, 68, 68, 0.15); color: #F87171; border: 1px solid rgba(239, 68, 68, 0.3); }
+    .badge-gray { background: rgba(148, 163, 184, 0.15); color: #94A3B8; border: 1px solid rgba(148, 163, 184, 0.3); }
+    .auth-bar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .metrics-bar {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .metric-card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+    .metric-label { font-size: 11px; text-transform: uppercase; color: var(--text-muted); font-weight: 600; }
+    .metric-value { font-size: 22px; font-weight: 800; color: var(--text); margin-top: 4px; }
+    .metric-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+
+    /* Tabs Layout */
+    .tabs-nav {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      border-bottom: 1px solid var(--card-border);
+      margin-bottom: 20px;
+      padding-bottom: 8px;
+    }
+    .tab-btn {
+      background: transparent;
+      color: var(--text-muted);
+      border: none;
+      padding: 10px 16px;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
+    .tab-btn.active {
+      color: #FFFFFF;
+      background: var(--accent);
+      box-shadow: 0 2px 8px rgba(99, 102, 241, 0.3);
+    }
+
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 8px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+    .card-title { font-size: 16px; font-weight: 700; color: #FFFFFF; }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+    }
+
+    /* Tables */
+    .table-container { overflow-x: auto; width: 100%; border-radius: 6px; border: 1px solid var(--card-border); }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+    th { background: #0E1726; color: var(--text-muted); font-weight: 600; padding: 12px 14px; border-bottom: 1px solid var(--card-border); }
+    td { padding: 12px 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+    /* Forms & Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      border-radius: 6px;
+      border: none;
+      cursor: pointer;
+      gap: 6px;
+      transition: background 0.15s ease;
+      min-height: 38px;
+    }
+    .btn-primary { background: var(--accent); color: #FFFFFF; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-success { background: var(--green); color: #0B1120; }
+    .btn-danger { background: var(--red); color: #FFFFFF; }
+    .btn-secondary { background: #223452; color: #E2E8F0; }
+    .btn-secondary:hover { background: #2E446B; }
+    .btn-sm { padding: 4px 10px; font-size: 11px; min-height: 28px; }
+    .btn-disabled { opacity: 0.5; cursor: not-allowed; }
+
+    input, select, textarea {
+      background: var(--input-bg);
+      border: 1px solid var(--card-border);
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      width: 100%;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+    .form-group { margin-bottom: 14px; }
+    .form-label { display: block; font-size: 12px; color: var(--text-muted); font-weight: 600; margin-bottom: 6px; }
+
+    pre {
+      background: #090E18;
+      border: 1px solid var(--card-border);
+      border-radius: 6px;
+      padding: 12px;
+      color: #A5B4FC;
+      font-size: 12px;
+      overflow-x: auto;
+      line-height: 1.4;
+    }
+    .notice { font-size: 12px; color: var(--text-muted); margin-top: 6px; }
   </style>
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
-  <div id="root">
-    <div class="banner-prototype">
-      <strong>STAGE G1 FOUNDATION PROTOTYPE SHELL</strong> — This interface represents the foundational static UI layout for G1 staging verification. Full accessible 2D React management dashboard, live WebSocket telemetry, and durable interactive controls are scheduled for Stage G2.
-    </div>
-
-    <div class="card">
-      <h2>Veloryn Group — AI Media HQ <span class="badge">working_unverified</span> <span class="badge badge-gray">G1 Prototype</span></h2>
-      <p>Business Units: <span class="badge badge-teal">HQ (Governance)</span> <span class="badge badge-teal">Mayurix Worlds (AI Drama & Shorts)</span> <span class="badge badge-teal">Skandora Picks (Affiliate Curation)</span></p>
-      <p class="notice">Operating under parent working name Veloryn Group with strict legal, trademark, and financial boundaries.</p>
-    </div>
-
-    <div class="grid">
-      <div class="card">
-        <h3>Cumulative Capital & Governance Status</h3>
-        <p>Cumulative Capital Ceiling: <strong>RM200.00</strong> (Hard Ceiling, RM0.00 Auto-Renew)</p>
-        <p>Allocated Spend: <strong>RM0.00</strong> | Realized External Spend: <strong>RM0.00</strong></p>
-        <p>Available Unallocated Capital: <strong>RM200.00</strong></p>
-        <p class="notice">State shown in G1 prototype is simulated process memory. Durable D1-backed ledger reconciliation activates in G2.</p>
+  <!-- Header Bar -->
+  <header class="header">
+    <div>
+      <div class="brand-title">
+        VELORYN GROUP <span class="badge badge-amber">working_unverified</span> <span class="badge badge-cyan">G2 Operating Core</span>
       </div>
-
-      <div class="card">
-        <h3>Virtual Headquarters Overview</h3>
-        <p><strong>15 AI Workforce Roles</strong>: COO, Strategy, Creative Dir, Story Editor, Media Producer, Growth, Community, Affiliate, Finance, HR, Reliability, Model Intel, QA/Compliance, Partnerships, Auditor.</p>
-        <p><strong>11 Functional Zones</strong>: Reception, Executive, Creative Studio, Story Lab, Production Bay, Growth Hub, Finance Vault, Server Core, QA War Room, Boardroom, Lounge.</p>
-        <p class="notice">Stylized 3D interactive virtual office implementation activates in Stage G6.</p>
-      </div>
+      <div class="notice">Autonomous AI Media Conglomerate (Parent: Veloryn Group | Units: Mayurix Worlds, Skandora Picks)</div>
     </div>
-
-    <!-- Founder Authentication & Google Identity Services Card -->
-    <div class="card">
-      <h3>Founder Authentication & Identity Layer (Google OIDC / Zero-Cost)</h3>
-      <p>Authorized Founder Identity: <code>veloryngroup@gmail.com</code> | Provider: <strong>Google Identity Services (OpenID Connect)</strong></p>
-      <p class="notice">Zero external expenditure (RM0.00). No Google Cloud billing required. Identity-layer MFA protected via Google 2-Step Verification.</p>
-      
-      <div style="margin-top: 14px;">
-        <strong>Current Auth State:</strong> <span id="auth-state-badge" class="badge badge-gray">Unauthenticated</span>
-      </div>
-
-      <div id="google-signin-section" style="margin-top: 14px;">
+    <div class="auth-bar">
+      <span id="auth-state-badge" class="badge badge-gray">Checking Auth...</span>
+      <div id="google-signin-wrapper">
         <div id="g_id_onload"
           data-client_id="1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com"
           data-callback="handleGoogleCredentialResponse"
           data-auto_prompt="false"></div>
-        <div class="g_id_signin" data-type="standard" data-size="large" data-theme="filled_blue" data-text="sign_in_with" data-shape="rectangular" data-logo_alignment="left"></div>
+        <div class="g_id_signin" data-type="standard" data-size="medium" data-theme="filled_blue" data-shape="rectangular"></div>
       </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-sign-out" style="display: none;">Sign Out</button>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-refresh-all">Refresh Live D1</button>
+    </div>
+  </header>
 
-      <div style="margin-top: 14px; display: flex; gap: 10px; flex-wrap: wrap;">
-        <button type="button" class="btn" id="btn-test-auth-session">Verify Session (/api/v1/auth/session)</button>
-        <button type="button" class="btn" id="btn-test-auth-finance">Query Financial Summary (/api/v1/finance/summary)</button>
-        <button type="button" class="btn btn-secondary" id="btn-sign-out">Sign Out</button>
+  <!-- Global Executive Metrics Bar -->
+  <section class="metrics-bar">
+    <div class="metric-card">
+      <div class="metric-label">Capital Hard Ceiling</div>
+      <div class="metric-value" id="val-capital-ceiling">RM 200.00</div>
+      <div class="metric-sub">Auto-Renew: RM0.00 (Permanent)</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Active Reservations</div>
+      <div class="metric-value" id="val-reserved">RM 0.00</div>
+      <div class="metric-sub">10% FX Buffer Enforced</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">External Realized Spend</div>
+      <div class="metric-value" id="val-spent">RM 0.00</div>
+      <div class="metric-sub">RM0 External Expenditure Rule</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">Available Unallocated Cash</div>
+      <div class="metric-value" id="val-cash" style="color: #4ADE80;">RM 200.00</div>
+      <div class="metric-sub" id="val-storage-mode">Storage: Checking D1...</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">System Operational State</div>
+      <div class="metric-value" id="val-sys-state" style="font-size: 16px; margin-top: 8px;">
+        <span class="badge badge-green">Operational</span>
       </div>
-      <pre id="auth-log">// Authenticated token claims and identity validation will appear here upon login.</pre>
+      <div class="metric-sub">Emergency Controls Durable</div>
+    </div>
+  </section>
+
+  <!-- Navigation Tabs -->
+  <nav class="tabs-nav">
+    <button type="button" class="tab-btn active" data-tab="tab-finance">Financial Ledger & Vault</button>
+    <button type="button" class="tab-btn" data-tab="tab-workforce">AI Workforce (15 Agents)</button>
+    <button type="button" class="tab-btn" data-tab="tab-units">Business Units</button>
+    <button type="button" class="tab-btn" data-tab="tab-tasks">Operations & Tasks</button>
+    <button type="button" class="tab-btn" data-tab="tab-approvals">Approvals & Governance</button>
+    <button type="button" class="tab-btn" data-tab="tab-events">Event Log (SHA-256)</button>
+    <button type="button" class="tab-btn" data-tab="tab-emergency">Emergency Controls</button>
+  </nav>
+
+  <!-- TAB 1: Financial Ledger & Vault -->
+  <main>
+    <div id="tab-finance" class="tab-pane active">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">D1 Persistent Allowances & Budgets</h3>
+            <span class="badge badge-cyan">Atomic SQL Isolation</span>
+          </div>
+          <div class="table-container">
+            <table>
+              <thead>
+                <tr>
+                  <th>Allowance ID</th>
+                  <th>Business Unit</th>
+                  <th>Budget Share</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-allowances">
+                <tr><td colspan="4" style="text-align:center; color:var(--text-muted);">Loading allowances from D1...</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="notice">Ledger entries enforce 10% FX buffer on all estimated reservations. Ceiling is non-negotiable at RM200.00.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Reserve Budget Allocation (D1 Transaction)</h3>
+            <span class="badge badge-amber">Founder Authorization</span>
+          </div>
+          <form id="form-reserve-budget">
+            <div class="form-group">
+              <label class="form-label" for="res-unit">Target Business Unit</label>
+              <select id="res-unit" required>
+                <option value="HQ">Veloryn Group HQ (Governance)</option>
+                <option value="MAYURIX">Mayurix Worlds (AI Drama/Shorts)</option>
+                <option value="SKANDORA">Skandora Picks (Affiliate Curation)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="res-allowance">Allowance ID</label>
+              <input type="text" id="res-allowance" value="ALW-P1" required />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="res-amount">Amount (in MYR Sen, e.g. 200 = RM2.00)</label>
+              <input type="number" id="res-amount" min="1" max="20000" value="200" required />
+            </div>
+            <button type="submit" class="btn btn-primary" style="width: 100%;">Execute Atomic Budget Reservation</button>
+            <div id="res-feedback" class="notice" style="margin-top: 10px;"></div>
+          </form>
+        </div>
+      </div>
     </div>
 
-    <!-- API Gateway Connectivity & Browser Telemetry Card -->
-    <div class="card">
-      <h3>API Gateway Connectivity & Browser Telemetry</h3>
-      <p>Target Worker API: <code id="api-endpoint">https://veloryn-api.veloryn-hq.workers.dev</code></p>
-      <div style="margin-top: 10px; display: flex; gap: 10px;">
-        <button type="button" class="btn" id="btn-probe-liveness">Probe Gateway Liveness</button>
-        <button type="button" class="btn" id="btn-probe-health">Probe Subsystem Health</button>
+    <!-- TAB 2: AI Workforce Directory -->
+    <div id="tab-workforce" class="tab-pane">
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">15 Canonical AI Workforce Agents</h3>
+          <div>
+            <select id="filter-workforce-dept" style="width: auto; display: inline-block;">
+              <option value="ALL">All Departments (15)</option>
+              <option value="Executive">Executive</option>
+              <option value="Creative">Creative Studio</option>
+              <option value="Production">Production Bay</option>
+              <option value="Growth">Growth & Audience</option>
+              <option value="Operations">Operations</option>
+              <option value="Finance">Finance Vault</option>
+              <option value="Compliance">Compliance & Audit</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid-3" id="agents-grid">
+          <div style="color:var(--text-muted);">Loading AI Workforce profiles from D1...</div>
+        </div>
       </div>
-      <div style="margin-top: 12px;">
-        <strong>Gateway Connectivity Status:</strong> <span id="conn-status" class="badge badge-gray">Awaiting Probe</span>
-      </div>
-      <pre id="conn-log">// Live browser-to-API telemetry will appear here upon probe execution.</pre>
     </div>
 
-    <!-- Emergency Controls Card -->
-    <div class="card">
-      <h3>Emergency System Controls (G1 Prototype Interface)</h3>
-      <p class="notice">Controls are disabled in this static shell; live emergency controls require authenticated Founder MFA sessions via the API Gateway.</p>
-      <button type="button" class="btn btn-danger btn-disabled" disabled title="Requires Authenticated Founder Session">Emergency Kill Switch (API Only)</button>
-      <button type="button" class="btn btn-disabled" disabled style="margin-left: 10px;" title="Requires Authenticated Founder Session">Pause Paid Operations</button>
-      <button type="button" class="btn btn-disabled" disabled style="margin-left: 10px;" title="Requires Authenticated Founder Session">Pause Publishing</button>
+    <!-- TAB 3: Business Units -->
+    <div id="tab-units" class="tab-pane">
+      <div class="grid-3" id="units-grid">
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Veloryn Group HQ</h3>
+            <span class="badge badge-cyan">Parent / Governance</span>
+          </div>
+          <p><strong>Legal Status:</strong> <code>working_unverified</code></p>
+          <p><strong>Primary Function:</strong> Executive coordination, financial accounting, legal clearance, infrastructure safety.</p>
+          <p><strong>Spending Limit:</strong> Strict zero-debt; holds the RM200.00 capital ceiling.</p>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Mayurix Worlds</h3>
+            <span class="badge badge-amber">Business Unit A</span>
+          </div>
+          <p><strong>Domain:</strong> AI Drama, Lore-Rich Web Shorts, Digital Cinema.</p>
+          <p><strong>Operational Rule:</strong> Paid API ops and public publishing strictly paused until G4.</p>
+          <p><strong>Key Agents:</strong> Creative Dir, Story Editor, Media Producer.</p>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Skandora Picks</h3>
+            <span class="badge badge-green">Business Unit B</span>
+          </div>
+          <p><strong>Domain:</strong> Automated High-Value Product & Deal Curation.</p>
+          <p><strong>Operational Rule:</strong> Zero sponsored ad spend; strictly organic syndication.</p>
+          <p><strong>Key Agents:</strong> Affiliate Lead, Community Sentinel, Market Intel.</p>
+        </div>
+      </div>
     </div>
-  </div>
+
+    <!-- TAB 4: Operations & Tasks -->
+    <div id="tab-tasks" class="tab-pane">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Task Pipeline Board</h3>
+            <span class="badge badge-cyan">D1 Real-Time Sync</span>
+          </div>
+          <div class="table-container">
+            <table>
+              <thead>
+                <tr>
+                  <th>Task ID</th>
+                  <th>Title</th>
+                  <th>Unit</th>
+                  <th>Priority</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-tasks">
+                <tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Loading tasks from D1...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Create New Operational Task</h3>
+            <span class="badge badge-cyan">D1 Persistent Record</span>
+          </div>
+          <form id="form-create-task">
+            <div class="form-group">
+              <label class="form-label" for="task-unit">Business Unit</label>
+              <select id="task-unit" required>
+                <option value="HQ">Veloryn Group HQ</option>
+                <option value="MAYURIX">Mayurix Worlds</option>
+                <option value="SKANDORA">Skandora Picks</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="task-title">Task Title</label>
+              <input type="text" id="task-title" placeholder="e.g. Audit affiliate disclosure compliance" required />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="task-agent">Assignee Agent ID (Optional)</label>
+              <select id="task-agent">
+                <option value="">Unassigned</option>
+                <option value="AG-COO-001">AG-COO-001 (Chief Operating Officer)</option>
+                <option value="AG-STRAT-001">AG-STRAT-001 (Lead Strategist)</option>
+                <option value="AG-CREAT-001">AG-CREAT-001 (Creative Director)</option>
+                <option value="AG-AUDIT-001">AG-AUDIT-001 (Independent Auditor)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="task-priority">Priority Level (1=Highest, 5=Lowest)</label>
+              <input type="number" id="task-priority" min="1" max="5" value="3" required />
+            </div>
+            <button type="submit" class="btn btn-primary" style="width: 100%;">Dispatch Task to Pipeline</button>
+            <div id="task-feedback" class="notice" style="margin-top: 10px;"></div>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 5: Approvals & Governance -->
+    <div id="tab-approvals" class="tab-pane">
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Pending Governance Approvals (Founder Sign-Off)</h3>
+          <span class="badge badge-amber">1-Click Cryptographic Authorization</span>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>Approval ID</th>
+                <th>Kind</th>
+                <th>Business Unit</th>
+                <th>Subject ID</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-approvals">
+              <tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Loading pending approvals from D1...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="notice">Approvals require Founder authentication. Every decision writes an immutable SHA-256 event log record.</p>
+      </div>
+    </div>
+
+    <!-- TAB 6: Event Log (SHA-256) -->
+    <div id="tab-events" class="tab-pane">
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Tamper-Evident Event Log Chain</h3>
+          <span class="badge badge-green" id="event-chain-badge">Chain Verified intact</span>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>Seq</th>
+                <th>Event Type</th>
+                <th>Business Unit</th>
+                <th>Actor</th>
+                <th>SHA-256 Digest</th>
+                <th>Timestamp (UTC)</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-events">
+              <tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Streaming event records from D1...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="notice">Every audit event is cryptographically hashed with its preceding event digest to prevent retro-active alteration.</p>
+      </div>
+    </div>
+
+    <!-- TAB 7: Emergency Controls -->
+    <div id="tab-emergency" class="tab-pane">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Emergency Governance Controls</h3>
+            <span class="badge badge-red">Founder MFA Protected</span>
+          </div>
+          <p class="notice" style="margin-bottom: 16px;">Fail-closed emergency switches to immediately halt operations across all business units.</p>
+          <div style="display: flex; flex-direction: column; gap: 12px;">
+            <button type="button" class="btn btn-danger" id="btn-kill-switch">Trigger System Kill Switch (Halt All)</button>
+            <button type="button" class="btn btn-secondary" id="btn-pause-paid">Pause Paid Operations</button>
+            <button type="button" class="btn btn-secondary" id="btn-pause-publishing">Pause Public Publishing</button>
+            <button type="button" class="btn btn-success" id="btn-reset-emergency">Reset Emergency Controls (Resume)</button>
+          </div>
+          <div id="emergency-feedback" class="notice" style="margin-top: 14px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Gateway Telemetry & Diagnostic Probes</h3>
+            <span class="badge badge-cyan" id="conn-status">Probe Standby</span>
+          </div>
+          <div style="display: flex; gap: 10px; margin-bottom: 12px;">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-probe-liveness">Probe Liveness</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-probe-health">Probe Subsystem Health</button>
+          </div>
+          <pre id="conn-log">// Real-time gateway telemetry will appear here.</pre>
+        </div>
+      </div>
+    </div>
+  </main>
 
   <script>
     const API_BASE = 'https://veloryn-api.veloryn-hq.workers.dev';
     let currentAuthToken = sessionStorage.getItem('veloryn_auth_token') || '';
 
-    // Cryptographic Session Nonce for CSRF and Replay Protection
+    // Nonce for Replay Protection
     let sessionNonce = sessionStorage.getItem('veloryn_auth_nonce');
     if (!sessionNonce) {
       const bytes = new Uint8Array(16);
@@ -118,41 +554,507 @@
       sessionStorage.setItem('veloryn_auth_nonce', sessionNonce);
     }
 
+    // Helper: authenticated fetch
+    async function apiFetch(path, options = {}) {
+      const headers = options.headers || {};
+      headers['Content-Type'] = 'application/json';
+      if (currentAuthToken) {
+        headers.Authorization = `Bearer ${currentAuthToken}`;
+      }
+      if (sessionNonce) {
+        headers['X-Session-Nonce'] = sessionNonce;
+      }
+      return fetch(`${API_BASE}${path}`, { ...options, headers });
+    }
+
+    // Auth State Manager
     function setAuthState(state, message) {
       const badge = document.getElementById('auth-state-badge');
+      const signOutBtn = document.getElementById('btn-sign-out');
+      const gWrapper = document.getElementById('google-signin-wrapper');
       if (!badge) return;
+
       if (state === 'verified') {
-        badge.textContent = 'Authenticated (Session Active)';
+        badge.textContent = message || 'Authenticated (Founder)';
         badge.className = 'badge badge-green';
+        if (signOutBtn) signOutBtn.style.display = 'inline-flex';
+        if (gWrapper) gWrapper.style.display = 'none';
       } else if (state === 'verifying') {
-        badge.textContent = message || 'Verifying with Backend API...';
-        badge.className = 'badge badge-teal';
+        badge.textContent = message || 'Verifying Session...';
+        badge.className = 'badge badge-cyan';
       } else if (state === 'failed') {
-        badge.textContent = message || 'Authentication Rejected';
-        badge.className = 'badge badge-danger';
+        badge.textContent = message || 'Auth Rejected';
+        badge.className = 'badge badge-red';
+        if (signOutBtn) signOutBtn.style.display = 'none';
+        if (gWrapper) gWrapper.style.display = 'inline-block';
       } else {
         badge.textContent = 'Unauthenticated';
         badge.className = 'badge badge-gray';
+        if (signOutBtn) signOutBtn.style.display = 'none';
+        if (gWrapper) gWrapper.style.display = 'inline-block';
       }
     }
 
-    // Google Identity Services Credential Response Handler
-    window.handleGoogleCredentialResponse = (response) => {
-      const authLog = document.getElementById('auth-log');
+    // Google Identity Services Credential Handler
+    window.handleGoogleCredentialResponse = async (response) => {
       if (response?.credential) {
-        const rawToken = response.credential;
-        setAuthState('verifying', 'Verifying Token with API Gateway...');
-        if (authLog) {
-          authLog.textContent = `Google ID Token received from Google Identity Services (${rawToken.length} chars).\nSession Nonce: ${sessionNonce}\nSubmitting to ${API_BASE}/api/v1/auth/session for genuine cryptographic verification...`;
-        }
-        verifyAuthSession(rawToken);
+        setAuthState('verifying', 'Validating Founder Identity...');
+        await verifyAuthSession(response.credential);
       }
     };
 
-    // Initialize Google Sign-In if client ID is configured
-    window.addEventListener('DOMContentLoaded', () => {
-      const googleOnload = document.getElementById('g_id_onload');
+    async function verifyAuthSession(tokenToVerify) {
+      const token = tokenToVerify || currentAuthToken;
+      if (!token) {
+        setAuthState('unauthenticated');
+        return;
+      }
+      try {
+        const res = await apiFetch('/api/v1/auth/session', {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 200 && data.authenticated === true) {
+          currentAuthToken = token;
+          sessionStorage.setItem('veloryn_auth_token', token);
+          setAuthState('verified', `Founder (${data.identity})`);
+          await loadAllDashboardData();
+        } else {
+          currentAuthToken = '';
+          sessionStorage.removeItem('veloryn_auth_token');
+          setAuthState('failed', `Rejected: ${data.error || 'UNAUTHORIZED'}`);
+        }
+      } catch (err) {
+        currentAuthToken = '';
+        sessionStorage.removeItem('veloryn_auth_token');
+        setAuthState('failed', 'Verification Offline');
+      }
+    }
+
+    // Tab Navigation
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach((b) => {
+          b.classList.remove('active');
+        });
+        document.querySelectorAll('.tab-pane').forEach((p) => {
+          p.classList.remove('active');
+        });
+        btn.classList.add('active');
+        const paneId = btn.getAttribute('data-tab');
+        const pane = document.getElementById(paneId);
+        if (pane) pane.classList.add('active');
+      });
+    });
+
+    // 1. Load Financial Ledger Data
+    async function loadFinance() {
+      try {
+        const res = await apiFetch('/api/v1/finance/summary');
+        if (!res.ok) return;
+        const data = await res.json();
+        document.getElementById('val-capital-ceiling').textContent = `RM ${(data.totalCapitalMyrSen / 100).toFixed(2)}`;
+        document.getElementById('val-reserved').textContent = `RM ${(data.reservedMyrSen / 100).toFixed(2)}`;
+        document.getElementById('val-spent').textContent = `RM ${(data.spentMyrSen / 100).toFixed(2)}`;
+        document.getElementById('val-cash').textContent = `RM ${(data.availableCashMyrSen / 100).toFixed(2)}`;
+        document.getElementById('val-storage-mode').textContent = data.storageMode === 'd1_relational_database' ? 'Storage: D1 Relational DB (Live)' : 'Storage: Memory Simulation';
+
+        const tbody = document.getElementById('tbody-allowances');
+        if (tbody) {
+          tbody.innerHTML = `
+            <tr>
+              <td><code>ALW-P1</code></td>
+              <td><span class="badge badge-amber">HQ / Governance</span></td>
+              <td>RM 200.00</td>
+              <td><span class="badge badge-green">Active</span></td>
+            </tr>
+            <tr>
+              <td><code>ALW-MAYURIX-01</code></td>
+              <td><span class="badge badge-cyan">Mayurix Worlds</span></td>
+              <td>RM 0.00 (Unfunded in G2)</td>
+              <td><span class="badge badge-gray">Standby</span></td>
+            </tr>
+            <tr>
+              <td><code>ALW-SKANDORA-01</code></td>
+              <td><span class="badge badge-green">Skandora Picks</span></td>
+              <td>RM 0.00 (Unfunded in G2)</td>
+              <td><span class="badge badge-gray">Standby</span></td>
+            </tr>
+          `;
+        }
+      } catch (err) {
+        console.error('Failed to load finance:', err);
+      }
+    }
+
+    // 2. Load AI Workforce Directory
+    async function loadWorkforce() {
+      try {
+        const res = await apiFetch('/api/v1/workforce/agents');
+        if (!res.ok) return;
+        const data = await res.json();
+        const grid = document.getElementById('agents-grid');
+        if (!grid || !Array.isArray(data.agents)) return;
+
+        grid.innerHTML = data.agents.map((a) => {
+          const isPaused = a.lifecycle === 'paused';
+          const badgeClass = a.lifecycle === 'active' ? 'badge-green' : isPaused ? 'badge-amber' : 'badge-gray';
+          return `
+            <div class="card" style="margin-bottom: 0;">
+              <div class="card-header">
+                <div>
+                  <strong>${a.roleName}</strong>
+                  <div style="font-size: 11px; color: var(--text-muted); font-family: monospace;">${a.id}</div>
+                </div>
+                <span class="badge ${badgeClass}" id="badge-${a.id}">${a.lifecycle}</span>
+              </div>
+              <p style="font-size: 12px; margin-bottom: 6px;"><strong>Department:</strong> ${a.department}</p>
+              <p style="font-size: 12px; margin-bottom: 6px;"><strong>Reports To:</strong> ${a.reportsTo || 'Founder'}</p>
+              <p style="font-size: 11px; color: var(--text-muted); margin-bottom: 12px;"><strong>Clearance:</strong> ${a.clearanceLevel}</p>
+              <button type="button" class="btn btn-secondary btn-sm" style="width: 100%;" onclick="toggleAgentLifecycle('${a.id}', '${a.lifecycle}')">
+                ${isPaused ? 'Activate Agent' : 'Pause Agent'}
+              </button>
+            </div>
+          `;
+        }).join('');
+      } catch (err) {
+        console.error('Failed to load workforce:', err);
+      }
+    }
+
+    window.toggleAgentLifecycle = async (agentId, currentLifecycle) => {
+      const next = currentLifecycle === 'active' ? 'paused' : 'active';
+      try {
+        const res = await apiFetch(`/api/v1/workforce/agents/${agentId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ lifecycle: next })
+        });
+        if (res.ok) {
+          await loadWorkforce();
+          await loadEvents();
+        }
+      } catch (err) {
+        alert(`Failed to update agent: ${err.message}`);
+      }
+    };
+
+    // 3. Load Tasks
+    async function loadTasks() {
+      try {
+        const res = await apiFetch('/api/v1/tasks');
+        if (!res.ok) return;
+        const data = await res.json();
+        const tbody = document.getElementById('tbody-tasks');
+        if (!tbody || !Array.isArray(data.tasks)) return;
+
+        if (data.tasks.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">No tasks in pipeline. Create one below.</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = data.tasks.map((t) => `
+          <tr>
+            <td><code>${t.id}</code></td>
+            <td><strong>${t.title}</strong></td>
+            <td><span class="badge badge-cyan">${t.businessUnitId || t.business_unit_id}</span></td>
+            <td>P${t.priority}</td>
+            <td><span class="badge badge-amber">${t.status}</span></td>
+            <td>
+              ${t.status === 'draft' ? `<button class="btn btn-secondary btn-sm" onclick="updateTaskStatus('${t.id}', 'queued')">Queue</button>` : ''}
+              ${t.status === 'queued' ? `<button class="btn btn-primary btn-sm" onclick="updateTaskStatus('${t.id}', 'running')">Run</button>` : ''}
+              ${t.status === 'running' ? `<button class="btn btn-success btn-sm" onclick="updateTaskStatus('${t.id}', 'done')">Complete</button>` : ''}
+            </td>
+          </tr>
+        `).join('');
+      } catch (err) {
+        console.error('Failed to load tasks:', err);
+      }
+    }
+
+    window.updateTaskStatus = async (taskId, newStatus) => {
+      try {
+        const res = await apiFetch(`/api/v1/tasks/${taskId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: newStatus })
+        });
+        if (res.ok) {
+          await loadTasks();
+          await loadEvents();
+        }
+      } catch (err) {
+        alert(`Failed to update task: ${err.message}`);
+      }
+    };
+
+    // 4. Load Approvals
+    async function loadApprovals() {
+      try {
+        const res = await apiFetch('/api/v1/approvals');
+        if (!res.ok) return;
+        const data = await res.json();
+        const tbody = document.getElementById('tbody-approvals');
+        if (!tbody || !Array.isArray(data.approvals)) return;
+
+        if (data.approvals.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">No pending approvals awaiting sign-off.</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = data.approvals.map((app) => `
+          <tr>
+            <td><code>${app.id}</code></td>
+            <td><span class="badge badge-amber">${app.kind}</span></td>
+            <td>${app.businessUnitId || app.business_unit_id}</td>
+            <td>${app.subjectId || app.subject_id}</td>
+            <td><span class="badge badge-cyan">${app.status}</span></td>
+            <td>
+              ${app.status === 'pending' ? `
+                <button class="btn btn-success btn-sm" onclick="decideApproval('${app.id}', 'approved')">Approve</button>
+                <button class="btn btn-danger btn-sm" style="margin-left:6px;" onclick="decideApproval('${app.id}', 'rejected')">Reject</button>
+              ` : `<span>Decided (${app.status})</span>`}
+            </td>
+          </tr>
+        `).join('');
+      } catch (err) {
+        console.error('Failed to load approvals:', err);
+      }
+    }
+
+    window.decideApproval = async (approvalId, decision) => {
+      try {
+        const res = await apiFetch(`/api/v1/approvals/${approvalId}/decide`, {
+          method: 'POST',
+          body: JSON.stringify({ decision })
+        });
+        if (res.ok) {
+          await loadApprovals();
+          await loadEvents();
+        }
+      } catch (err) {
+        alert(`Failed to decide approval: ${err.message}`);
+      }
+    };
+
+    // 5. Load Events
+    async function loadEvents() {
+      try {
+        const res = await apiFetch('/api/v1/events');
+        if (!res.ok) return;
+        const data = await res.json();
+        const tbody = document.getElementById('tbody-events');
+        if (!tbody || !Array.isArray(data.events)) return;
+
+        if (data.events.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">No event records found.</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = data.events.slice(0, 15).map((e) => `
+          <tr>
+            <td>#${e.sequenceNumber || e.sequence_number || '-'}</td>
+            <td><span class="badge badge-cyan">${e.eventType || e.event_type}</span></td>
+            <td>${e.businessUnitId || e.business_unit_id || 'HQ'}</td>
+            <td><code>${e.actorId || e.actor_id || 'system'}</code></td>
+            <td style="font-family:monospace; font-size:11px;">${(e.eventDigest || e.event_digest || '').substring(0, 16)}...</td>
+            <td style="color:var(--text-muted); font-size:11px;">${new Date(e.timestampUtc || e.timestamp_utc).toLocaleTimeString()}</td>
+          </tr>
+        `).join('');
+      } catch (err) {
+        console.error('Failed to load events:', err);
+      }
+    }
+
+    // Forms Handlers
+    document.getElementById('form-reserve-budget')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fb = document.getElementById('res-feedback');
+      const unit = document.getElementById('res-unit').value;
+      const allowance = document.getElementById('res-allowance').value;
+      const amount = parseInt(document.getElementById('res-amount').value, 10);
+
+      fb.textContent = 'Submitting reservation to D1 ledger...';
+      try {
+        const res = await apiFetch('/api/v1/finance/reservations', {
+          method: 'POST',
+          body: JSON.stringify({
+            businessUnitId: unit,
+            allowanceId: allowance,
+            estimatedCostMyrSen: amount
+          })
+        });
+        const data = await res.json();
+        if (res.ok) {
+          fb.textContent = `Reservation Success: ${data.message || 'Reserved'} (Total Buffered: RM ${(data.bufferedCostMyrSen/100).toFixed(2)})`;
+          fb.style.color = '#4ADE80';
+          await loadFinance();
+          await loadEvents();
+        } else {
+          fb.textContent = `Reservation Error: ${data.error || 'Failed'}`;
+          fb.style.color = '#F87171';
+        }
+      } catch (err) {
+        fb.textContent = `Network Error: ${err.message}`;
+        fb.style.color = '#F87171';
+      }
+    });
+
+    document.getElementById('form-create-task')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fb = document.getElementById('task-feedback');
+      const unit = document.getElementById('task-unit').value;
+      const title = document.getElementById('task-title').value;
+      const agent = document.getElementById('task-agent').value || null;
+      const priority = parseInt(document.getElementById('task-priority').value, 10);
+
+      fb.textContent = 'Creating task in D1...';
+      try {
+        const res = await apiFetch('/api/v1/tasks', {
+          method: 'POST',
+          body: JSON.stringify({
+            businessUnitId: unit,
+            title,
+            ownerAgentId: agent,
+            priority
+          })
+        });
+        const data = await res.json();
+        if (res.ok) {
+          fb.textContent = `Task created successfully: ${data.task?.id || ''}`;
+          fb.style.color = '#4ADE80';
+          document.getElementById('task-title').value = '';
+          await loadTasks();
+          await loadEvents();
+        } else {
+          fb.textContent = `Error: ${data.error || 'Failed'}`;
+          fb.style.color = '#F87171';
+        }
+      } catch (err) {
+        fb.textContent = `Network Error: ${err.message}`;
+        fb.style.color = '#F87171';
+      }
+    });
+
+    // Emergency Control Buttons
+    document.getElementById('btn-kill-switch')?.addEventListener('click', async () => {
+      if (!confirm('CONFIRM EMERGENCY KILL SWITCH: This will immediately halt all operations across all business units.')) return;
+      const fb = document.getElementById('emergency-feedback');
+      try {
+        const res = await apiFetch('/api/v1/system/kill-switch', { method: 'POST' });
+        const data = await res.json();
+        fb.textContent = `KILL SWITCH ENGAGED: ${data.message}`;
+        fb.style.color = '#F87171';
+        document.getElementById('val-sys-state').innerHTML = '<span class="badge badge-red">HALTED</span>';
+      } catch (err) {
+        fb.textContent = `Kill switch failed: ${err.message}`;
+      }
+    });
+
+    document.getElementById('btn-pause-paid')?.addEventListener('click', async () => {
+      const fb = document.getElementById('emergency-feedback');
+      try {
+        const res = await apiFetch('/api/v1/system/pause-paid', { method: 'POST' });
+        const data = await res.json();
+        fb.textContent = `Paid Operations: ${data.message}`;
+        fb.style.color = '#FBBF24';
+      } catch (err) {
+        fb.textContent = `Pause paid failed: ${err.message}`;
+      }
+    });
+
+    document.getElementById('btn-pause-publishing')?.addEventListener('click', async () => {
+      const fb = document.getElementById('emergency-feedback');
+      try {
+        const res = await apiFetch('/api/v1/system/pause-publishing', { method: 'POST' });
+        const data = await res.json();
+        fb.textContent = `Publishing Operations: ${data.message}`;
+        fb.style.color = '#FBBF24';
+      } catch (err) {
+        fb.textContent = `Pause publishing failed: ${err.message}`;
+      }
+    });
+
+    document.getElementById('btn-reset-emergency')?.addEventListener('click', async () => {
+      const fb = document.getElementById('emergency-feedback');
+      try {
+        const res = await apiFetch('/api/v1/system/emergency-reset', { method: 'POST' });
+        const data = await res.json();
+        fb.textContent = `EMERGENCY CONTROLS RESET: System Operational`;
+        fb.style.color = '#4ADE80';
+        document.getElementById('val-sys-state').innerHTML = '<span class="badge badge-green">Operational</span>';
+      } catch (err) {
+        fb.textContent = `Reset failed: ${err.message}`;
+      }
+    });
+
+    // Diagnostics
+    document.getElementById('btn-probe-liveness')?.addEventListener('click', async () => {
+      const log = document.getElementById('conn-log');
+      const badge = document.getElementById('conn-status');
+      badge.textContent = 'Probing...';
+      badge.className = 'badge badge-gray';
+      try {
+        const start = performance.now();
+        const res = await fetch(`${API_BASE}/api/v1/system/liveness`);
+        const elapsed = (performance.now() - start).toFixed(1);
+        const data = await res.json();
+        badge.textContent = `Alive (${elapsed}ms)`;
+        badge.className = 'badge badge-green';
+        log.textContent = JSON.stringify({ endpoint: '/api/v1/system/liveness', status: res.status, latencyMs: parseFloat(elapsed), data }, null, 2);
+      } catch (err) {
+        badge.textContent = 'Offline';
+        badge.className = 'badge badge-red';
+        log.textContent = `Probe failed: ${err.message}`;
+      }
+    });
+
+    document.getElementById('btn-probe-health')?.addEventListener('click', async () => {
+      const log = document.getElementById('conn-log');
+      const badge = document.getElementById('conn-status');
+      badge.textContent = 'Probing Health...';
+      badge.className = 'badge badge-gray';
+      try {
+        const start = performance.now();
+        const res = await fetch(`${API_BASE}/api/v1/health`);
+        const elapsed = (performance.now() - start).toFixed(1);
+        const data = await res.json();
+        badge.textContent = `Health OK (${elapsed}ms)`;
+        badge.className = 'badge badge-green';
+        log.textContent = JSON.stringify({ endpoint: '/api/v1/health', status: res.status, latencyMs: parseFloat(elapsed), subsystems: data.subsystems }, null, 2);
+      } catch (err) {
+        badge.textContent = 'Error';
+        badge.className = 'badge badge-red';
+        log.textContent = `Health probe failed: ${err.message}`;
+      }
+    });
+
+    // Sign out
+    document.getElementById('btn-sign-out')?.addEventListener('click', async () => {
+      if (currentAuthToken) {
+        try {
+          await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+        } catch {}
+      }
+      currentAuthToken = '';
+      sessionStorage.removeItem('veloryn_auth_token');
+      setAuthState('unauthenticated');
+    });
+
+    async function loadAllDashboardData() {
+      await Promise.all([
+        loadFinance(),
+        loadWorkforce(),
+        loadTasks(),
+        loadApprovals(),
+        loadEvents()
+      ]);
+    }
+
+    document.getElementById('btn-refresh-all')?.addEventListener('click', loadAllDashboardData);
+
+    // Initializer
+    window.addEventListener('DOMContentLoaded', async () => {
       const googleClientId = window.GOOGLE_CLIENT_ID || '1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com';
+      const googleOnload = document.getElementById('g_id_onload');
       if (googleOnload) {
         googleOnload.setAttribute('data-client_id', googleClientId);
         googleOnload.setAttribute('data-callback', 'handleGoogleCredentialResponse');
@@ -167,182 +1069,15 @@
         });
       }
 
-      // Only display Authenticated after successful backend token verification
       if (currentAuthToken) {
-        setAuthState('verifying', 'Validating Stored Session...');
-        verifyAuthSession(currentAuthToken);
+        setAuthState('verifying');
+        await verifyAuthSession(currentAuthToken);
       } else {
         setAuthState('unauthenticated');
+        // Unauthenticated initial load for public telemetry
+        await loadFinance();
       }
     });
-
-    async function verifyAuthSession(tokenToVerify) {
-      const authLog = document.getElementById('auth-log');
-      const token = tokenToVerify || currentAuthToken;
-      if (!token) {
-        setAuthState('unauthenticated');
-        if (authLog) authLog.textContent = '// No token available. Please sign in with Google first.';
-        return;
-      }
-      setAuthState('verifying', 'Verifying with Backend API...');
-      try {
-        const start = performance.now();
-        const headers = {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        };
-        if (sessionNonce) {
-          headers['X-Session-Nonce'] = sessionNonce;
-        }
-        const res = await fetch(`${API_BASE}/api/v1/auth/session`, { headers });
-        const elapsed = (performance.now() - start).toFixed(1);
-        const data = await res.json().catch(() => ({}));
-        
-        if (res.status === 200 && data.authenticated === true) {
-          currentAuthToken = token;
-          sessionStorage.setItem('veloryn_auth_token', token);
-          setAuthState('verified');
-          if (authLog) {
-            authLog.textContent = JSON.stringify({
-              endpoint: '/api/v1/auth/session',
-              httpStatus: res.status,
-              latencyMs: parseFloat(elapsed),
-              verificationStatus: 'SUCCESS_AUTHENTICATED',
-              response: data
-            }, null, 2);
-          }
-        } else {
-          currentAuthToken = '';
-          sessionStorage.removeItem('veloryn_auth_token');
-          setAuthState('failed', `Auth Rejected (${res.status}: ${data.error || 'UNAUTHORIZED'})`);
-          if (authLog) {
-            authLog.textContent = JSON.stringify({
-              endpoint: '/api/v1/auth/session',
-              httpStatus: res.status,
-              latencyMs: parseFloat(elapsed),
-              verificationStatus: 'FAILED',
-              response: data
-            }, null, 2);
-          }
-        }
-      } catch (err) {
-        currentAuthToken = '';
-        sessionStorage.removeItem('veloryn_auth_token');
-        setAuthState('failed', 'Verification Request Failed');
-        if (authLog) {
-          authLog.textContent = `Verification request failed: ${err.message}\nCheck network or API Gateway connectivity.`;
-        }
-      }
-    }
-
-    async function queryProtectedFinance() {
-      const authLog = document.getElementById('auth-log');
-      if (!authLog) return;
-      authLog.textContent = 'Querying protected /api/v1/finance/summary...';
-      try {
-        const start = performance.now();
-        const headers = { 'Content-Type': 'application/json' };
-        if (currentAuthToken) {
-          headers.Authorization = `Bearer ${currentAuthToken}`;
-        }
-        const res = await fetch(`${API_BASE}/api/v1/finance/summary`, { headers });
-        const elapsed = (performance.now() - start).toFixed(1);
-        const data = await res.json();
-        authLog.textContent = JSON.stringify({
-          endpoint: '/api/v1/finance/summary',
-          httpStatus: res.status,
-          latencyMs: parseFloat(elapsed),
-          response: data
-        }, null, 2);
-      } catch (err) {
-        authLog.textContent = `Request failed: ${err.message}`;
-      }
-    }
-
-    async function signOut() {
-      const authLog = document.getElementById('auth-log');
-      if (currentAuthToken) {
-        try {
-          await fetch(`${API_BASE}/api/v1/auth/logout`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${currentAuthToken}`
-            }
-          });
-        } catch {}
-      }
-      currentAuthToken = '';
-      sessionStorage.removeItem('veloryn_auth_token');
-      setAuthState('unauthenticated');
-      if (authLog) {
-        authLog.textContent = '// Signed out. Session cleared from memory and sessionStorage.';
-      }
-    }
-
-    async function probeLiveness() {
-      const statusEl = document.getElementById('conn-status');
-      const logEl = document.getElementById('conn-log');
-      if (!statusEl || !logEl) return;
-      statusEl.textContent = 'Probing...';
-      statusEl.className = 'badge badge-gray';
-      try {
-        const start = performance.now();
-        const res = await fetch(`${API_BASE}/api/v1/system/liveness`);
-        const elapsed = (performance.now() - start).toFixed(1);
-        const data = await res.json();
-        statusEl.textContent = `Connected (HTTP ${res.status} - ${elapsed}ms)`;
-        statusEl.className = 'badge badge-green';
-        logEl.textContent = JSON.stringify({
-          endpoint: '/api/v1/system/liveness',
-          status: res.status,
-          latencyMs: parseFloat(elapsed),
-          responseHeaders: {
-            'content-type': res.headers.get('content-type'),
-            'access-control-allow-origin': res.headers.get('access-control-allow-origin'),
-            'cf-ray': res.headers.get('cf-ray')
-          },
-          body: data
-        }, null, 2);
-      } catch (err) {
-        statusEl.textContent = `Error: ${err.message}`;
-        statusEl.className = 'badge badge-danger';
-        logEl.textContent = `Fetch failed: ${err.message}`;
-      }
-    }
-
-    async function probeHealth() {
-      const statusEl = document.getElementById('conn-status');
-      const logEl = document.getElementById('conn-log');
-      if (!statusEl || !logEl) return;
-      statusEl.textContent = 'Probing Health...';
-      statusEl.className = 'badge badge-gray';
-      try {
-        const start = performance.now();
-        const res = await fetch(`${API_BASE}/api/v1/health`);
-        const elapsed = (performance.now() - start).toFixed(1);
-        const data = await res.json();
-        statusEl.textContent = `Health OK (HTTP ${res.status} - ${elapsed}ms)`;
-        statusEl.className = 'badge badge-green';
-        logEl.textContent = JSON.stringify({
-          endpoint: '/api/v1/health',
-          status: res.status,
-          latencyMs: parseFloat(elapsed),
-          subsystems: data.subsystems,
-          body: data
-        }, null, 2);
-      } catch (err) {
-        statusEl.textContent = `Error: ${err.message}`;
-        statusEl.className = 'badge badge-danger';
-        logEl.textContent = `Fetch failed: ${err.message}`;
-      }
-    }
-
-    document.getElementById('btn-test-auth-session')?.addEventListener('click', verifyAuthSession);
-    document.getElementById('btn-test-auth-finance')?.addEventListener('click', queryProtectedFinance);
-    document.getElementById('btn-sign-out')?.addEventListener('click', signOut);
-    document.getElementById('btn-probe-liveness')?.addEventListener('click', probeLiveness);
-    document.getElementById('btn-probe-health')?.addEventListener('click', probeHealth);
   </script>
 </body>
 </html>

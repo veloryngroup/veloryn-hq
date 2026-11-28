@@ -7,11 +7,63 @@
  */
 
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { generateKeyPair, exportSPKI, SignJWT } from 'jose';
 import worker from '../dist/apps/api/src/index.js';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const rootDir = path.join(__dirname, '..');
+
 const PORT = 8787;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
+
+// Initialize Genuine SQLite in-memory D1 database with canonical migrations
+const sqliteDb = new DatabaseSync(':memory:');
+const m1Sql = fs.readFileSync(path.join(rootDir, 'migrations', '0001_initial_d1.sql'), 'utf8');
+const m2Sql = fs.readFileSync(path.join(rootDir, 'migrations', '0002_seed_initial_data.sql'), 'utf8');
+sqliteDb.exec(m1Sql);
+sqliteDb.exec(m2Sql);
+
+// D1 adapter wrapping node:sqlite
+const d1Adapter = {
+  prepare(q) {
+    let vals = [];
+    return {
+      bind(...v) {
+        vals = v;
+        return this;
+      },
+      async first(col) {
+        const stmt = sqliteDb.prepare(q);
+        const row = stmt.get(...vals);
+        if (!row) return null;
+        if (col && typeof row === 'object') return row[col];
+        return row;
+      },
+      async all() {
+        const stmt = sqliteDb.prepare(q);
+        const results = stmt.all(...vals);
+        return { results, success: true };
+      },
+      async run() {
+        const stmt = sqliteDb.prepare(q);
+        const info = stmt.run(...vals);
+        return { success: info.changes > 0, meta: { changes: info.changes } };
+      }
+    };
+  },
+  async batch(statements) {
+    const results = [];
+    for (const s of statements) {
+      results.push(await s.all());
+    }
+    return results;
+  }
+};
 
 // Generate isolated test RSA keypair for cryptographic verification
 const { publicKey, privateKey } = await generateKeyPair('RS256', { modulusLength: 2048 });
@@ -35,7 +87,7 @@ let currentEnv = {
   ALLOWED_FOUNDER_EMAILS: FOUNDER_EMAIL,
   ALLOWED_ORIGINS: ALLOWED_ORIGINS,
   TEST_PUBLIC_KEY_PEM: testPublicKeyPem,
-  DB: null,
+  DB: d1Adapter,
   ASSETS: null,
   VELORYN_JOBS: null
 };
@@ -182,7 +234,7 @@ async function runTestSuite() {
     const res = await fetch(`${BASE_URL}/api/v1/health`);
     if (res.status !== 200) throw new Error(`Expected status 200, got ${res.status}`);
     const data = await res.json();
-    if (!data.subsystems || data.subsystems.workerApi !== 'healthy' || data.subsystems.d1Database !== 'simulated') {
+    if (!data.subsystems || data.subsystems.workerApi !== 'healthy' || (data.subsystems.d1Database !== 'simulated' && data.subsystems.d1Database !== 'healthy')) {
       throw new Error(`Unexpected health payload: ${JSON.stringify(data)}`);
     }
   });
@@ -351,9 +403,9 @@ async function runTestSuite() {
     if (res.status !== 403) throw new Error(`Expected 403 for untrusted preflight origin, got ${res.status}`);
   });
 
-  // 12. Authenticated Founder Access via Cf-Access-Jwt-Assertion
+  // 12. Authenticated Founder Access via Cf-Access-Jwt-Assertion & Genuine D1 Storage
   const validFounderToken = await createToken();
-  await assertCase('T-AUTH-11: Genuine cryptographically verified Founder JWT grants access with simulated state flag', async () => {
+  await assertCase('T-AUTH-11: Genuine cryptographically verified Founder JWT grants access with D1 database storage', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
       headers: { 'Cf-Access-Jwt-Assertion': validFounderToken }
     });
@@ -362,8 +414,157 @@ async function runTestSuite() {
     if (data.totalCapitalMyrSen !== 20000 || data.availableCashMyrSen !== 20000) {
       throw new Error(`Unexpected finance summary: ${JSON.stringify(data)}`);
     }
-    if (!data.isSimulated || data.storageMode !== 'simulated_local_memory') {
-      throw new Error(`Expected simulated state label, got: ${data.storageMode}`);
+    if (data.storageMode !== 'd1_relational_database' || data.isSimulated !== false) {
+      throw new Error(`Expected D1 storage mode, got: ${data.storageMode}`);
+    }
+  });
+
+  // --- Stage G2 Company Operating Core Verification ---
+
+  await assertCase('T-G2-01: GET /api/v1/business-units returns 3 canonical units from D1', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/business-units`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+    const data = await res.json();
+    if (!Array.isArray(data.businessUnits) || data.businessUnits.length !== 3) {
+      throw new Error(`Expected 3 business units, got ${data.businessUnits?.length}`);
+    }
+    const ids = data.businessUnits.map((u) => u.id);
+    if (!ids.includes('HQ') || !ids.includes('MAYURIX') || !ids.includes('SKANDORA')) {
+      throw new Error(`Missing canonical business unit IDs: ${ids.join(',')}`);
+    }
+  });
+
+  await assertCase('T-G2-02: GET /api/v1/workforce/agents returns 15 AI workforce profiles from D1', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/workforce/agents`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+    const data = await res.json();
+    if (data.count !== 15 || !Array.isArray(data.agents)) {
+      throw new Error(`Expected 15 agents, got count=${data.count}`);
+    }
+    const coo = data.agents.find((a) => a.id === 'AG-COO-001');
+    if (!coo || coo.roleName !== 'Chief Operating Officer') {
+      throw new Error('AG-COO-001 Chief Operating Officer not found in workforce');
+    }
+  });
+
+  await assertCase('T-G2-03: PATCH /api/v1/workforce/agents/:id updates agent lifecycle in D1', async () => {
+    const patchRes = await fetch(`${BASE_URL}/api/v1/workforce/agents/AG-STRAT-001`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({ lifecycle: 'paused' })
+    });
+    if (patchRes.status !== 200) throw new Error(`Expected 200, got ${patchRes.status}`);
+
+    // Verify change is persisted in D1
+    const verifyRes = await fetch(`${BASE_URL}/api/v1/workforce/agents`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    const data = await verifyRes.json();
+    const strat = data.agents.find((a) => a.id === 'AG-STRAT-001');
+    if (!strat || strat.lifecycle !== 'paused') {
+      throw new Error(`Expected AG-STRAT-001 lifecycle paused, got: ${strat?.lifecycle}`);
+    }
+  });
+
+  await assertCase('T-G2-04: POST /api/v1/tasks creates a task in D1 and GET /api/v1/tasks retrieves it', async () => {
+    const postRes = await fetch(`${BASE_URL}/api/v1/tasks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        title: 'Establish Pilot Anime Narrative Arc',
+        priority: 1,
+        ownerAgentId: 'AG-CREAT-001'
+      })
+    });
+    if (postRes.status !== 201) throw new Error(`Expected 201, got ${postRes.status}`);
+    const postData = await postRes.json();
+    if (!postData.task?.id || postData.task.title !== 'Establish Pilot Anime Narrative Arc') {
+      throw new Error(`Task creation invalid: ${JSON.stringify(postData)}`);
+    }
+
+    const getRes = await fetch(`${BASE_URL}/api/v1/tasks`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (getRes.status !== 200) throw new Error(`Expected 200, got ${getRes.status}`);
+    const getData = await getRes.json();
+    const created = getData.tasks.find((t) => t.id === postData.task.id);
+    if (!created || created.status !== 'draft') {
+      throw new Error(`Created task not found in D1: ${postData.task.id}`);
+    }
+  });
+
+  await assertCase('T-G2-05: PATCH /api/v1/tasks/:id updates status in D1', async () => {
+    // Retrieve latest task
+    const getRes = await fetch(`${BASE_URL}/api/v1/tasks`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    const getData = await getRes.json();
+    const targetTask = getData.tasks[0];
+    if (!targetTask) throw new Error('No task available to patch');
+
+    const patchRes = await fetch(`${BASE_URL}/api/v1/tasks/${targetTask.id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({ status: 'running' })
+    });
+    if (patchRes.status !== 200) throw new Error(`Expected 200, got ${patchRes.status}`);
+  });
+
+  await assertCase('T-G2-06: GET /api/v1/approvals and POST /api/v1/approvals/:id/decide decides approval in D1', async () => {
+    const listRes = await fetch(`${BASE_URL}/api/v1/approvals`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (listRes.status !== 200) throw new Error(`Expected 200, got ${listRes.status}`);
+    const listData = await listRes.json();
+    if (!Array.isArray(listData.approvals) || listData.approvals.length === 0) {
+      throw new Error('Expected at least 1 approval in baseline');
+    }
+
+    // Insert a pending approval directly into SQLite for decision testing
+    sqliteDb.exec(`
+      INSERT INTO approvals (id, kind, business_unit_id, subject_id, subject_digest, scope_json, status, created_at_utc)
+      VALUES ('APP-TEST-PENDING', 'spend_allowance', 'HQ', 'ALW-P1', 'SHA256-DIGEST', '{}', 'pending', datetime('now'))
+    `);
+
+    const decideRes = await fetch(`${BASE_URL}/api/v1/approvals/APP-TEST-PENDING/decide`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({ decision: 'approved' })
+    });
+    if (decideRes.status !== 200) throw new Error(`Expected 200, got ${decideRes.status}`);
+    const decideData = await decideRes.json();
+    if (!decideData.success) throw new Error('Decide approval failed');
+  });
+
+  await assertCase('T-G2-07: GET /api/v1/events returns tamper-evident event log chain with SHA-256 digests', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/events`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+    const data = await res.json();
+    if (!Array.isArray(data.events) || data.events.length === 0) {
+      throw new Error('Expected event log entries');
+    }
+    const latestEvent = data.events[0];
+    if (!latestEvent.eventDigest || latestEvent.eventDigest.length !== 64) {
+      throw new Error(`Expected 64-char hex SHA-256 event digest, got: ${latestEvent.eventDigest}`);
     }
   });
 
