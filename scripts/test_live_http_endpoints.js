@@ -318,6 +318,39 @@ async function runTestSuite() {
     }
   });
 
+  await assertCase('T-CORS-01: OPTIONS preflight with X-Session-Nonce from allowed origin returns 200 and allowed headers', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/auth/session`, {
+      method: 'OPTIONS',
+      headers: {
+        'Origin': 'https://veloryn-portal.pages.dev',
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'Content-Type, Authorization, X-Session-Nonce'
+      }
+    });
+    if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
+    const allowHeaders = res.headers.get('access-control-allow-headers') || '';
+    if (!allowHeaders.includes('X-Session-Nonce')) {
+      throw new Error(`Expected X-Session-Nonce in Access-Control-Allow-Headers, got: ${allowHeaders}`);
+    }
+    const allowOrigin = res.headers.get('access-control-allow-origin');
+    if (allowOrigin !== 'https://veloryn-portal.pages.dev') {
+      throw new Error(`Expected matched origin https://veloryn-portal.pages.dev, got: ${allowOrigin}`);
+    }
+  });
+
+  await assertCase('T-CORS-02: OPTIONS preflight from untrusted origin rejected with 403', async () => {
+    currentEnv.ENVIRONMENT = 'staging';
+    const res = await fetch(`${BASE_URL}/api/v1/auth/session`, {
+      method: 'OPTIONS',
+      headers: {
+        'Origin': 'https://malicious-origin.com',
+        'Access-Control-Request-Method': 'GET'
+      }
+    });
+    currentEnv.ENVIRONMENT = 'local_test';
+    if (res.status !== 403) throw new Error(`Expected 403 for untrusted preflight origin, got ${res.status}`);
+  });
+
   // 12. Authenticated Founder Access via Cf-Access-Jwt-Assertion
   const validFounderToken = await createToken();
   await assertCase('T-AUTH-11: Genuine cryptographically verified Founder JWT grants access with simulated state flag', async () => {

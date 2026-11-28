@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' https://accounts.google.com; script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; frame-src https://accounts.google.com; connect-src 'self' https://veloryn-api.veloryn-hq.workers.dev https://accounts.google.com;">
   <title>Veloryn Group - AI Media HQ (G1 Foundation Prototype)</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #121D31; color: #F5F7FB; margin: 0; padding: 24px; line-height: 1.5; }
@@ -108,19 +109,6 @@
     const API_BASE = 'https://veloryn-api.veloryn-hq.workers.dev';
     let currentAuthToken = sessionStorage.getItem('veloryn_auth_token') || '';
 
-    function updateAuthBadge() {
-      const badge = document.getElementById('auth-state-badge');
-      if (!badge) return;
-      if (currentAuthToken) {
-        badge.textContent = 'Authenticated (Session Active)';
-        badge.className = 'badge badge-green';
-      } else {
-        badge.textContent = 'Unauthenticated';
-        badge.className = 'badge badge-gray';
-      }
-    }
-    updateAuthBadge();
-
     // Cryptographic Session Nonce for CSRF and Replay Protection
     let sessionNonce = sessionStorage.getItem('veloryn_auth_nonce');
     if (!sessionNonce) {
@@ -130,16 +118,34 @@
       sessionStorage.setItem('veloryn_auth_nonce', sessionNonce);
     }
 
+    function setAuthState(state, message) {
+      const badge = document.getElementById('auth-state-badge');
+      if (!badge) return;
+      if (state === 'verified') {
+        badge.textContent = 'Authenticated (Session Active)';
+        badge.className = 'badge badge-green';
+      } else if (state === 'verifying') {
+        badge.textContent = message || 'Verifying with Backend API...';
+        badge.className = 'badge badge-teal';
+      } else if (state === 'failed') {
+        badge.textContent = message || 'Authentication Rejected';
+        badge.className = 'badge badge-danger';
+      } else {
+        badge.textContent = 'Unauthenticated';
+        badge.className = 'badge badge-gray';
+      }
+    }
+
     // Google Identity Services Credential Response Handler
     window.handleGoogleCredentialResponse = (response) => {
       const authLog = document.getElementById('auth-log');
       if (response?.credential) {
-        currentAuthToken = response.credential;
-        sessionStorage.setItem('veloryn_auth_token', currentAuthToken);
-        updateAuthBadge();
+        const rawToken = response.credential;
+        setAuthState('verifying', 'Verifying Token with API Gateway...');
         if (authLog) {
-          authLog.textContent = `Google ID Token received successfully.\nToken length: ${currentAuthToken.length} chars.\nSession Nonce: ${sessionNonce}\nClick "Verify Session" to execute cryptographic verification against Worker API.`;
+          authLog.textContent = `Google ID Token received from Google Identity Services (${rawToken.length} chars).\nSession Nonce: ${sessionNonce}\nSubmitting to ${API_BASE}/api/v1/auth/session for genuine cryptographic verification...`;
         }
+        verifyAuthSession(rawToken);
       }
     };
 
@@ -160,32 +166,72 @@
           auto_select: false
         });
       }
+
+      // Only display Authenticated after successful backend token verification
+      if (currentAuthToken) {
+        setAuthState('verifying', 'Validating Stored Session...');
+        verifyAuthSession(currentAuthToken);
+      } else {
+        setAuthState('unauthenticated');
+      }
     });
 
-    async function verifyAuthSession() {
+    async function verifyAuthSession(tokenToVerify) {
       const authLog = document.getElementById('auth-log');
-      if (!authLog) return;
-      authLog.textContent = 'Verifying cryptographic session against /api/v1/auth/session...';
+      const token = tokenToVerify || currentAuthToken;
+      if (!token) {
+        setAuthState('unauthenticated');
+        if (authLog) authLog.textContent = '// No token available. Please sign in with Google first.';
+        return;
+      }
+      setAuthState('verifying', 'Verifying with Backend API...');
       try {
         const start = performance.now();
-        const headers = { 'Content-Type': 'application/json' };
-        if (currentAuthToken) {
-          headers.Authorization = `Bearer ${currentAuthToken}`;
-        }
+        const headers = {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        };
         if (sessionNonce) {
           headers['X-Session-Nonce'] = sessionNonce;
         }
         const res = await fetch(`${API_BASE}/api/v1/auth/session`, { headers });
         const elapsed = (performance.now() - start).toFixed(1);
-        const data = await res.json();
-        authLog.textContent = JSON.stringify({
-          endpoint: '/api/v1/auth/session',
-          httpStatus: res.status,
-          latencyMs: parseFloat(elapsed),
-          response: data
-        }, null, 2);
+        const data = await res.json().catch(() => ({}));
+        
+        if (res.status === 200 && data.authenticated === true) {
+          currentAuthToken = token;
+          sessionStorage.setItem('veloryn_auth_token', token);
+          setAuthState('verified');
+          if (authLog) {
+            authLog.textContent = JSON.stringify({
+              endpoint: '/api/v1/auth/session',
+              httpStatus: res.status,
+              latencyMs: parseFloat(elapsed),
+              verificationStatus: 'SUCCESS_AUTHENTICATED',
+              response: data
+            }, null, 2);
+          }
+        } else {
+          currentAuthToken = '';
+          sessionStorage.removeItem('veloryn_auth_token');
+          setAuthState('failed', `Auth Rejected (${res.status}: ${data.error || 'UNAUTHORIZED'})`);
+          if (authLog) {
+            authLog.textContent = JSON.stringify({
+              endpoint: '/api/v1/auth/session',
+              httpStatus: res.status,
+              latencyMs: parseFloat(elapsed),
+              verificationStatus: 'FAILED',
+              response: data
+            }, null, 2);
+          }
+        }
       } catch (err) {
-        authLog.textContent = `Verification request failed: ${err.message}`;
+        currentAuthToken = '';
+        sessionStorage.removeItem('veloryn_auth_token');
+        setAuthState('failed', 'Verification Request Failed');
+        if (authLog) {
+          authLog.textContent = `Verification request failed: ${err.message}\nCheck network or API Gateway connectivity.`;
+        }
       }
     }
 
@@ -228,7 +274,7 @@
       }
       currentAuthToken = '';
       sessionStorage.removeItem('veloryn_auth_token');
-      updateAuthBadge();
+      setAuthState('unauthenticated');
       if (authLog) {
         authLog.textContent = '// Signed out. Session cleared from memory and sessionStorage.';
       }

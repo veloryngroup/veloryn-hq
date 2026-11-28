@@ -67,7 +67,8 @@ export default {
       'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none';",
       'Access-Control-Allow-Origin': matchedOrigin,
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Breakglass-Token, Cf-Access-Jwt-Assertion',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Breakglass-Token, Cf-Access-Jwt-Assertion, X-Session-Nonce',
+      'Access-Control-Max-Age': '86400',
       'Vary': 'Origin'
     };
 
