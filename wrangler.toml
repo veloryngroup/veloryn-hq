@@ -17,12 +17,12 @@ CLOUDFLARE_ACCESS_AUD = "staging-access-aud-placeholder"
 [[d1_databases]]
 binding = "DB"
 database_name = "veloryn-staging-d1"
-database_id = "staging-d1-placeholder-id"
+database_id = "6440e805-ba09-4e41-b582-19cb65ec62dc"
 migrations_dir = "migrations"
 
-[[r2_buckets]]
-binding = "ASSETS"
-bucket_name = "veloryn-staging-assets"
+# [[r2_buckets]]
+# binding = "ASSETS"
+# bucket_name = "veloryn-staging-assets"
 
 [[queues.producers]]
 binding = "VELORYN_JOBS"
