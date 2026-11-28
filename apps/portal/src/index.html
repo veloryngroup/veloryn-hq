@@ -65,7 +65,10 @@
       </div>
 
       <div id="google-signin-section" style="margin-top: 14px;">
-        <div id="g_id_onload"></div>
+        <div id="g_id_onload"
+          data-client_id="1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com"
+          data-callback="handleGoogleCredentialResponse"
+          data-auto_prompt="false"></div>
         <div class="g_id_signin" data-type="standard" data-size="large" data-theme="filled_blue" data-text="sign_in_with" data-shape="rectangular" data-logo_alignment="left"></div>
       </div>
 
@@ -143,11 +146,19 @@
     // Initialize Google Sign-In if client ID is configured
     window.addEventListener('DOMContentLoaded', () => {
       const googleOnload = document.getElementById('g_id_onload');
-      const googleClientId = window.GOOGLE_CLIENT_ID || 'pending-founder-google-client-id';
-      if (googleOnload && googleClientId !== 'pending-founder-google-client-id') {
+      const googleClientId = window.GOOGLE_CLIENT_ID || '1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com';
+      if (googleOnload) {
         googleOnload.setAttribute('data-client_id', googleClientId);
         googleOnload.setAttribute('data-callback', 'handleGoogleCredentialResponse');
         googleOnload.setAttribute('data-nonce', sessionNonce);
+      }
+      if (window.google?.accounts?.id) {
+        window.google.accounts.id.initialize({
+          client_id: googleClientId,
+          callback: window.handleGoogleCredentialResponse,
+          nonce: sessionNonce,
+          auto_select: false
+        });
       }
     });
 

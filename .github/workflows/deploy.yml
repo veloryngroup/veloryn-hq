@@ -1,0 +1,44 @@
+name: Veloryn Group Deployment - Cloudflare Workers & Pages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Secure Cloudflare Staging Deployment
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js Runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Locked Dependencies
+        run: npm ci
+
+      - name: Build Monorepo & Portal Bundle
+        run: node ./scripts/run_build.js
+
+      - name: Deploy Worker API Gateway
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: '712ecdec2135e14c0b11140a4c82e6bf'
+          command: deploy
+
+      - name: Deploy Portal Shell to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: '712ecdec2135e14c0b11140a4c82e6bf'
+          command: pages deploy dist/portal --project-name=veloryn-portal --commit-dirty=true
