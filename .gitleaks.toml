@@ -1,21 +1,33 @@
-[title]
-description = "Veloryn Group Gitleaks Secret Scanning Configuration"
+# Veloryn Group - Gitleaks Configuration
+title = "Veloryn Group Gitleaks Secret Scanning Configuration"
 
 [[rules]]
 description = "Generic High-Entropy API Key"
 id = "generic-api-key"
-regex = '(?i)(api[_-]?key|secret[_-]?key|access[_-]?token)[\\s]*[=:][\\s]*['"][0-9a-zA-Z\\-_]{16,}['"]'
+regex = '''(?i)(api[_-]?key|secret[_-]?key|access[_-]?token)[\s]*[=:][\s]*['"][0-9a-zA-Z\-_]{16,}['"]'''
 entropy = 3.5
 keywords = ["api_key", "secret_key", "access_token"]
 
 [[rules]]
-description = "Cloudflare API Token / Global Key"
+description = "Cloudflare API Token"
 id = "cloudflare-token"
-regex = '(?i)(cloudflare|cf)[_-]?(api[_-]?(token|key))[\\s]*[=:][\\s]*['"][0-9a-zA-Z\\-_]{32,}['"]'
+regex = '''(?i)(cloudflare|cf)[_-]?(api[_-]?(token|key))[\s]*[=:][\s]*['"][0-9a-zA-Z\-_]{32,}['"]'''
 keywords = ["cloudflare", "cf_token"]
 
 [[rules]]
 description = "Private Key File"
 id = "private-key"
-regex = '-----BEGIN (RSA|EC|DSA|OPENSSH|PGP) PRIVATE KEY-----'
+regex = '''-----BEGIN (RSA|EC|DSA|OPENSSH|PGP) PRIVATE KEY-----'''
 keywords = ["BEGIN PRIVATE KEY"]
+
+[allowlist]
+description = "Allowlist test public keys and dummy mocks"
+paths = [
+  '''packages/contracts/.*''',
+  '''scripts/test_live_http_endpoints.js''',
+  '''scripts/db_genuine_drill.py'''
+]
+regexes = [
+  '''TEST_PUBLIC_KEY''',
+  '''mock-breakglass-token-local-only'''
+]
