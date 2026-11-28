@@ -1,0 +1,21 @@
+[title]
+description = "Veloryn Group Gitleaks Secret Scanning Configuration"
+
+[[rules]]
+description = "Generic High-Entropy API Key"
+id = "generic-api-key"
+regex = '(?i)(api[_-]?key|secret[_-]?key|access[_-]?token)[\\s]*[=:][\\s]*['"][0-9a-zA-Z\\-_]{16,}['"]'
+entropy = 3.5
+keywords = ["api_key", "secret_key", "access_token"]
+
+[[rules]]
+description = "Cloudflare API Token / Global Key"
+id = "cloudflare-token"
+regex = '(?i)(cloudflare|cf)[_-]?(api[_-]?(token|key))[\\s]*[=:][\\s]*['"][0-9a-zA-Z\\-_]{32,}['"]'
+keywords = ["cloudflare", "cf_token"]
+
+[[rules]]
+description = "Private Key File"
+id = "private-key"
+regex = '-----BEGIN (RSA|EC|DSA|OPENSSH|PGP) PRIVATE KEY-----'
+keywords = ["BEGIN PRIVATE KEY"]

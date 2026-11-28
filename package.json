@@ -1,0 +1,19 @@
+{
+  "name": "veloryn-hq",
+  "version": "1.0.0-g1",
+  "private": true,
+  "description": "Veloryn Group AI Media HQ Monorepo",
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "workers/*"
+  ],
+  "scripts": {
+    "lint": "node ./scripts/run_lint.js",
+    "typecheck": "node ./scripts/run_typecheck.js",
+    "test": "node ./scripts/run_tests.js",
+    "build": "node ./scripts/run_build.js",
+    "security-scan": "node ./scripts/run_security_scan.js",
+    "backup-restore-test": "node ./scripts/backup_restore_d1.js"
+  }
+}

@@ -1,0 +1,36 @@
+name: Veloryn Group CI - Security & Quality Gate
+
+on:
+  push:
+    branches: [ main, staging, develop ]
+  pull_request:
+    branches: [ main, staging ]
+
+jobs:
+  audit-and-verify:
+    name: Deterministic Quality & Security Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js Runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify No Secrets Present
+        run: |
+          node ./scripts/run_security_scan.js
+
+      - name: Run Monorepo Test Suite
+        run: |
+          node ./scripts/run_tests.js
+
+      - name: Verify Backup and Restore Pipeline
+        run: |
+          node ./scripts/backup_restore_d1.js

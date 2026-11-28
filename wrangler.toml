@@ -1,0 +1,42 @@
+name = "veloryn-api"
+main = "apps/api/src/index.ts"
+compatibility_date = "2024-04-03"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ENVIRONMENT = "staging"
+BUSINESS_UNIT_DEFAULT = "HQ"
+MAX_NOVEMBER_CAPITAL_MYR_SEN = 20000
+EXTERNAL_PAID_APIS_ENABLED = "false"
+PUBLISHING_ENABLED = "false"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "veloryn-staging-d1"
+database_id = "staging-d1-placeholder-id"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "ASSETS"
+bucket_name = "veloryn-staging-assets"
+
+[[queues.producers]]
+binding = "VELORYN_JOBS"
+queue = "veloryn-staging-jobs"
+
+[[queues.consumers]]
+queue = "veloryn-staging-jobs"
+max_batch_size = 5
+max_batch_timeout = 10
+max_retries = 3
+dead_letter_queue = "veloryn-staging-jobs-dlq"
+
+[triggers]
+crons = [
+  "0 16 * * *",   # 00:00 MYT (Daily Health Probe)
+  "0 0 * * 1",    # 08:00 MYT (Weekly Monday Executive Board Pack)
+  "0 0 1 * *"     # 08:00 MYT (Monthly Financial Pack)
+]
+
+[env.production]
+vars = { ENVIRONMENT = "production", EXTERNAL_PAID_APIS_ENABLED = "false", PUBLISHING_ENABLED = "false" }
