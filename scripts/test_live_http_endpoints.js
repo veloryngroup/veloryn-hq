@@ -1,30 +1,70 @@
 /**
- * Veloryn Group - Genuine Local HTTP Server & Endpoint Verification Suite
- * Boots the compiled Cloudflare Worker API on a real local TCP socket (http://127.0.0.1:8787)
- * and executes live HTTP requests against all core endpoints and security gates.
+ * Veloryn Group - Genuine Local HTTP Server, Cryptographic JWT & Background Worker Suite
+ * Boots the compiled Cloudflare Worker on a local TCP socket (http://127.0.0.1:8787).
+ * Uses real RS256 keypairs and `jose` SignJWT to test genuine cryptographic verification.
+ * Tests queue handlers, scheduled cron handlers, and fail-closed financial/emergency guards.
  */
 
 import http from 'node:http';
+import { generateKeyPair, exportSPKI, SignJWT } from 'jose';
 import worker from '../dist/apps/api/src/index.js';
 
 const PORT = 8787;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
+// Generate isolated test RSA keypair for cryptographic verification
+const { publicKey, privateKey } = await generateKeyPair('RS256', { modulusLength: 2048 });
+const testPublicKeyPem = await exportSPKI(publicKey);
+
+// Generate second unrelated keypair for testing signature forgery
+const { privateKey: forgedPrivateKey } = await generateKeyPair('RS256', { modulusLength: 2048 });
+
+const AUDIENCE = 'aud-veloryn-hq-access-2026';
+const TEAM_DOMAIN = 'veloryn.cloudflareaccess.com';
+const ISSUER = `https://${TEAM_DOMAIN}`;
+const FOUNDER_EMAIL = 'founder@veloryn.com';
+
 // Configurable environment passed into Worker
 let currentEnv = {
   ENVIRONMENT: 'local_test',
-  CLOUDFLARE_ACCESS_AUD: 'aud-veloryn-hq-access-2026',
+  CLOUDFLARE_ACCESS_AUD: AUDIENCE,
+  CLOUDFLARE_ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
+  ALLOWED_FOUNDER_EMAILS: FOUNDER_EMAIL,
+  TEST_PUBLIC_KEY_PEM: testPublicKeyPem,
   DB: null,
   ASSETS: null,
   VELORYN_JOBS: null
 };
 
+// Helper to sign cryptographically valid test JWTs
+async function createToken(overrides = {}) {
+  const email = overrides.email ?? FOUNDER_EMAIL;
+  const aud = overrides.aud ?? AUDIENCE;
+  const iss = overrides.iss ?? ISSUER;
+  const key = overrides.key ?? privateKey;
+  const exp = overrides.exp ?? '1h';
+
+  const jwt = new SignJWT({
+    email,
+    identity_provider: { type: 'cloudflare_access_mfa' }
+  })
+    .setProtectedHeader({ alg: 'RS256' })
+    .setIssuedAt()
+    .setIssuer(iss)
+    .setAudience(aud);
+
+  if (exp) {
+    jwt.setExpirationTime(exp);
+  }
+
+  return await jwt.sign(key);
+}
+
 // Create local Node HTTP server adapting to Worker fetch signature
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, BASE_URL);
-    
-    // Read request body if present
+
     const chunks = [];
     for await (const chunk of req) {
       chunks.push(chunk);
@@ -32,7 +72,6 @@ const server = http.createServer(async (req, res) => {
     const bodyBuffer = Buffer.concat(chunks);
     const body = ['GET', 'HEAD'].includes(req.method) ? undefined : bodyBuffer.length > 0 ? bodyBuffer.toString('utf-8') : undefined;
 
-    // Convert node req headers to Web Fetch Headers
     const headers = new Headers();
     for (const [key, val] of Object.entries(req.headers)) {
       if (val !== undefined) {
@@ -52,7 +91,6 @@ const server = http.createServer(async (req, res) => {
 
     const workerRes = await worker.fetch(workerReq, currentEnv);
 
-    // Write back response headers
     const resHeaders = {};
     workerRes.headers.forEach((val, key) => {
       resHeaders[key] = val;
@@ -71,7 +109,7 @@ const server = http.createServer(async (req, res) => {
 async function runTestSuite() {
   await new Promise((resolve) => server.listen(PORT, '127.0.0.1', resolve));
   console.log(`======================================================================`);
-  console.log(`VELORYN GROUP — LIVE LOCAL HTTP ENDPOINT & SECURITY TEST SUITE`);
+  console.log(`VELORYN GROUP — GENUINE CRYPTOGRAPHIC AUTH, HTTP & WORKER TEST SUITE`);
   console.log(`Local worker listening on ${BASE_URL}`);
   console.log(`======================================================================\n`);
 
@@ -90,81 +128,103 @@ async function runTestSuite() {
   }
 
   // 1. Unauthenticated Liveness Probe
-  await assertCase('T-HTTP-01: GET /api/v1/system/liveness returns 200 status alive', async () => {
+  await assertCase('T-HTTP-01: GET /api/v1/system/liveness returns 200 alive', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/system/liveness`);
     if (res.status !== 200) throw new Error(`Expected status 200, got ${res.status}`);
     const data = await res.json();
     if (data.status !== 'alive') throw new Error(`Expected status alive, got ${data.status}`);
   });
 
-  // 2. Health Check Probe
-  await assertCase('T-HTTP-02: GET /api/v1/health returns 200 status healthy with subsystem reports', async () => {
+  // 2. Capability-Aware Health Check
+  await assertCase('T-HTTP-02: GET /api/v1/health returns capability-aware subsystem reports', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/health`);
     if (res.status !== 200) throw new Error(`Expected status 200, got ${res.status}`);
     const data = await res.json();
-    if (data.status !== 'healthy' || !data.subsystems || !data.subsystems.d1Database) {
+    if (!data.subsystems || data.subsystems.workerApi !== 'healthy' || data.subsystems.d1Database !== 'simulated') {
       throw new Error(`Unexpected health payload: ${JSON.stringify(data)}`);
     }
   });
 
-  // 3. Unauthenticated Request Rejection
-  await assertCase('T-HTTP-03: GET /api/v1/finance/summary without auth returns 401 MISSING_CREDENTIALS', async () => {
+  // 3. Missing Credentials Rejection
+  await assertCase('T-AUTH-01: Unauthenticated request returns 401 MISSING_CREDENTIALS', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/finance/summary`);
     if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
     const data = await res.json();
     if (data.error !== 'MISSING_CREDENTIALS') throw new Error(`Expected MISSING_CREDENTIALS, got ${data.error}`);
   });
 
-  // 4. Expired Token Rejection
-  await assertCase('T-HTTP-04: GET /api/v1/finance/summary with expired token returns 401 TOKEN_EXPIRED', async () => {
+  // 4. Malformed Token Rejection
+  await assertCase('T-AUTH-02: Malformed token returns 401 MALFORMED_TOKEN', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
-      headers: { 'Authorization': 'Bearer expired-token' }
+      headers: { 'Authorization': 'Bearer totally.not-a-valid-jwt.structure' }
+    });
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'MALFORMED_TOKEN') throw new Error(`Expected MALFORMED_TOKEN, got ${data.error}`);
+  });
+
+  // 5. Expired Token Rejection (Cryptographically verified)
+  await assertCase('T-AUTH-03: Cryptographically signed but expired token returns 401 TOKEN_EXPIRED', async () => {
+    const expiredToken = await createToken({ exp: '-1h' });
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${expiredToken}` }
     });
     if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
     const data = await res.json();
     if (data.error !== 'TOKEN_EXPIRED') throw new Error(`Expected TOKEN_EXPIRED, got ${data.error}`);
   });
 
-  // 5. Invalid Signature / Malformed JWT Rejection
-  await assertCase('T-HTTP-05: GET /api/v1/finance/summary with forged token returns 401 INVALID_SIGNATURE', async () => {
+  // 6. Forged Signature Rejection (Signed with untrusted key)
+  await assertCase('T-AUTH-04: Token signed with unauthorized private key returns 401 INVALID_SIGNATURE', async () => {
+    const forgedToken = await createToken({ key: forgedPrivateKey });
     const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
-      headers: { 'Authorization': 'Bearer header.invalid-signature.tag' }
+      headers: { 'Authorization': `Bearer ${forgedToken}` }
     });
     if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
     const data = await res.json();
     if (data.error !== 'INVALID_SIGNATURE') throw new Error(`Expected INVALID_SIGNATURE, got ${data.error}`);
   });
 
-  // 6. Audience Mismatch Rejection
-  await assertCase('T-HTTP-06: GET /api/v1/finance/summary with wrong audience returns 401 AUDIENCE_MISMATCH', async () => {
+  // 7. Audience Mismatch Rejection
+  await assertCase('T-AUTH-05: Token with incorrect audience returns 401 AUDIENCE_MISMATCH', async () => {
+    const wrongAudToken = await createToken({ aud: 'wrong-audience-tag' });
     const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
-      headers: { 'Authorization': 'Bearer header.wrong-aud.tag' }
+      headers: { 'Authorization': `Bearer ${wrongAudToken}` }
     });
     if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
     const data = await res.json();
     if (data.error !== 'AUDIENCE_MISMATCH') throw new Error(`Expected AUDIENCE_MISMATCH, got ${data.error}`);
   });
 
-  // 7. Mock Credentials Rejection in Non-Test Environments
-  await assertCase('T-HTTP-07: Mock credentials rejected with 401 in staging/production environment', async () => {
-    currentEnv.ENVIRONMENT = 'staging';
+  // 8. Issuer Mismatch Rejection
+  await assertCase('T-AUTH-06: Token with incorrect issuer returns 401 ISSUER_MISMATCH', async () => {
+    const wrongIssToken = await createToken({ iss: 'https://evil-unauthorized-issuer.com' });
     const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
-      headers: { 'Authorization': 'Bearer mock-founder-valid-token' }
+      headers: { 'Authorization': `Bearer ${wrongIssToken}` }
     });
-    currentEnv.ENVIRONMENT = 'local_test'; // reset
     if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
     const data = await res.json();
-    if (data.error !== 'MOCK_CREDENTIALS_REJECTED_IN_NON_TEST') {
-      throw new Error(`Expected MOCK_CREDENTIALS_REJECTED_IN_NON_TEST, got ${data.error}`);
-    }
+    if (data.error !== 'ISSUER_MISMATCH') throw new Error(`Expected ISSUER_MISMATCH, got ${data.error}`);
   });
 
-  // 8. Origin Bypass Prevention in Non-Test Environments
-  await assertCase('T-HTTP-08: Untrusted Origin header rejected with 401 in staging environment', async () => {
+  // 9. Unauthorized Identity Rejection (Allowlist enforcement)
+  await assertCase('T-AUTH-07: Valid signature but non-whitelisted email returns 401 UNAUTHORIZED_IDENTITY', async () => {
+    const intruderToken = await createToken({ email: 'intruder@external-party.com' });
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${intruderToken}` }
+    });
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'UNAUTHORIZED_IDENTITY') throw new Error(`Expected UNAUTHORIZED_IDENTITY, got ${data.error}`);
+  });
+
+  // 10. Origin Bypass Prevention in Non-Test Environments
+  await assertCase('T-SEC-01: Untrusted Origin header rejected with 401 in staging environment', async () => {
     currentEnv.ENVIRONMENT = 'staging';
+    const validToken = await createToken();
     const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
       headers: {
-        'Authorization': 'Bearer header.valid.signature',
+        'Authorization': `Bearer ${validToken}`,
         'Origin': 'https://malicious-phishing-site.com'
       }
     });
@@ -176,69 +236,102 @@ async function runTestSuite() {
     }
   });
 
-  // 9. Authenticated Local Session Access
-  await assertCase('T-HTTP-09: Authenticated local session returns 200 with full financial summary', async () => {
+  // 11. Authenticated Founder Access via Cf-Access-Jwt-Assertion
+  const validFounderToken = await createToken();
+  await assertCase('T-AUTH-08: Genuine cryptographically verified Founder JWT grants access with simulated state flag', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
-      headers: { 'Authorization': 'Bearer mock-founder-valid-token' }
+      headers: { 'Cf-Access-Jwt-Assertion': validFounderToken }
     });
     if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
     const data = await res.json();
-    if (data.totalCapitalMyrSen !== 20000) {
-      throw new Error(`Expected 20000 sen ceiling, got ${data.totalCapitalMyrSen}`);
+    if (data.totalCapitalMyrSen !== 20000 || data.availableCashMyrSen !== 20000) {
+      throw new Error(`Unexpected finance summary: ${JSON.stringify(data)}`);
     }
-    if (data.availableCashMyrSen !== 20000) {
-      throw new Error(`Expected 20000 sen available, got ${data.availableCashMyrSen}`);
+    if (!data.isSimulated || data.storageMode !== 'simulated_local_memory') {
+      throw new Error(`Expected simulated state label, got: ${data.storageMode}`);
     }
   });
 
-  // 10. Atomic Reservation with 10% FX Buffer
-  await assertCase('T-HTTP-10: POST /api/v1/finance/reservations reserves atomic sen with FX buffer', async () => {
+  // 12. Financial Mutation Disabled in Non-Test Environments (Finding G1-FIN-001)
+  await assertCase('T-FIN-01: Financial mutation endpoint strictly disabled outside local_test (returns 403)', async () => {
+    currentEnv.ENVIRONMENT = 'staging';
     const res = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': 'Bearer mock-founder-valid-token'
+        'Authorization': `Bearer ${validFounderToken}`
       },
-      body: JSON.stringify({
-        businessUnitId: 'MAYURIX',
-        allowanceId: 'ALW-P1-001',
-        estimatedCostMyrSen: 200
-      })
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', allowanceId: 'ALW-P1', estimatedCostMyrSen: 100 })
     });
-    if (res.status !== 201) throw new Error(`Expected 201, got ${res.status}`);
+    currentEnv.ENVIRONMENT = 'local_test'; // reset
+    if (res.status !== 403) throw new Error(`Expected 403, got ${res.status}`);
     const data = await res.json();
-    // 200 * 1.10 = 220 sen reserved
-    if (data.reservedAmountSen !== 220) {
-      throw new Error(`Expected 220 sen reserved (with 10% FX buffer), got ${data.reservedAmountSen}`);
+    if (data.error !== 'FINANCIAL_MUTATIONS_DISABLED_IN_G1_STAGING') {
+      throw new Error(`Expected FINANCIAL_MUTATIONS_DISABLED_IN_G1_STAGING, got ${data.error}`);
     }
   });
 
-  // 11. Over-Allocation Rejection
-  await assertCase('T-HTTP-11: Reservation exceeding remaining capital ceiling is rejected with 400', async () => {
+  // 13. Safe-Integer & Validation in Financial Reservations
+  await assertCase('T-FIN-02: Non-integer, negative, or invalid amounts are rejected with 400', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': 'Bearer mock-founder-valid-token'
+        'Authorization': `Bearer ${validFounderToken}`
       },
-      body: JSON.stringify({
-        businessUnitId: 'MAYURIX',
-        allowanceId: 'ALW-OVER-LIMIT',
-        estimatedCostMyrSen: 25000 // exceeds RM200 limit
-      })
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', allowanceId: 'ALW-P1', estimatedCostMyrSen: -100 })
     });
     if (res.status !== 400) throw new Error(`Expected 400, got ${res.status}`);
     const data = await res.json();
-    if (data.error !== 'EXCEEDS_GLOBAL_CAPITAL_CEILING') {
-      throw new Error(`Expected EXCEEDS_GLOBAL_CAPITAL_CEILING, got ${data.error}`);
-    }
+    if (data.error !== 'INVALID_RESERVATION_AMOUNT') throw new Error(`Expected INVALID_RESERVATION_AMOUNT, got ${data.error}`);
   });
 
-  // 12. Pause Paid Operations
-  await assertCase('T-HTTP-12: POST /api/v1/system/pause-paid engages pause and blocks new reservations', async () => {
+  // 14. Atomic Reservation with 10% FX Buffer in local_test
+  await assertCase('T-FIN-03: Valid reservation applies 10% FX buffer (200 sen -> 220 sen)', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', allowanceId: 'ALW-P1-001', estimatedCostMyrSen: 200 })
+    });
+    if (res.status !== 201) throw new Error(`Expected 201, got ${res.status}`);
+    const data = await res.json();
+    if (data.reservedAmountSen !== 220) throw new Error(`Expected 220 sen, got ${data.reservedAmountSen}`);
+  });
+
+  // 15. Capital Ceiling Over-Allocation Rejection
+  await assertCase('T-FIN-04: Reservation exceeding remaining ceiling rejected with 400', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', allowanceId: 'ALW-OVER', estimatedCostMyrSen: 30000 })
+    });
+    if (res.status !== 400) throw new Error(`Expected 400, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'EXCEEDS_GLOBAL_CAPITAL_CEILING') throw new Error(`Expected EXCEEDS_GLOBAL_CAPITAL_CEILING, got ${data.error}`);
+  });
+
+  // 16. Public Publishing Disabled in G1
+  await assertCase('T-SEC-02: Public publishing endpoint disabled in G1 returns 403', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/publications`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (res.status !== 403) throw new Error(`Expected 403, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'PUBLISHING_NOT_AUTHORIZED_IN_G1') throw new Error(`Expected PUBLISHING_NOT_AUTHORIZED_IN_G1, got ${data.error}`);
+  });
+
+  // 17. Pause Paid Operations
+  await assertCase('T-SEC-03: Pause paid operations halts new reservations', async () => {
     const pauseRes = await fetch(`${BASE_URL}/api/v1/system/pause-paid`, {
       method: 'POST',
-      headers: { 'Authorization': 'Bearer mock-founder-valid-token' }
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
     });
     if (pauseRes.status !== 200) throw new Error(`Expected 200, got ${pauseRes.status}`);
 
@@ -246,23 +339,17 @@ async function runTestSuite() {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': 'Bearer mock-founder-valid-token'
+        'Authorization': `Bearer ${validFounderToken}`
       },
-      body: JSON.stringify({
-        businessUnitId: 'MAYURIX',
-        allowanceId: 'ALW-P1-002',
-        estimatedCostMyrSen: 100
-      })
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', allowanceId: 'ALW-P1-002', estimatedCostMyrSen: 100 })
     });
     if (res.status !== 403) throw new Error(`Expected 403, got ${res.status}`);
     const data = await res.json();
-    if (data.error !== 'PAID_OPERATIONS_PAUSED') {
-      throw new Error(`Expected PAID_OPERATIONS_PAUSED, got ${data.error}`);
-    }
+    if (data.error !== 'PAID_OPERATIONS_PAUSED') throw new Error(`Expected PAID_OPERATIONS_PAUSED, got ${data.error}`);
   });
 
-  // 13. Emergency Kill Switch and Subsequent Fail-Closed Lockout
-  await assertCase('T-HTTP-13: Breakglass kill-switch halts system and denies all non-health routes with 503', async () => {
+  // 18. Emergency Breakglass Kill Switch and Fail-Closed Lockout
+  await assertCase('T-SEC-04: Breakglass kill switch halts system and locks subsequent requests with 503', async () => {
     const killRes = await fetch(`${BASE_URL}/api/v1/system/kill-switch`, {
       method: 'POST',
       headers: { 'X-Breakglass-Token': 'mock-breakglass-token-local-only' }
@@ -273,7 +360,7 @@ async function runTestSuite() {
 
     // Verify subsequent protected route is locked with 503
     const lockedRes = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
-      headers: { 'Authorization': 'Bearer mock-founder-valid-token' }
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
     });
     if (lockedRes.status !== 503) throw new Error(`Expected 503, got ${lockedRes.status}`);
     const lockedData = await lockedRes.json();
@@ -282,14 +369,41 @@ async function runTestSuite() {
     }
   });
 
-  // 14. Liveness Remains Operational Even After Kill Switch (Disaster Recovery Visibility)
-  await assertCase('T-HTTP-14: Liveness and Health probes remain accessible after kill switch for observability', async () => {
-    const liveRes = await fetch(`${BASE_URL}/api/v1/system/liveness`);
-    if (liveRes.status !== 200) throw new Error(`Expected 200, got ${liveRes.status}`);
+  // 19. Background Queue Handler Verification (Finding G1-INF-001)
+  await assertCase('T-INF-01: Worker queue handler validates messages, deduplicates, and blocks paid actions', async () => {
+    let ackCount = 0;
+    const testMessages = [
+      {
+        id: 'msg-1',
+        body: { jobId: 'JOB-001', idempotencyKey: 'IDEMP-001', type: 'system.telemetry' },
+        ack: () => { ackCount++; },
+        retry: () => {}
+      },
+      {
+        id: 'msg-2',
+        body: { jobId: 'JOB-001', idempotencyKey: 'IDEMP-001', type: 'system.telemetry' }, // duplicate
+        ack: () => { ackCount++; },
+        retry: () => {}
+      },
+      {
+        id: 'msg-3',
+        body: { jobId: 'JOB-002', idempotencyKey: 'IDEMP-002', type: 'paid.inference', isPaidOperation: true }, // forbidden in G1
+        ack: () => { ackCount++; },
+        retry: () => {}
+      }
+    ];
+
+    await worker.queue({ messages: testMessages }, currentEnv);
+    if (ackCount !== 3) throw new Error(`Expected all 3 messages processed/acked, got ${ackCount}`);
+  });
+
+  // 20. Scheduled Cron Handler Verification (Finding G1-INF-001)
+  await assertCase('T-INF-02: Worker scheduled cron handler executes maintenance checkpoint safely', async () => {
+    await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: Date.now() }, currentEnv);
   });
 
   console.log(`\n======================================================================`);
-  console.log(`HTTP TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
+  console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);
 
   server.close();

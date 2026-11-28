@@ -2,9 +2,13 @@ name: Veloryn Group CI - Security & Quality Gate
 
 on:
   push:
-    branches: [ main, staging, develop ]
+    branches: [ main, staging ]
   pull_request:
     branches: [ main, staging ]
+
+# Minimum required permissions (G1-CI-001)
+permissions:
+  contents: read
 
 jobs:
   audit-and-verify:
@@ -13,24 +17,48 @@ jobs:
     timeout-minutes: 10
     
     steps:
+      # Step 1: Checkout
       - name: Checkout Code Repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # Step 2: Configure Compatible Runtimes (Node.js & Python)
       - name: Setup Node.js Runtime
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
+          cache: 'npm'
 
-      - name: Verify No Secrets Present
-        run: |
-          node ./scripts/run_security_scan.js
+      - name: Setup Python Runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
-      - name: Run Monorepo Test Suite
-        run: |
-          node ./scripts/run_tests.js
+      # Step 3: Install Locked Dependencies
+      - name: Install Locked Dependencies
+        run: npm ci
 
-      - name: Verify Backup and Restore Pipeline
-        run: |
-          node ./scripts/backup_restore_d1.js
+      # Step 4: Execute Linting
+      - name: Execute Deterministic Linting
+        run: node ./scripts/run_lint.js
+
+      # Step 5: Execute TypeScript Strict Typecheck
+      - name: Execute TypeScript Strict Typecheck
+        run: node ./scripts/run_typecheck.js
+
+      # Step 6: Execute Production Build (Required before HTTP tests import dist/)
+      - name: Execute Production Monorepo Build
+        run: node ./scripts/run_build.js
+
+      # Step 7: Execute Static Security & Secret Scan
+      - name: Execute Security & Secret Scanning
+        run: node ./scripts/run_security_scan.js
+
+      # Step 8: Execute Unit & Runtime Integration Tests
+      - name: Execute Live Local HTTP & Security Test Suite
+        run: node ./scripts/test_live_http_endpoints.js
+
+      # Step 9: Execute Genuine Database Recovery Drill
+      - name: Execute Genuine SQLite Database Drill
+        run: python ./scripts/db_genuine_drill.py

@@ -42,9 +42,13 @@ assert(financeCode.includes('fxBufferMultiplier ?? 1.10'), 'T-FIN-01.3: Mandator
 const apiFile = path.join(rootDir, 'apps', 'api', 'src', 'index.ts');
 const apiCode = fs.readFileSync(apiFile, 'utf-8');
 
+const authFile = path.join(rootDir, 'apps', 'api', 'src', 'auth.ts');
+const authCode = fs.readFileSync(authFile, 'utf-8');
+
 assert(apiCode.includes('/api/v1/health'), 'T-API-01: Health check endpoint exists');
 assert(apiCode.includes('/api/v1/system/liveness'), 'T-API-02: Liveness probe endpoint exists');
-assert(apiCode.includes('UNAUTHORIZED_MFA_REQUIRED'), 'T-AUTH-01: Protected routes require valid authenticated Founder MFA session');
+assert(authCode.includes('jwtVerify'), 'T-AUTH-01: Genuine cryptographic JWT verification via Web Crypto jose');
+assert(authCode.includes('UNAUTHORIZED_IDENTITY'), 'T-AUTH-02: Explicit Founder identity allowlisting enforced');
 assert(apiCode.includes('/api/v1/system/kill-switch'), 'T-KIL-01: Emergency kill switch endpoint exists');
 assert(apiCode.includes('Content-Security-Policy'), 'T-SEC-01: Strict Content Security Policy and anti-clickjacking headers enforced');
 

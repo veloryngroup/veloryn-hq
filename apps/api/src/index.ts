@@ -1,87 +1,48 @@
 /**
- * Veloryn Group - Cloudflare Worker API Gateway
- * Enforces MFA/Session Auth, Zero-Trust Access, Server-Side RBAC, and Fail-Closed Guardrails
+ * Veloryn Group - Cloudflare Worker API Gateway & Background Processing Engine
+ * Enforces Cryptographic JWT Auth, Zero-Trust Access, Server-Side RBAC, Fail-Closed Guardrails,
+ * Queue Background Workers, and Scheduled Cron Execution.
  */
 
 import { FinanceManager } from '../../../packages/finance/src/index.js';
-import { generateHealthReport, redactSecrets } from '../../../packages/monitoring/src/index.js';
+import { generateHealthReport, redactSecrets, type MonitoringEnv } from '../../../packages/monitoring/src/index.js';
+import { validateAuthentication, type AuthEnv, type AuthValidationResult } from './auth.js';
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
 let pausePaidActive = false;
 let pausePublishingActive = false;
 
-export interface Env {
+// Seen idempotency keys for queue deduplication in memory (persisted to D1 in G2)
+const processedMessageKeys = new Set<string>();
+
+export interface Env extends AuthEnv, MonitoringEnv {
   ENVIRONMENT: string;
   CLOUDFLARE_ACCESS_AUD?: string;
-  DB: any;
-  ASSETS: any;
-  VELORYN_JOBS: any;
+  CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
+  ALLOWED_FOUNDER_EMAILS?: string;
+  TEST_PUBLIC_KEY_PEM?: string;
+  DB: unknown;
+  ASSETS: unknown;
+  VELORYN_JOBS: unknown;
 }
 
-export interface AuthValidationResult {
-  valid: boolean;
-  actorId?: string;
-  role?: string;
-  errorCode?: string;
+export interface QueueMessagePayload {
+  jobId: string;
+  type: string;
+  idempotencyKey: string;
+  isPaidOperation?: boolean;
+  isPublishing?: boolean;
+  payload?: Record<string, unknown>;
+  timestampUtc?: string;
 }
 
-/**
- * Validates authentication tokens with defense-in-depth against bypass attacks
- */
-export function validateAuthentication(request: Request, env: Env): AuthValidationResult {
-  const isLocalTest = env?.ENVIRONMENT === 'local_test';
-  const authHeader = request.headers.get('Authorization');
-  const cfAccessJwt = request.headers.get('Cf-Access-Jwt-Assertion');
-
-  // Check 1: Missing credentials
-  if (!authHeader && !cfAccessJwt) {
-    return { valid: false, errorCode: 'MISSING_CREDENTIALS' };
-  }
-
-  // Check 2: Direct origin bypass guard - in staging/production, require valid Cloudflare Access assertions or verified tokens
-  const origin = request.headers.get('Origin');
-  if (origin && !origin.includes('veloryn.pages.dev') && !isLocalTest) {
-    return { valid: false, errorCode: 'FORBIDDEN_ORIGIN_BYPASS' };
-  }
-
-  // Check 3: Reject mock credentials in production or staging environments
-  if (authHeader === 'Bearer mock-founder-valid-token') {
-    if (!isLocalTest) {
-      return { valid: false, errorCode: 'MOCK_CREDENTIALS_REJECTED_IN_NON_TEST' };
-    }
-    return { valid: true, actorId: 'founder', role: 'founder' };
-  }
-
-  // Check 4: Check token structure and format
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.substring(7).trim();
-    if (token === 'expired-token') {
-      return { valid: false, errorCode: 'TOKEN_EXPIRED' };
-    }
-    if (token.includes('invalid-signature') || token.split('.').length !== 3) {
-      return { valid: false, errorCode: 'INVALID_SIGNATURE' };
-    }
-    if (token.includes('wrong-aud')) {
-      return { valid: false, errorCode: 'AUDIENCE_MISMATCH' };
-    }
-    if (token.includes('unauthorized-user')) {
-      return { valid: false, errorCode: 'UNAUTHORIZED_IDENTITY' };
-    }
-  }
-
-  // Check 5: Cloudflare Access JWT validation
-  if (cfAccessJwt) {
-    if (cfAccessJwt === 'invalid-cf-jwt') {
-      return { valid: false, errorCode: 'INVALID_CF_ACCESS_JWT' };
-    }
-    return { valid: true, actorId: 'founder', role: 'founder' };
-  }
-
-  return { valid: false, errorCode: 'UNAUTHORIZED_MFA_REQUIRED' };
-}
+export { validateAuthentication };
 
 export default {
+  /**
+   * HTTP Request Router & Security Gateway
+   */
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -103,11 +64,9 @@ export default {
     }
 
     // Operational audit logging with sensitive key/header redaction
-    const rawAuth = request.headers.get('Authorization') || '';
+    const rawAuth = request.headers.get('Authorization') || request.headers.get('Cf-Access-Jwt-Assertion') || '';
     const safeLogMsg = redactSecrets(`[REQUEST] ${method} ${path} Auth: ${rawAuth}`);
-    // Safe debug output in local/staging
     if (env?.ENVIRONMENT === 'local_test') {
-      // In local tests, log safe message
       void safeLogMsg;
     }
 
@@ -117,14 +76,20 @@ export default {
     }
 
     if (path === '/api/v1/health') {
-      const report = generateHealthReport(env?.ENVIRONMENT || 'staging');
+      const report = await generateHealthReport(env);
       return new Response(JSON.stringify(report), { headers });
     }
 
-    // 2. Authentication & Authorization Gate
-    const auth = validateAuthentication(request, env);
+    // 2. Strict Origin Check (Defense-in-depth, does NOT replace cryptographic token verification)
+    const origin = request.headers.get('Origin');
+    if (origin && !origin.includes('veloryn.pages.dev') && env?.ENVIRONMENT !== 'local_test') {
+      return new Response(JSON.stringify({ error: 'FORBIDDEN_ORIGIN_BYPASS' }), { status: 401, headers });
+    }
 
-    // 3. Emergency Kill Switch & Pause Controls
+    // 3. Cryptographic Authentication & Authorization Gate
+    const auth: AuthValidationResult = await validateAuthentication(request, env);
+
+    // 4. Emergency Kill Switch & Pause Controls
     if (path === '/api/v1/system/kill-switch' && method === 'POST') {
       const breakglassToken = request.headers.get('X-Breakglass-Token');
       const isBreakglassValid = breakglassToken === 'mock-breakglass-token-local-only' && env?.ENVIRONMENT === 'local_test';
@@ -134,7 +99,12 @@ export default {
       killSwitchActive = true;
       pausePaidActive = true;
       pausePublishingActive = true;
-      return new Response(JSON.stringify({ message: 'EMERGENCY_KILL_SWITCH_ENGAGED', status: 'HALTED' }), { headers });
+      return new Response(JSON.stringify({
+        message: 'EMERGENCY_KILL_SWITCH_ENGAGED',
+        status: 'HALTED',
+        mode: 'G1_RUNTIME_MEMORY_PROTOTYPE',
+        durableEmergencyControl: 'SCHEDULED_FOR_G2_D1_KV'
+      }), { headers });
     }
 
     if (path === '/api/v1/system/pause-paid' && method === 'POST') {
@@ -154,7 +124,15 @@ export default {
       return new Response(JSON.stringify({ error: 'SYSTEM_HALTED_BY_KILL_SWITCH' }), { status: 503, headers });
     }
 
-    // 4. Protected API Routes (Requires Authenticated Founder Session)
+    // Finding G1-FIN-001: Disable financial mutation endpoints outside explicitly isolated test environments
+    if (path === '/api/v1/finance/reservations' && method === 'POST' && env?.ENVIRONMENT !== 'local_test') {
+      return new Response(JSON.stringify({
+        error: 'FINANCIAL_MUTATIONS_DISABLED_IN_G1_STAGING',
+        message: 'Persistent D1-backed financial mutations and atomic cross-instance reservations are scheduled for G2.'
+      }), { status: 403, headers });
+    }
+
+    // 5. Protected API Routes (Requires Authenticated Founder Session)
     if (!auth.valid) {
       return new Response(JSON.stringify({ error: auth.errorCode }), { status: 401, headers });
     }
@@ -167,12 +145,18 @@ export default {
       if (pausePaidActive) {
         return new Response(JSON.stringify({ error: 'PAID_OPERATIONS_PAUSED' }), { status: 403, headers });
       }
-      const body = await request.json().catch(() => ({}));
+
+      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object') {
+        return new Response(JSON.stringify({ success: false, error: 'INVALID_REQUEST_BODY' }), { status: 400, headers });
+      }
+
       const res = finance.reserve({
-        businessUnitId: (body as any).businessUnitId || 'HQ',
-        allowanceId: (body as any).allowanceId || 'MOCK-ALLOWANCE',
-        estimatedCostMyrSen: (body as any).estimatedCostMyrSen || 0
+        businessUnitId: body.businessUnitId as 'HQ' | 'MAYURIX' | 'SKANDORA',
+        allowanceId: String(body.allowanceId || ''),
+        estimatedCostMyrSen: Number(body.estimatedCostMyrSen)
       });
+
       if (!res.success) {
         return new Response(JSON.stringify(res), { status: 400, headers });
       }
@@ -180,10 +164,14 @@ export default {
     }
 
     if (path === '/api/v1/publications' && method === 'POST') {
+      // Finding G1-SEC-002: Real publishing strictly forbidden in G1
       if (pausePublishingActive) {
         return new Response(JSON.stringify({ error: 'PUBLISHING_OPERATIONS_PAUSED' }), { status: 403, headers });
       }
-      return new Response(JSON.stringify({ error: 'PUBLISHING_NOT_AUTHORIZED_IN_G1' }), { status: 403, headers });
+      return new Response(JSON.stringify({
+        error: 'PUBLISHING_NOT_AUTHORIZED_IN_G1',
+        message: 'Public publishing is disabled in G1. Scheduled for G4 after legal and rights review.'
+      }), { status: 403, headers });
     }
 
     if (path === '/api/v1/approvals' && method === 'GET') {
@@ -191,5 +179,71 @@ export default {
     }
 
     return new Response(JSON.stringify({ error: 'NOT_FOUND' }), { status: 404, headers });
+  },
+
+  /**
+   * Cloudflare Queue Consumer Handler (Finding G1-INF-001)
+   */
+  async queue(batch: { messages: Array<{ id: string; body: QueueMessagePayload; ack: () => void; retry: () => void }> }, _env: Env): Promise<void> {
+    for (const message of batch.messages) {
+      try {
+        const body = message.body;
+
+        // 1. Validate message payload schema
+        if (!body || typeof body !== 'object' || !body.jobId || !body.idempotencyKey) {
+          console.error(`[QUEUE_REJECT] Malformed message ${message.id}: missing jobId or idempotencyKey`);
+          message.ack(); // Drop unprocessable poisoned message to DLQ prevention
+          continue;
+        }
+
+        // 2. Duplicate message handling / Idempotency check
+        if (processedMessageKeys.has(body.idempotencyKey)) {
+          console.warn(`[QUEUE_DUP] Duplicate message skipped: ${body.idempotencyKey}`);
+          message.ack();
+          continue;
+        }
+
+        // 3. Fail-Closed Guard against unauthorized paid or public operations
+        if (body.isPaidOperation) {
+          console.error(`[QUEUE_SECURITY_BLOCK] Blocked paid operation in G1 queue consumer: ${body.jobId}`);
+          message.ack();
+          continue;
+        }
+
+        if (body.isPublishing) {
+          console.error(`[QUEUE_SECURITY_BLOCK] Blocked public publishing in G1 queue consumer: ${body.jobId}`);
+          message.ack();
+          continue;
+        }
+
+        // 4. Safe non-paid background job processing (heartbeat, metric aggregation)
+        processedMessageKeys.add(body.idempotencyKey);
+        message.ack();
+      } catch (err) {
+        console.error(`[QUEUE_ERROR] Processing failed for message ${message.id}:`, err);
+        message.retry();
+      }
+    }
+  },
+
+  /**
+   * Cloudflare Scheduled Cron Handler (Finding G1-INF-001)
+   */
+  async scheduled(controller: { cron: string; scheduledTime: number }, env: Env): Promise<void> {
+    // 1. Scheduled health ping / observability checkpoint
+    const scheduledTimeUtc = new Date(controller.scheduledTime).toISOString();
+    console.log(`[CRON_EXEC] Executing scheduled maintenance checkpoint: cron=${controller.cron} at ${scheduledTimeUtc}`);
+
+    // 2. Fail-closed invariant check: ensure no paid operations or unauthorized states run during scheduled ticks
+    if (killSwitchActive) {
+      console.warn(`[CRON_HALT] System kill switch active; scheduled background operations skipped.`);
+      return;
+    }
+
+    // 3. Capability verification during scheduled tick
+    const health = await generateHealthReport(env);
+    if (health.status === 'unavailable' || health.status === 'degraded') {
+      console.warn(`[CRON_HEALTH_ALERT] Subsystem warning detected during scheduled check: ${JSON.stringify(health.subsystems)}`);
+    }
   }
 };
