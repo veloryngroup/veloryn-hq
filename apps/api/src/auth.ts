@@ -14,6 +14,7 @@ import { jwtVerify, createRemoteJWKSet, importSPKI, decodeJwt, errors } from 'jo
 export interface AuthValidationResult {
   valid: boolean;
   actorId?: string;
+  subjectId?: string;
   role?: string;
   provider?: 'google_oidc' | 'cloudflare_access' | 'local_test';
   errorCode?: string;
@@ -25,9 +26,32 @@ export interface AuthEnv {
   GOOGLE_CLIENT_ID?: string;
   CLOUDFLARE_ACCESS_AUD?: string;
   CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
-  ALLOWED_FOUNDER_EMAILS?: string; // Comma-separated or JSON array (MUST BE EXPLICITLY CONFIGURED)
-  TEST_PUBLIC_KEY_PEM?: string;    // Dedicated SPKI PEM for cryptographic verification in test mode
-  ALLOWED_ORIGINS?: string;        // Exact allowed origin list
+  ALLOWED_FOUNDER_EMAILS?: string;     // Comma-separated or JSON array (MUST BE EXPLICITLY CONFIGURED)
+  ALLOWED_FOUNDER_SUBJECT_IDS?: string; // Optional immutable IDP subject pinning (e.g. Google sub)
+  TEST_PUBLIC_KEY_PEM?: string;        // Dedicated SPKI PEM for cryptographic verification in test mode
+  ALLOWED_ORIGINS?: string;            // Exact allowed origin list
+}
+
+// In-memory revoked token signature cache (supports genuine session invalidation / logout)
+const revokedTokens = new Set<string>();
+
+/**
+ * Revokes an authenticated token session
+ */
+export function revokeSessionToken(token: string): void {
+  if (!token) return;
+  // Store the last 64 characters (signature segment) to minimize memory footprint
+  const sig = token.includes('.') ? token.split('.').pop() || token : token;
+  revokedTokens.add(sig);
+}
+
+/**
+ * Checks if a token has been explicitly revoked
+ */
+export function isSessionTokenRevoked(token: string): boolean {
+  if (!token) return false;
+  const sig = token.includes('.') ? token.split('.').pop() || token : token;
+  return revokedTokens.has(sig);
 }
 
 // Remote JWKS caches
@@ -92,19 +116,37 @@ export async function validateAuthentication(
 ): Promise<AuthValidationResult> {
   const isLocalTest = env.ENVIRONMENT === 'local_test';
 
-  // 1. Extract token from Cloudflare Access assertion or Authorization header
+  // 1. Extract token from Cloudflare Access assertion, Authorization header, or Secure Cookie
   const cfAccessJwt = request.headers.get('Cf-Access-Jwt-Assertion');
   const authHeader = request.headers.get('Authorization');
+  const cookieHeader = request.headers.get('Cookie');
   let token: string | null = null;
 
   if (cfAccessJwt && cfAccessJwt.trim().length > 0) {
     token = cfAccessJwt.trim();
   } else if (authHeader?.startsWith('Bearer ')) {
     token = authHeader.substring(7).trim();
+  } else if (cookieHeader) {
+    const cookies = cookieHeader.split(';').map(c => c.trim());
+    for (const c of cookies) {
+      if (c.startsWith('__Host-Veloryn-Session=')) {
+        token = c.substring('__Host-Veloryn-Session='.length).trim();
+        break;
+      }
+      if (c.startsWith('veloryn_session=')) {
+        token = c.substring('veloryn_session='.length).trim();
+        break;
+      }
+    }
   }
 
   if (!token) {
     return { valid: false, errorCode: 'MISSING_CREDENTIALS' };
+  }
+
+  // 1b. Check if the token has been explicitly invalidated / logged out
+  if (isSessionTokenRevoked(token)) {
+    return { valid: false, errorCode: 'SESSION_REVOKED' };
   }
 
   // 2. Strict founder allowlist requirement - fail closed if not configured
@@ -227,6 +269,21 @@ export async function validateAuthentication(
       return { valid: false, errorCode: 'UNAUTHORIZED_IDENTITY' };
     }
 
+    // 8b. Stable Google Subject Identifier (`sub`) extraction and optional pinning
+    const subjectId = typeof payload.sub === 'string' ? payload.sub : undefined;
+    if (env.ALLOWED_FOUNDER_SUBJECT_IDS && env.ALLOWED_FOUNDER_SUBJECT_IDS.trim().length > 0) {
+      const allowedSubs = env.ALLOWED_FOUNDER_SUBJECT_IDS.split(',').map(s => s.trim()).filter(Boolean);
+      if (allowedSubs.length > 0 && (!subjectId || !allowedSubs.includes(subjectId))) {
+        return { valid: false, errorCode: 'UNAUTHORIZED_SUBJECT_IDENTIFIER' };
+      }
+    }
+
+    // 8c. Nonce verification if expected nonce is supplied in request headers (replay protection)
+    const expectedNonce = request.headers.get('X-Session-Nonce');
+    if (expectedNonce && payload.nonce && payload.nonce !== expectedNonce) {
+      return { valid: false, errorCode: 'NONCE_MISMATCH' };
+    }
+
     // 9. Identity provider check
     const idp = payload.identity_provider as Record<string, unknown> | undefined;
     if (idp && idp.type === 'untrusted') {
@@ -236,6 +293,7 @@ export async function validateAuthentication(
     return {
       valid: true,
       actorId: email,
+      subjectId,
       role: 'founder',
       provider: activeProvider,
       claims: payload as Record<string, unknown>

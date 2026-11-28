@@ -40,20 +40,32 @@ let currentEnv = {
   VELORYN_JOBS: null
 };
 
+let testTokenSeq = 0;
+
 // Helper to sign cryptographically valid test Google OIDC ID tokens
 async function createGoogleToken(overrides = {}) {
+  testTokenSeq++;
   const email = overrides.email ?? FOUNDER_EMAIL;
   const aud = overrides.aud ?? 'test-google-client-id.apps.googleusercontent.com';
   const iss = overrides.iss ?? 'https://accounts.google.com';
   const key = overrides.key ?? privateKey;
   const exp = overrides.exp !== undefined ? overrides.exp : '1h';
   const emailVerified = overrides.email_verified !== undefined ? overrides.email_verified : true;
+  const sub = overrides.sub ?? 'google-sub-founder-1234567890';
+  const nonce = overrides.nonce;
+  const jti = overrides.jti ?? `test-jti-${testTokenSeq}-${Date.now()}`;
 
-  const jwt = new SignJWT({
+  const tokenPayload = {
     email,
     email_verified: emailVerified,
-    sub: 'google-sub-founder-1234567890'
-  })
+    sub,
+    jti
+  };
+  if (nonce !== undefined) {
+    tokenPayload.nonce = nonce;
+  }
+
+  const jwt = new SignJWT(tokenPayload)
     .setProtectedHeader({ alg: 'RS256' })
     .setIssuedAt()
     .setIssuer(iss)
@@ -364,7 +376,7 @@ async function runTestSuite() {
   });
 
   // 14. Session Management & Logout
-  await assertCase('T-SESSION-01: GET /api/v1/auth/session returns authenticated identity and google_oidc provider', async () => {
+  await assertCase('T-SESSION-01: GET /api/v1/auth/session returns authenticated identity, subjectId, and IDP MFA telemetry', async () => {
     const googleToken = await createGoogleToken();
     const res = await fetch(`${BASE_URL}/api/v1/auth/session`, {
       headers: { 'Authorization': `Bearer ${googleToken}` }
@@ -374,9 +386,15 @@ async function runTestSuite() {
     if (!data.authenticated || data.identity !== 'veloryngroup@gmail.com' || data.provider !== 'google_oidc') {
       throw new Error(`Unexpected session payload: ${JSON.stringify(data)}`);
     }
+    if (data.subjectId !== 'google-sub-founder-1234567890') {
+      throw new Error(`Expected subjectId 'google-sub-founder-1234567890', got ${data.subjectId}`);
+    }
+    if (!data.mfaEnforcementNote || !data.mfaEnforcementNote.includes('IDP tier')) {
+      throw new Error(`Expected transparent MFA note, got ${data.mfaEnforcementNote}`);
+    }
   });
 
-  await assertCase('T-SESSION-02: POST /api/v1/auth/logout terminates authenticated session', async () => {
+  await assertCase('T-SESSION-02: POST /api/v1/auth/logout terminates authenticated session and clears cookie', async () => {
     const googleToken = await createGoogleToken();
     const res = await fetch(`${BASE_URL}/api/v1/auth/logout`, {
       method: 'POST',
@@ -384,8 +402,75 @@ async function runTestSuite() {
     });
     if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
     const data = await res.json();
-    if (data.authenticated !== false || data.message !== 'SESSION_TERMINATED') {
+    if (data.authenticated !== false || data.message !== 'SESSION_TERMINATED' || !data.revoked) {
       throw new Error(`Unexpected logout payload: ${JSON.stringify(data)}`);
+    }
+    const setCookie = res.headers.get('set-cookie');
+    if (!setCookie || !setCookie.includes('veloryn_session=')) {
+      throw new Error(`Expected Set-Cookie header clearing session, got ${setCookie}`);
+    }
+  });
+
+  await assertCase('T-SESSION-03: Active token revocation blocks subsequent requests with 401 SESSION_REVOKED', async () => {
+    const googleToken = await createGoogleToken();
+    // 1. Verify token works initially
+    const preRes = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${googleToken}` }
+    });
+    if (preRes.status !== 200) throw new Error(`Expected 200 before logout, got ${preRes.status}`);
+
+    // 2. Call logout to actively revoke token signature
+    const logoutRes = await fetch(`${BASE_URL}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${googleToken}` }
+    });
+    if (logoutRes.status !== 200) throw new Error(`Expected 200 on logout, got ${logoutRes.status}`);
+
+    // 3. Subsequent request with the same token must fail-closed with 401 SESSION_REVOKED
+    const postRes = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${googleToken}` }
+    });
+    if (postRes.status !== 401) throw new Error(`Expected 401 after revocation, got ${postRes.status}`);
+    const postData = await postRes.json();
+    if (postData.error !== 'SESSION_REVOKED') {
+      throw new Error(`Expected SESSION_REVOKED, got ${postData.error}`);
+    }
+  });
+
+  await assertCase('T-SESSION-04: Secure Cookie extraction (veloryn_session) grants authenticated access', async () => {
+    const cookieToken = await createGoogleToken();
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Cookie': `veloryn_session=${cookieToken}` }
+    });
+    if (res.status !== 200) throw new Error(`Expected 200 via cookie auth, got ${res.status}`);
+    const data = await res.json();
+    if (data.totalCapitalMyrSen !== 20000) throw new Error(`Expected totalCapitalMyrSen=20000`);
+  });
+
+  await assertCase('T-GOOG-05: Nonce verification detects mismatch and returns 401 NONCE_MISMATCH', async () => {
+    const mismatchedNonceToken = await createGoogleToken({ nonce: 'replayed-token-nonce-123' });
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: {
+        'Authorization': `Bearer ${mismatchedNonceToken}`,
+        'X-Session-Nonce': 'expected-client-session-nonce-456'
+      }
+    });
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'NONCE_MISMATCH') throw new Error(`Expected NONCE_MISMATCH, got ${data.error}`);
+  });
+
+  await assertCase('T-GOOG-06: Founder subject identifier pinning rejects mismatched sub with 401', async () => {
+    currentEnv.ALLOWED_FOUNDER_SUBJECT_IDS = 'google-sub-founder-DIFFERENT-123';
+    const googleToken = await createGoogleToken(); // sub is 'google-sub-founder-1234567890'
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${googleToken}` }
+    });
+    currentEnv.ALLOWED_FOUNDER_SUBJECT_IDS = undefined; // reset
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'UNAUTHORIZED_SUBJECT_IDENTIFIER') {
+      throw new Error(`Expected UNAUTHORIZED_SUBJECT_IDENTIFIER, got ${data.error}`);
     }
   });
 

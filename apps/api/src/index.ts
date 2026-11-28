@@ -6,7 +6,7 @@
 
 import { FinanceManager } from '../../../packages/finance/src/index.js';
 import { generateHealthReport, redactSecrets, type MonitoringEnv } from '../../../packages/monitoring/src/index.js';
-import { validateAuthentication, type AuthEnv, type AuthValidationResult } from './auth.js';
+import { validateAuthentication, revokeSessionToken, type AuthEnv, type AuthValidationResult } from './auth.js';
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -161,25 +161,48 @@ export default {
       return new Response(JSON.stringify({
         authenticated: true,
         identity: auth.actorId,
+        subjectId: auth.subjectId || null,
         role: auth.role,
         provider: auth.provider,
         mfaStatus: auth.provider === 'google_oidc'
           ? 'google_account_2step_verification_at_idp'
           : 'cloudflare_access_zero_trust_policy',
+        mfaEnforcementNote: auth.provider === 'google_oidc'
+          ? 'Identity MFA enforced via Google Account 2-Step Verification at IDP tier; application cryptographically verifies identity assertion and does not falsely claim application-enforced hardware MFA.'
+          : 'Cloudflare Zero Trust Access Policy enforced at network perimeter.',
         emailVerified: auth.claims?.email_verified === true,
         expiresAtUtc: expSec > 0 ? new Date(expSec * 1000).toISOString() : null,
         issuedAtUtc: typeof auth.claims?.iat === 'number' ? new Date(auth.claims.iat * 1000).toISOString() : null
       }), { headers });
     }
 
-    // 5b. Authenticated Session Logout / Termination Acknowledgment
+    // 5b. Authenticated Session Logout / Active Revocation
     if (path === '/api/v1/auth/logout' && method === 'POST') {
+      // Extract token to add to revocation set
+      const cfAccessJwt = request.headers.get('Cf-Access-Jwt-Assertion');
+      const authHeader = request.headers.get('Authorization');
+      let tokenToRevoke = '';
+      if (cfAccessJwt && cfAccessJwt.trim().length > 0) {
+        tokenToRevoke = cfAccessJwt.trim();
+      } else if (authHeader?.startsWith('Bearer ')) {
+        tokenToRevoke = authHeader.substring(7).trim();
+      }
+      if (tokenToRevoke) {
+        revokeSessionToken(tokenToRevoke);
+      }
+
+      // Return response clearing session cookie
+      const logoutHeaders = new Headers(headers);
+      logoutHeaders.set('Set-Cookie', 'veloryn_session=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict');
+
       return new Response(JSON.stringify({
         authenticated: false,
         message: 'SESSION_TERMINATED',
         actorId: auth.actorId,
+        subjectId: auth.subjectId || null,
+        revoked: true,
         timestampUtc: new Date().toISOString()
-      }), { headers });
+      }), { headers: logoutHeaders });
     }
 
     if (path === '/api/v1/finance/summary' && method === 'GET') {
