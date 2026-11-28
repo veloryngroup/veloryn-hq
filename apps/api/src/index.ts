@@ -48,18 +48,36 @@ export default {
     const path = url.pathname;
     const method = request.method;
 
-    // Strict Security Headers
-    const headers = {
+    // Exact Configured Origin Validation & Dynamic CORS Configuration
+    const origin = request.headers.get('Origin');
+    const allowedOrigins = (env?.ALLOWED_ORIGINS || 'https://veloryn-portal.pages.dev,https://staging.veloryn.pages.dev,https://veloryn.pages.dev')
+      .split(',')
+      .map(o => o.trim())
+      .filter(Boolean);
+
+    const isOriginAllowed = Boolean(origin && (allowedOrigins.includes(origin) || env?.ENVIRONMENT === 'local_test'));
+    const matchedOrigin = isOriginAllowed && origin ? origin : (allowedOrigins[0] || 'https://veloryn-portal.pages.dev');
+
+    // Strict Security & CORS Headers (Never wildcard, strictly matching configured origin allowlist)
+    const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
       'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none';",
-      'Access-Control-Allow-Origin': 'https://staging.veloryn.pages.dev',
+      'Access-Control-Allow-Origin': matchedOrigin,
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Breakglass-Token, Cf-Access-Jwt-Assertion'
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Breakglass-Token, Cf-Access-Jwt-Assertion',
+      'Vary': 'Origin'
     };
 
+    // Preflight OPTIONS Handler
     if (method === 'OPTIONS') {
+      if (origin && !isOriginAllowed && env?.ENVIRONMENT !== 'local_test') {
+        return new Response(JSON.stringify({ error: 'FORBIDDEN_ORIGIN_BYPASS' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
       return new Response(null, { headers });
     }
 
@@ -81,15 +99,8 @@ export default {
     }
 
     // 2. Strict Exact Configured Origin Check (Defense-in-depth, does NOT replace cryptographic token verification)
-    const origin = request.headers.get('Origin');
-    if (origin && env?.ENVIRONMENT !== 'local_test') {
-      const allowedOrigins = (env?.ALLOWED_ORIGINS || 'https://staging.veloryn.pages.dev,https://veloryn.pages.dev')
-        .split(',')
-        .map(o => o.trim())
-        .filter(Boolean);
-      if (!allowedOrigins.includes(origin)) {
-        return new Response(JSON.stringify({ error: 'FORBIDDEN_ORIGIN_BYPASS' }), { status: 401, headers });
-      }
+    if (origin && !isOriginAllowed && env?.ENVIRONMENT !== 'local_test') {
+      return new Response(JSON.stringify({ error: 'FORBIDDEN_ORIGIN_BYPASS' }), { status: 401, headers });
     }
 
     // 3. Cryptographic Authentication & Authorization Gate

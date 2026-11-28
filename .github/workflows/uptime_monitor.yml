@@ -1,0 +1,31 @@
+name: Veloryn Group - Independent Uptime & Availability Monitor
+
+on:
+  schedule:
+    # Executes every 30 minutes (Zero external cost / RM0.00)
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  uptime-check:
+    name: Probe Live Staging Edge & Assert Availability
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js Runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Execute Independent Uptime Monitor
+        run: node ./scripts/monitor_uptime.js
+        env:
+          VELORYN_API_URL: https://veloryn-api.veloryn-hq.workers.dev
+          VELORYN_PORTAL_URL: https://veloryn-portal.pages.dev

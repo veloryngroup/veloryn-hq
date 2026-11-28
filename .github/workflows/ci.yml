@@ -55,6 +55,12 @@ jobs:
       - name: Execute Security & Secret Scanning
         run: node ./scripts/run_security_scan.js
 
+      # Step 8: Execute Genuine Gitleaks Official Action
+      - name: Gitleaks Secret Scanner
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       # Step 8: Execute Unit & Runtime Integration Tests
       - name: Execute Live Local HTTP & Security Test Suite
         run: node ./scripts/test_live_http_endpoints.js

@@ -4,7 +4,7 @@
  * Ensures untested or absent bindings are never reported as healthy.
  */
 
-export type SubsystemStatus = 'healthy' | 'degraded' | 'unavailable' | 'not_configured' | 'unknown' | 'simulated';
+export type SubsystemStatus = 'healthy' | 'degraded' | 'unavailable' | 'not_configured' | 'unknown' | 'simulated' | 'unverified';
 export type OverallSystemStatus = 'healthy' | 'degraded' | 'unavailable' | 'not_configured';
 
 export interface HealthStatus {
@@ -79,14 +79,30 @@ export async function generateHealthReport(env?: MonitoringEnv): Promise<HealthS
     try {
       const r2 = env.ASSETS as { head?: (key: string) => Promise<unknown>; list?: (opts?: unknown) => Promise<unknown> };
       if (typeof r2.head === 'function') {
-        // Probe test key - head call verifies connectivity even if key returns null
-        await r2.head('__health_probe__').catch(() => null);
-        r2Status = 'healthy';
-        details.r2 = 'binding_probed_successfully';
+        try {
+          await r2.head('__health_probe__');
+          r2Status = 'healthy';
+          details.r2 = 'binding_probed_successfully';
+        } catch (err: unknown) {
+          const errObj = err as { name?: string; status?: number; message?: string };
+          // A 404 or NoSuchKey confirms API communication succeeded even if the probe key is absent
+          if (errObj?.name === 'NoSuchKey' || errObj?.status === 404 || errObj?.message?.includes('not found')) {
+            r2Status = 'healthy';
+            details.r2 = 'binding_probed_empty_bucket';
+          } else {
+            r2Status = 'unavailable';
+            details.r2 = `probe_failed: ${String(errObj?.message || err)}`;
+          }
+        }
       } else if (typeof r2.list === 'function') {
-        await r2.list({ limit: 1 }).catch(() => null);
-        r2Status = 'healthy';
-        details.r2 = 'binding_list_probed_successfully';
+        try {
+          await r2.list({ limit: 1 });
+          r2Status = 'healthy';
+          details.r2 = 'binding_list_probed_successfully';
+        } catch (err) {
+          r2Status = 'unavailable';
+          details.r2 = `list_probe_failed: ${String(err)}`;
+        }
       } else {
         r2Status = 'degraded';
         details.r2 = 'binding_present_invalid_interface';
@@ -100,16 +116,17 @@ export async function generateHealthReport(env?: MonitoringEnv): Promise<HealthS
     details.r2 = 'local_file_store_simulation';
   } else {
     r2Status = 'not_configured';
-    details.r2 = 'binding_absent_or_unprovisioned';
+    details.r2 = 'binding_disabled_to_preserve_zero_cost_in_g1';
   }
 
-  // 4. Queues Check - Check real binding interface
+  // 4. Queues Check - Check real binding interface and processing status
   let queueStatus: SubsystemStatus;
   if (env?.VELORYN_JOBS) {
     const q = env.VELORYN_JOBS as { send?: (msg: unknown) => Promise<unknown> };
     if (typeof q.send === 'function') {
-      queueStatus = 'healthy';
-      details.queues = 'binding_connected';
+      // Binding is connected, but full asynchronous queue processing is unverified until G2
+      queueStatus = 'unverified';
+      details.queues = 'producer_binding_connected_consumer_processing_unverified_in_g1';
     } else {
       queueStatus = 'degraded';
       details.queues = 'binding_present_invalid_interface';

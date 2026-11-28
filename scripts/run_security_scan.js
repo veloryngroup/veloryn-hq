@@ -85,7 +85,8 @@ try {
   }
   console.log(`-> Complete Git commit history scanned (found ${gitHistoryLeaks} leaks in history).\n`);
 } catch (err) {
-  console.warn(`[WARN] Could not inspect git history: ${err.message}`);
+  console.error(`[ERROR] Git history inspection failed: ${err.message}`);
+  process.exit(1);
 }
 
 if (leaks > 0) {
