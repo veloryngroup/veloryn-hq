@@ -2,7 +2,8 @@
  * Veloryn Group - Genuine Local HTTP Server, Cryptographic JWT & Background Worker Suite
  * Boots the compiled Cloudflare Worker on a local TCP socket (http://127.0.0.1:8787).
  * Uses real RS256 keypairs and `jose` SignJWT to test genuine cryptographic verification.
- * Tests queue handlers, scheduled cron handlers, and fail-closed financial/emergency guards.
+ * Tests zero-fallback fail-closed configurations, exact origin validation, queue handlers,
+ * scheduled cron handlers, and fail-closed financial/emergency guards.
  */
 
 import http from 'node:http';
@@ -22,7 +23,8 @@ const { privateKey: forgedPrivateKey } = await generateKeyPair('RS256', { modulu
 const AUDIENCE = 'aud-veloryn-hq-access-2026';
 const TEAM_DOMAIN = 'veloryn.cloudflareaccess.com';
 const ISSUER = `https://${TEAM_DOMAIN}`;
-const FOUNDER_EMAIL = 'founder@veloryn.com';
+const FOUNDER_EMAIL = 'veloryngroup@gmail.com';
+const ALLOWED_ORIGINS = 'https://staging.veloryn.pages.dev,https://veloryn.pages.dev';
 
 // Configurable environment passed into Worker
 let currentEnv = {
@@ -30,6 +32,7 @@ let currentEnv = {
   CLOUDFLARE_ACCESS_AUD: AUDIENCE,
   CLOUDFLARE_ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
   ALLOWED_FOUNDER_EMAILS: FOUNDER_EMAIL,
+  ALLOWED_ORIGINS: ALLOWED_ORIGINS,
   TEST_PUBLIC_KEY_PEM: testPublicKeyPem,
   DB: null,
   ASSETS: null,
@@ -42,7 +45,7 @@ async function createToken(overrides = {}) {
   const aud = overrides.aud ?? AUDIENCE;
   const iss = overrides.iss ?? ISSUER;
   const key = overrides.key ?? privateKey;
-  const exp = overrides.exp ?? '1h';
+  const exp = overrides.exp !== undefined ? overrides.exp : '1h';
 
   const jwt = new SignJWT({
     email,
@@ -218,14 +221,54 @@ async function runTestSuite() {
     if (data.error !== 'UNAUTHORIZED_IDENTITY') throw new Error(`Expected UNAUTHORIZED_IDENTITY, got ${data.error}`);
   });
 
-  // 10. Origin Bypass Prevention in Non-Test Environments
+  // 10. Fail-Closed on Missing Authentication Configuration (Zero Fallbacks)
+  await assertCase('T-AUTH-08: Missing audience configuration fails closed with 401', async () => {
+    const savedAud = currentEnv.CLOUDFLARE_ACCESS_AUD;
+    currentEnv.CLOUDFLARE_ACCESS_AUD = undefined;
+    const token = await createToken();
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    currentEnv.CLOUDFLARE_ACCESS_AUD = savedAud;
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'AUDIENCE_CONFIGURATION_MISSING') throw new Error(`Expected AUDIENCE_CONFIGURATION_MISSING, got ${data.error}`);
+  });
+
+  await assertCase('T-AUTH-09: Missing team domain configuration fails closed with 401', async () => {
+    const savedDomain = currentEnv.CLOUDFLARE_ACCESS_TEAM_DOMAIN;
+    currentEnv.CLOUDFLARE_ACCESS_TEAM_DOMAIN = undefined;
+    const token = await createToken();
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    currentEnv.CLOUDFLARE_ACCESS_TEAM_DOMAIN = savedDomain;
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'TEAM_DOMAIN_CONFIGURATION_MISSING') throw new Error(`Expected TEAM_DOMAIN_CONFIGURATION_MISSING, got ${data.error}`);
+  });
+
+  await assertCase('T-AUTH-10: Missing founder allowlist configuration fails closed with 401', async () => {
+    const savedEmails = currentEnv.ALLOWED_FOUNDER_EMAILS;
+    currentEnv.ALLOWED_FOUNDER_EMAILS = undefined;
+    const token = await createToken();
+    const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    currentEnv.ALLOWED_FOUNDER_EMAILS = savedEmails;
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'FOUNDER_ALLOWLIST_CONFIGURATION_MISSING') throw new Error(`Expected FOUNDER_ALLOWLIST_CONFIGURATION_MISSING, got ${data.error}`);
+  });
+
+  // 11. Exact Configured Origin Check
   await assertCase('T-SEC-01: Untrusted Origin header rejected with 401 in staging environment', async () => {
     currentEnv.ENVIRONMENT = 'staging';
     const validToken = await createToken();
     const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
       headers: {
         'Authorization': `Bearer ${validToken}`,
-        'Origin': 'https://malicious-phishing-site.com'
+        'Origin': 'https://staging.veloryn.pages.dev.malicious-site.com'
       }
     });
     currentEnv.ENVIRONMENT = 'local_test'; // reset
@@ -236,9 +279,9 @@ async function runTestSuite() {
     }
   });
 
-  // 11. Authenticated Founder Access via Cf-Access-Jwt-Assertion
+  // 12. Authenticated Founder Access via Cf-Access-Jwt-Assertion
   const validFounderToken = await createToken();
-  await assertCase('T-AUTH-08: Genuine cryptographically verified Founder JWT grants access with simulated state flag', async () => {
+  await assertCase('T-AUTH-11: Genuine cryptographically verified Founder JWT grants access with simulated state flag', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
       headers: { 'Cf-Access-Jwt-Assertion': validFounderToken }
     });
@@ -252,7 +295,7 @@ async function runTestSuite() {
     }
   });
 
-  // 12. Financial Mutation Disabled in Non-Test Environments (Finding G1-FIN-001)
+  // 13. Financial Mutation Disabled in Non-Test Environments (Finding G1-FIN-001)
   await assertCase('T-FIN-01: Financial mutation endpoint strictly disabled outside local_test (returns 403)', async () => {
     currentEnv.ENVIRONMENT = 'staging';
     const res = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
@@ -271,7 +314,7 @@ async function runTestSuite() {
     }
   });
 
-  // 13. Safe-Integer & Validation in Financial Reservations
+  // 14. Safe-Integer & Validation in Financial Reservations
   await assertCase('T-FIN-02: Non-integer, negative, or invalid amounts are rejected with 400', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
       method: 'POST',
@@ -286,7 +329,7 @@ async function runTestSuite() {
     if (data.error !== 'INVALID_RESERVATION_AMOUNT') throw new Error(`Expected INVALID_RESERVATION_AMOUNT, got ${data.error}`);
   });
 
-  // 14. Atomic Reservation with 10% FX Buffer in local_test
+  // 15. Atomic Reservation with 10% FX Buffer in local_test
   await assertCase('T-FIN-03: Valid reservation applies 10% FX buffer (200 sen -> 220 sen)', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
       method: 'POST',
@@ -301,7 +344,7 @@ async function runTestSuite() {
     if (data.reservedAmountSen !== 220) throw new Error(`Expected 220 sen, got ${data.reservedAmountSen}`);
   });
 
-  // 15. Capital Ceiling Over-Allocation Rejection
+  // 16. Capital Ceiling Over-Allocation Rejection
   await assertCase('T-FIN-04: Reservation exceeding remaining ceiling rejected with 400', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
       method: 'POST',
@@ -316,7 +359,7 @@ async function runTestSuite() {
     if (data.error !== 'EXCEEDS_GLOBAL_CAPITAL_CEILING') throw new Error(`Expected EXCEEDS_GLOBAL_CAPITAL_CEILING, got ${data.error}`);
   });
 
-  // 16. Public Publishing Disabled in G1
+  // 17. Public Publishing Disabled in G1
   await assertCase('T-SEC-02: Public publishing endpoint disabled in G1 returns 403', async () => {
     const res = await fetch(`${BASE_URL}/api/v1/publications`, {
       method: 'POST',
@@ -327,7 +370,7 @@ async function runTestSuite() {
     if (data.error !== 'PUBLISHING_NOT_AUTHORIZED_IN_G1') throw new Error(`Expected PUBLISHING_NOT_AUTHORIZED_IN_G1, got ${data.error}`);
   });
 
-  // 17. Pause Paid Operations
+  // 18. Pause Paid Operations
   await assertCase('T-SEC-03: Pause paid operations halts new reservations', async () => {
     const pauseRes = await fetch(`${BASE_URL}/api/v1/system/pause-paid`, {
       method: 'POST',
@@ -348,7 +391,7 @@ async function runTestSuite() {
     if (data.error !== 'PAID_OPERATIONS_PAUSED') throw new Error(`Expected PAID_OPERATIONS_PAUSED, got ${data.error}`);
   });
 
-  // 18. Emergency Breakglass Kill Switch and Fail-Closed Lockout
+  // 19. Emergency Breakglass Kill Switch and Fail-Closed Lockout
   await assertCase('T-SEC-04: Breakglass kill switch halts system and locks subsequent requests with 503', async () => {
     const killRes = await fetch(`${BASE_URL}/api/v1/system/kill-switch`, {
       method: 'POST',
@@ -369,7 +412,7 @@ async function runTestSuite() {
     }
   });
 
-  // 19. Background Queue Handler Verification (Finding G1-INF-001)
+  // 20. Background Queue Handler Verification (Finding G1-INF-001)
   await assertCase('T-INF-01: Worker queue handler validates messages, deduplicates, and blocks paid actions', async () => {
     let ackCount = 0;
     const testMessages = [
@@ -397,7 +440,7 @@ async function runTestSuite() {
     if (ackCount !== 3) throw new Error(`Expected all 3 messages processed/acked, got ${ackCount}`);
   });
 
-  // 20. Scheduled Cron Handler Verification (Finding G1-INF-001)
+  // 21. Scheduled Cron Handler Verification (Finding G1-INF-001)
   await assertCase('T-INF-02: Worker scheduled cron handler executes maintenance checkpoint safely', async () => {
     await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: Date.now() }, currentEnv);
   });

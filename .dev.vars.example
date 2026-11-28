@@ -1,6 +1,6 @@
 # Cloudflare Workers Local Development Secrets Template
 # COPY TO .dev.vars FOR LOCAL WRANGLER RUNTIME - NEVER COMMIT .dev.vars
-JWT_SECRET=local-development-mock-jwt-secret-do-not-use-in-prod
 KILL_SWITCH_BREAKGLASS_TOKEN=mock-breakglass-token-local-only
-FOUNDER_EMAIL=founder@example.com
-CLOUDFLARE_ACCESS_PUBLIC_KEY=mock-access-public-key
+ALLOWED_FOUNDER_EMAILS=veloryngroup@gmail.com
+CLOUDFLARE_ACCESS_AUD=aud-veloryn-hq-access-2026
+CLOUDFLARE_ACCESS_TEAM_DOMAIN=veloryn.cloudflareaccess.com

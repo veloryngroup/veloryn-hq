@@ -2,6 +2,7 @@
  * Veloryn Group - Genuine Cryptographic Authentication & Cloudflare Access Verifier
  * Implements cryptographic JWT signature verification via Web Crypto (`jose`).
  * Enforces audience validation, issuer validation, expiry/time bounds, and explicit Founder allowlisting.
+ * Zero hardcoded fallback identities - all identity configuration must be explicitly provided via environment.
  */
 
 import { jwtVerify, createRemoteJWKSet, importSPKI, errors } from 'jose';
@@ -18,8 +19,9 @@ export interface AuthEnv {
   ENVIRONMENT: string;
   CLOUDFLARE_ACCESS_AUD?: string;
   CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
-  ALLOWED_FOUNDER_EMAILS?: string; // Comma-separated or JSON array
+  ALLOWED_FOUNDER_EMAILS?: string; // Comma-separated or JSON array (MUST BE EXPLICITLY CONFIGURED)
   TEST_PUBLIC_KEY_PEM?: string;    // Dedicated SPKI PEM for cryptographic verification in test mode
+  ALLOWED_ORIGINS?: string;        // Exact allowed origin list
 }
 
 // Remote JWKS cache for Cloudflare Access public keys
@@ -45,10 +47,13 @@ function getRemoteJWKS(teamDomain: string) {
 }
 
 /**
- * Parses and returns allowlisted founder identities
+ * Parses and returns allowlisted founder identities with ZERO fallback defaults
  */
 function getAllowedFounderEmails(env: AuthEnv): string[] {
-  const raw = env.ALLOWED_FOUNDER_EMAILS || 'founder@veloryn.com';
+  const raw = env.ALLOWED_FOUNDER_EMAILS;
+  if (!raw || raw.trim().length === 0) {
+    return [];
+  }
   if (raw.startsWith('[')) {
     try {
       return JSON.parse(raw);
@@ -85,16 +90,25 @@ export async function validateAuthentication(
 
   // 2. Strict audience requirement - fail closed if not configured
   const expectedAudience = env.CLOUDFLARE_ACCESS_AUD;
-  if (!expectedAudience) {
+  if (!expectedAudience || expectedAudience.trim().length === 0) {
     return { valid: false, errorCode: 'AUDIENCE_CONFIGURATION_MISSING' };
   }
 
-  // 3. Expected issuer
-  const rawTeamDomain = env.CLOUDFLARE_ACCESS_TEAM_DOMAIN || 'veloryn.cloudflareaccess.com';
+  // 3. Strict team domain & issuer requirement - fail closed with NO fallback defaults
+  const rawTeamDomain = env.CLOUDFLARE_ACCESS_TEAM_DOMAIN;
+  if (!rawTeamDomain || rawTeamDomain.trim().length === 0) {
+    return { valid: false, errorCode: 'TEAM_DOMAIN_CONFIGURATION_MISSING' };
+  }
   const cleanTeamDomain = rawTeamDomain.replace(/^https?:\/\//, '').replace(/\/$/, '');
   const expectedIssuer = `https://${cleanTeamDomain}`;
 
-  // 4. Resolve cryptographic key verification source
+  // 4. Strict founder allowlist requirement - fail closed if not configured
+  const allowedEmails = getAllowedFounderEmails(env);
+  if (allowedEmails.length === 0) {
+    return { valid: false, errorCode: 'FOUNDER_ALLOWLIST_CONFIGURATION_MISSING' };
+  }
+
+  // 5. Resolve cryptographic key verification source
   let keyOrJwks: CryptoKey | Uint8Array | ReturnType<typeof createRemoteJWKSet>;
 
   if (isLocalTest && env.TEST_PUBLIC_KEY_PEM) {
@@ -122,7 +136,7 @@ export async function validateAuthentication(
     return { valid: false, errorCode: 'CRYPTOGRAPHIC_KEY_REQUIRED' };
   }
 
-  // 5. Execute genuine cryptographic JWT signature and claim verification
+  // 6. Execute genuine cryptographic JWT signature and claim verification
   try {
     const { payload } = await jwtVerify(token, keyOrJwks as Parameters<typeof jwtVerify>[1], {
       audience: expectedAudience,
@@ -130,15 +144,21 @@ export async function validateAuthentication(
       algorithms: ['RS256']
     });
 
-    // 6. Explicit Founder identity allowlisting
-    const email = typeof payload.email === 'string' ? payload.email.toLowerCase() : '';
-    const allowedEmails = getAllowedFounderEmails(env);
+    // 7. Enforce mandatory time claims (exp and iat)
+    if (typeof payload.exp !== 'number') {
+      return { valid: false, errorCode: 'EXPIRY_CLAIM_MISSING' };
+    }
+    if (typeof payload.iat !== 'number') {
+      return { valid: false, errorCode: 'ISSUED_AT_CLAIM_MISSING' };
+    }
 
+    // 8. Explicit Founder identity allowlisting against configured environment
+    const email = typeof payload.email === 'string' ? payload.email.toLowerCase() : '';
     if (!email || !allowedEmails.includes(email)) {
       return { valid: false, errorCode: 'UNAUTHORIZED_IDENTITY' };
     }
 
-    // 7. Check identity provider / MFA claims if present
+    // 9. Check identity provider / MFA claims if present
     const idp = payload.identity_provider as Record<string, unknown> | undefined;
     if (idp && idp.type === 'untrusted') {
       return { valid: false, errorCode: 'UNTRUSTED_IDENTITY_PROVIDER' };

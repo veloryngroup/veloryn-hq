@@ -80,10 +80,16 @@ export default {
       return new Response(JSON.stringify(report), { headers });
     }
 
-    // 2. Strict Origin Check (Defense-in-depth, does NOT replace cryptographic token verification)
+    // 2. Strict Exact Configured Origin Check (Defense-in-depth, does NOT replace cryptographic token verification)
     const origin = request.headers.get('Origin');
-    if (origin && !origin.includes('veloryn.pages.dev') && env?.ENVIRONMENT !== 'local_test') {
-      return new Response(JSON.stringify({ error: 'FORBIDDEN_ORIGIN_BYPASS' }), { status: 401, headers });
+    if (origin && env?.ENVIRONMENT !== 'local_test') {
+      const allowedOrigins = (env?.ALLOWED_ORIGINS || 'https://staging.veloryn.pages.dev,https://veloryn.pages.dev')
+        .split(',')
+        .map(o => o.trim())
+        .filter(Boolean);
+      if (!allowedOrigins.includes(origin)) {
+        return new Response(JSON.stringify({ error: 'FORBIDDEN_ORIGIN_BYPASS' }), { status: 401, headers });
+      }
     }
 
     // 3. Cryptographic Authentication & Authorization Gate
@@ -184,7 +190,7 @@ export default {
   /**
    * Cloudflare Queue Consumer Handler (Finding G1-INF-001)
    */
-  async queue(batch: { messages: Array<{ id: string; body: QueueMessagePayload; ack: () => void; retry: () => void }> }, _env: Env): Promise<void> {
+  async queue(batch: { messages: Array<{ id: string; body: QueueMessagePayload; ack: () => void; retry: () => void }> }, env: Env): Promise<void> {
     for (const message of batch.messages) {
       try {
         const body = message.body;
@@ -196,11 +202,33 @@ export default {
           continue;
         }
 
-        // 2. Duplicate message handling / Idempotency check
+        // 2. Duplicate message handling / Idempotency check with persistent D1 foundation
         if (processedMessageKeys.has(body.idempotencyKey)) {
-          console.warn(`[QUEUE_DUP] Duplicate message skipped: ${body.idempotencyKey}`);
+          console.warn(`[QUEUE_DUP] Duplicate message skipped (in-memory): ${body.idempotencyKey}`);
           message.ack();
           continue;
+        }
+
+        if (env?.DB) {
+          try {
+            const db = env.DB as {
+              prepare: (q: string) => {
+                bind: (...args: unknown[]) => {
+                  first: () => Promise<{ status?: string } | null>;
+                  run: () => Promise<unknown>;
+                };
+              };
+            };
+            const existingJob = await db.prepare('SELECT status FROM jobs WHERE idempotency_key = ?').bind(body.idempotencyKey).first();
+            if (existingJob && (existingJob.status === 'completed' || existingJob.status === 'running')) {
+              console.warn(`[QUEUE_DUP] Duplicate message skipped (D1 persistent state): ${body.idempotencyKey}`);
+              processedMessageKeys.add(body.idempotencyKey);
+              message.ack();
+              continue;
+            }
+          } catch (dbErr) {
+            console.warn(`[QUEUE_DB_CHECK_WARN] Non-fatal job state probe warning:`, dbErr);
+          }
         }
 
         // 3. Fail-Closed Guard against unauthorized paid or public operations
@@ -218,6 +246,20 @@ export default {
 
         // 4. Safe non-paid background job processing (heartbeat, metric aggregation)
         processedMessageKeys.add(body.idempotencyKey);
+        if (env?.DB) {
+          try {
+            const db = env.DB as {
+              prepare: (q: string) => {
+                bind: (...args: unknown[]) => { run: () => Promise<unknown> };
+              };
+            };
+            await db.prepare("UPDATE jobs SET status = 'completed', updated_at_utc = ? WHERE idempotency_key = ?")
+              .bind(new Date().toISOString(), body.idempotencyKey)
+              .run();
+          } catch {
+            // Non-fatal if jobs table record does not exist
+          }
+        }
         message.ack();
       } catch (err) {
         console.error(`[QUEUE_ERROR] Processing failed for message ${message.id}:`, err);
