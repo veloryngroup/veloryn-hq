@@ -6,32 +6,43 @@
  * persistent idempotency, honest MFA telemetry, and cryptographic event digest chain verification.
  */
 
-import { FinanceManager } from '../../../packages/finance/src/index.js';
-import { generateHealthReport, redactSecrets, type MonitoringEnv } from '../../../packages/monitoring/src/index.js';
-import { validateAuthentication, revokeSessionToken, type AuthEnv, type AuthValidationResult } from './auth.js';
+import { FinanceManager } from "../../../packages/finance/src/index.js";
 import {
-  getFinancialSummaryFromD1,
-  reserveBudgetInD1,
-  getBusinessUnitsFromD1,
-  getAgentsFromD1,
-  updateAgentLifecycleInD1,
-  getTasksFromD1,
-  createTaskInD1,
-  updateTaskStatusInD1,
-  getMeetingsFromD1,
-  getApprovalsFromD1,
-  decideApprovalInD1,
-  getEventLogFromD1,
-  verifyEventChainInD1,
-  getEmergencyControlsFromD1,
-  updateEmergencyControlsInD1,
-  createAuthNonceInD1,
-  claimJobInD1,
-  completeJobInD1,
-  failJobInD1,
-  recoverStalledJobsInD1,
-  type D1Database
-} from './db.js';
+	generateHealthReport,
+	type MonitoringEnv,
+	redactSecrets,
+} from "../../../packages/monitoring/src/index.js";
+import {
+	type AuthEnv,
+	type AuthValidationResult,
+	createApplicationSession,
+	revokeSessionToken,
+	validateAuthentication,
+} from "./auth.js";
+import {
+	claimJobInD1,
+	completeJobInD1,
+	createAuthNonceInD1,
+	createTaskInD1,
+	type D1Database,
+	decideApprovalInD1,
+	failJobInD1,
+	getAgentsFromD1,
+	getApprovalsFromD1,
+	getBusinessUnitsFromD1,
+	getEmergencyControlsFromD1,
+	getEventLogFromD1,
+	getFinancialSummaryFromD1,
+	getMeetingsFromD1,
+	getTasksFromD1,
+	recoverStalledJobsInD1,
+	reserveBudgetInD1,
+	updateAgentLifecycleInD1,
+	updateEmergencyControlsInD1,
+	updateTaskStatusInD1,
+	verifyAndConsumeNonceInD1,
+	verifyEventChainInD1,
+} from "./db.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -42,633 +53,1064 @@ let pausePublishingActive = false;
 const processedMessageKeys = new Set<string>();
 
 export interface Env extends AuthEnv, MonitoringEnv {
-  ENVIRONMENT: string;
-  STAGE?: string;
-  GOOGLE_CLIENT_ID?: string;
-  CLOUDFLARE_ACCESS_AUD?: string;
-  CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
-  ALLOWED_FOUNDER_EMAILS?: string;
-  TEST_PUBLIC_KEY_PEM?: string;
-  DB: unknown;
-  ASSETS: unknown;
-  VELORYN_JOBS: unknown;
+	ENVIRONMENT: string;
+	STAGE?: string;
+	GOOGLE_CLIENT_ID?: string;
+	CLOUDFLARE_ACCESS_AUD?: string;
+	CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
+	ALLOWED_FOUNDER_EMAILS?: string;
+	TEST_PUBLIC_KEY_PEM?: string;
+	DB: unknown;
+	ASSETS: unknown;
+	VELORYN_JOBS: unknown;
 }
 
 export interface QueueMessagePayload {
-  jobId: string;
-  type: string;
-  idempotencyKey: string;
-  isPaidOperation?: boolean;
-  isPublishing?: boolean;
-  payload?: Record<string, unknown>;
-  timestampUtc?: string;
+	jobId: string;
+	type: string;
+	idempotencyKey: string;
+	isPaidOperation?: boolean;
+	isPublishing?: boolean;
+	payload?: Record<string, unknown>;
+	timestampUtc?: string;
 }
 
 export { validateAuthentication };
 
 export default {
-  /**
-   * HTTP Request Router & Security Gateway
-   */
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    const method = request.method;
+	/**
+	 * HTTP Request Router & Security Gateway
+	 */
+	async fetch(request: Request, env: Env): Promise<Response> {
+		const url = new URL(request.url);
+		const path = url.pathname;
+		const method = request.method;
 
-    // Exact Configured Origin Validation & Dynamic CORS Configuration
-    const origin = request.headers.get('Origin');
-    const allowedOrigins = (env?.ALLOWED_ORIGINS || 'https://veloryn-portal.pages.dev,https://staging.veloryn.pages.dev,https://veloryn.pages.dev')
-      .split(',')
-      .map(o => o.trim())
-      .filter(Boolean);
+		// Exact Configured Origin Validation & Dynamic CORS Configuration
+		const origin = request.headers.get("Origin");
+		const allowedOrigins = (
+			env?.ALLOWED_ORIGINS ||
+			"https://veloryn-portal.pages.dev,https://staging.veloryn.pages.dev,https://veloryn.pages.dev"
+		)
+			.split(",")
+			.map((o) => o.trim())
+			.filter(Boolean);
 
-    const isOriginAllowed = Boolean(origin && (allowedOrigins.includes(origin) || env?.ENVIRONMENT === 'local_test'));
-    const matchedOrigin = isOriginAllowed && origin ? origin : (allowedOrigins[0] || 'https://veloryn-portal.pages.dev');
+		const isOriginAllowed = Boolean(
+			origin &&
+				(allowedOrigins.includes(origin) || env?.ENVIRONMENT === "local_test"),
+		);
+		const matchedOrigin =
+			isOriginAllowed && origin
+				? origin
+				: allowedOrigins[0] || "https://veloryn-portal.pages.dev";
 
-    // Strict Security & CORS Headers (Never wildcard, strictly matching configured origin allowlist)
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'X-Content-Type-Options': 'nosniff',
-      'X-Frame-Options': 'DENY',
-      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none';",
-      'Access-Control-Allow-Origin': matchedOrigin,
-      'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Breakglass-Token, Cf-Access-Jwt-Assertion, X-Session-Nonce',
-      'Access-Control-Max-Age': '86400',
-      'Vary': 'Origin'
-    };
+		// Strict Security & CORS Headers (Never wildcard, strictly matching configured origin allowlist)
+		const headers: Record<string, string> = {
+			"Content-Type": "application/json",
+			"X-Content-Type-Options": "nosniff",
+			"X-Frame-Options": "DENY",
+			"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none';",
+			"Access-Control-Allow-Origin": matchedOrigin,
+			"Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
+			"Access-Control-Allow-Headers":
+				"Content-Type, Authorization, X-Breakglass-Token, Cf-Access-Jwt-Assertion, X-Session-Nonce",
+			"Access-Control-Max-Age": "86400",
+			Vary: "Origin",
+		};
 
-    // Preflight OPTIONS Handler
-    if (method === 'OPTIONS') {
-      if (origin && !isOriginAllowed && env?.ENVIRONMENT !== 'local_test') {
-        return new Response(JSON.stringify({ error: 'FORBIDDEN_ORIGIN_BYPASS' }), {
-          status: 403,
-          headers: { 'Content-Type': 'application/json' }
-        });
-      }
-      return new Response(null, { headers });
-    }
+		// Preflight OPTIONS Handler
+		if (method === "OPTIONS") {
+			if (origin && !isOriginAllowed && env?.ENVIRONMENT !== "local_test") {
+				return new Response(
+					JSON.stringify({ error: "FORBIDDEN_ORIGIN_BYPASS" }),
+					{
+						status: 403,
+						headers: { "Content-Type": "application/json" },
+					},
+				);
+			}
+			return new Response(null, { headers });
+		}
 
-    // Operational audit logging with sensitive key/header redaction
-    const rawAuth = request.headers.get('Authorization') || request.headers.get('Cf-Access-Jwt-Assertion') || '';
-    const safeLogMsg = redactSecrets(`[REQUEST] ${method} ${path} Auth: ${rawAuth}`);
-    if (env?.ENVIRONMENT === 'local_test') {
-      void safeLogMsg;
-    }
+		// Operational audit logging with sensitive key/header redaction
+		const rawAuth =
+			request.headers.get("Authorization") ||
+			request.headers.get("Cf-Access-Jwt-Assertion") ||
+			"";
+		const safeLogMsg = redactSecrets(
+			`[REQUEST] ${method} ${path} Auth: ${rawAuth}`,
+		);
+		if (env?.ENVIRONMENT === "local_test") {
+			void safeLogMsg;
+		}
 
-    // 1. Unauthenticated Health, Liveness & Server Nonce Probes
-    if (path === '/api/v1/system/liveness') {
-      return new Response(JSON.stringify({ status: 'alive', time: new Date().toISOString() }), { headers });
-    }
+		// 1. Unauthenticated Health, Liveness & Server Nonce Probes
+		if (path === "/api/v1/system/liveness") {
+			return new Response(
+				JSON.stringify({ status: "alive", time: new Date().toISOString() }),
+				{ headers },
+			);
+		}
 
-    if (path === '/api/v1/health') {
-      const report = await generateHealthReport(env);
-      return new Response(JSON.stringify(report), { headers });
-    }
+		if (path === "/api/v1/health") {
+			const report = await generateHealthReport(env);
+			return new Response(JSON.stringify(report), { headers });
+		}
 
-    // 1b. Server-Controlled Nonce Generation (Replay protection)
-    if (path === '/api/v1/auth/nonce' && method === 'GET') {
-      const clientId = env.GOOGLE_CLIENT_ID || '1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com';
-      let nonce = '';
-      if (env.DB) {
-        try {
-          nonce = await createAuthNonceInD1(env.DB as D1Database, clientId);
-        } catch {
-          const bytes = new Uint8Array(16);
-          crypto.getRandomValues(bytes);
-          nonce = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-        }
-      } else {
-        const bytes = new Uint8Array(16);
-        crypto.getRandomValues(bytes);
-        nonce = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-      }
-      return new Response(JSON.stringify({
-        nonce,
-        expiresAtUtc: new Date(Date.now() + 5 * 60 * 1000).toISOString()
-      }), { headers });
-    }
+		// 1b. Server-Controlled Nonce Generation (Replay protection)
+		if (path === "/api/v1/auth/nonce" && method === "GET") {
+			const clientId =
+				env.GOOGLE_CLIENT_ID ||
+				"1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com";
+			let nonce = "";
+			if (env.DB) {
+				try {
+					nonce = await createAuthNonceInD1(env.DB as D1Database, clientId);
+				} catch {
+					const bytes = new Uint8Array(16);
+					crypto.getRandomValues(bytes);
+					nonce = Array.from(bytes, (b) =>
+						b.toString(16).padStart(2, "0"),
+					).join("");
+				}
+			} else {
+				const bytes = new Uint8Array(16);
+				crypto.getRandomValues(bytes);
+				nonce = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(
+					"",
+				);
+			}
+			return new Response(JSON.stringify({ nonce }), { headers });
+		}
 
-    // 2. Strict Exact Configured Origin Check (Defense-in-depth, does NOT replace cryptographic token verification)
-    if (origin && !isOriginAllowed && env?.ENVIRONMENT !== 'local_test') {
-      return new Response(JSON.stringify({ error: 'FORBIDDEN_ORIGIN_BYPASS' }), { status: 401, headers });
-    }
+		// 2. Strict Exact Configured Origin Check (Defense-in-depth, does NOT replace cryptographic token verification)
+		if (origin && !isOriginAllowed && env?.ENVIRONMENT !== "local_test") {
+			return new Response(
+				JSON.stringify({ error: "FORBIDDEN_ORIGIN_BYPASS" }),
+				{ status: 401, headers },
+			);
+		}
 
-    // 3. Query Durable Emergency Controls from D1
-    let emergency = { killSwitchActive, pausePaidActive, pausePublishingActive };
-    if (env.DB) {
-      try {
-        const d1Emergency = await getEmergencyControlsFromD1(env.DB as D1Database);
-        emergency = {
-          killSwitchActive: d1Emergency.killSwitchActive,
-          pausePaidActive: d1Emergency.pausePaidActive,
-          pausePublishingActive: d1Emergency.pausePublishingActive
-        };
-      } catch (err) {
-        console.warn('[D1_EMERGENCY_WARN]', err);
-      }
-    }
+		// 3. Query Durable Emergency Controls from D1 (Fail-Closed)
+		let emergency = {
+			killSwitchActive,
+			pausePaidActive,
+			pausePublishingActive,
+		};
+		if (env.DB) {
+			try {
+				const d1Emergency = await getEmergencyControlsFromD1(
+					env.DB as D1Database,
+				);
+				emergency = {
+					killSwitchActive: d1Emergency.killSwitchActive,
+					pausePaidActive: d1Emergency.pausePaidActive,
+					pausePublishingActive: d1Emergency.pausePublishingActive,
+				};
+			} catch (err) {
+				console.error("[D1_EMERGENCY_FAIL_CLOSED]", err);
+				return new Response(
+					JSON.stringify({
+						error: "EMERGENCY_CONTROLS_UNAVAILABLE",
+						message:
+							"Durable emergency controls could not be verified from database.",
+					}),
+					{ status: 503, headers },
+				);
+			}
+		}
 
-    // 4. Cryptographic Authentication & Authorization Gate
-    const auth: AuthValidationResult = await validateAuthentication(request, env);
+		// 4. Cryptographic Authentication & Authorization Gate
+		const auth: AuthValidationResult = await validateAuthentication(
+			request,
+			env,
+		);
 
-    // 5. Emergency Controls Endpoints
-    if (path === '/api/v1/system/emergency-status' && method === 'GET') {
-      return new Response(JSON.stringify({
-        ...emergency,
-        timestampUtc: new Date().toISOString()
-      }), { headers });
-    }
+		// 5. Emergency Controls Endpoints
+		if (path === "/api/v1/system/emergency-status" && method === "GET") {
+			return new Response(
+				JSON.stringify({
+					...emergency,
+					timestampUtc: new Date().toISOString(),
+				}),
+				{ headers },
+			);
+		}
 
-    if (path === '/api/v1/system/emergency-reset' && method === 'POST') {
-      if (!auth.valid) return new Response(JSON.stringify({ error: auth.errorCode }), { status: 401, headers });
-      if (env.DB) {
-        await updateEmergencyControlsInD1(env.DB as D1Database, {
-          killSwitchActive: false,
-          pausePaidActive: false,
-          pausePublishingActive: false,
-          engagedBy: auth.actorId || 'founder',
-          reason: 'Reset Emergency Controls'
-        });
-      }
-      killSwitchActive = false;
-      pausePaidActive = false;
-      pausePublishingActive = false;
-      return new Response(JSON.stringify({
-        message: 'EMERGENCY_CONTROLS_RESET',
-        killSwitchActive: false,
-        pausePaidActive: false,
-        pausePublishingActive: false,
-        timestampUtc: new Date().toISOString()
-      }), { headers });
-    }
+		if (path === "/api/v1/system/emergency-reset" && method === "POST") {
+			if (!auth.valid)
+				return new Response(JSON.stringify({ error: auth.errorCode }), {
+					status: 401,
+					headers,
+				});
+			if (env.DB) {
+				await updateEmergencyControlsInD1(env.DB as D1Database, {
+					killSwitchActive: false,
+					pausePaidActive: false,
+					pausePublishingActive: false,
+					engagedBy: auth.actorId || "founder",
+					reason: "Reset Emergency Controls",
+				});
+			}
+			killSwitchActive = false;
+			pausePaidActive = false;
+			pausePublishingActive = false;
+			return new Response(
+				JSON.stringify({
+					message: "EMERGENCY_CONTROLS_RESET",
+					killSwitchActive: false,
+					pausePaidActive: false,
+					pausePublishingActive: false,
+					timestampUtc: new Date().toISOString(),
+				}),
+				{ headers },
+			);
+		}
 
-    if (path === '/api/v1/system/kill-switch' && method === 'POST') {
-      const breakglassToken = request.headers.get('X-Breakglass-Token');
-      const isBreakglassValid = breakglassToken === 'mock-breakglass-token-local-only' && env?.ENVIRONMENT === 'local_test';
-      if (!isBreakglassValid && !auth.valid) {
-        return new Response(JSON.stringify({ error: 'FORBIDDEN_INVALID_BREAKGLASS' }), { status: 403, headers });
-      }
-      if (env.DB) {
-        await updateEmergencyControlsInD1(env.DB as D1Database, {
-          killSwitchActive: true,
-          pausePaidActive: true,
-          pausePublishingActive: true,
-          engagedBy: auth.actorId || 'founder',
-          reason: 'Emergency Kill Switch'
-        });
-      }
-      killSwitchActive = true;
-      pausePaidActive = true;
-      pausePublishingActive = true;
-      return new Response(JSON.stringify({
-        message: 'EMERGENCY_KILL_SWITCH_ENGAGED',
-        status: 'HALTED',
-        mode: 'G2_PERSISTENT_CONTROLS',
-        durableEmergencyControl: 'D1_RECONCILED',
-        killSwitchActive: true,
-        pausePaidActive: true,
-        pausePublishingActive: true
-      }), { headers });
-    }
+		if (path === "/api/v1/system/kill-switch" && method === "POST") {
+			const breakglassToken = request.headers.get("X-Breakglass-Token");
+			const isBreakglassValid =
+				breakglassToken === "mock-breakglass-token-local-only" &&
+				env?.ENVIRONMENT === "local_test";
+			if (!isBreakglassValid && !auth.valid) {
+				return new Response(
+					JSON.stringify({ error: "FORBIDDEN_INVALID_BREAKGLASS" }),
+					{ status: 403, headers },
+				);
+			}
+			if (env.DB) {
+				await updateEmergencyControlsInD1(env.DB as D1Database, {
+					killSwitchActive: true,
+					pausePaidActive: true,
+					pausePublishingActive: true,
+					engagedBy: auth.actorId || "founder",
+					reason: "Emergency Kill Switch",
+				});
+			}
+			killSwitchActive = true;
+			pausePaidActive = true;
+			pausePublishingActive = true;
+			return new Response(
+				JSON.stringify({
+					message: "EMERGENCY_KILL_SWITCH_ENGAGED",
+					status: "HALTED",
+					mode: "G2_PERSISTENT_CONTROLS",
+					durableEmergencyControl: "D1_RECONCILED",
+					killSwitchActive: true,
+					pausePaidActive: true,
+					pausePublishingActive: true,
+				}),
+				{ headers },
+			);
+		}
 
-    if (path === '/api/v1/system/pause-paid' && method === 'POST') {
-      if (!auth.valid) return new Response(JSON.stringify({ error: auth.errorCode }), { status: 401, headers });
-      if (env.DB) {
-        await updateEmergencyControlsInD1(env.DB as D1Database, {
-          pausePaidActive: true,
-          engagedBy: auth.actorId || 'founder',
-          reason: 'Pause Paid Operations'
-        });
-      }
-      pausePaidActive = true;
-      return new Response(JSON.stringify({ message: 'PAUSE_PAID_ENGAGED', pausePaid: true }), { headers });
-    }
+		if (path === "/api/v1/system/pause-paid" && method === "POST") {
+			if (!auth.valid)
+				return new Response(JSON.stringify({ error: auth.errorCode }), {
+					status: 401,
+					headers,
+				});
+			if (env.DB) {
+				await updateEmergencyControlsInD1(env.DB as D1Database, {
+					pausePaidActive: true,
+					engagedBy: auth.actorId || "founder",
+					reason: "Pause Paid Operations",
+				});
+			}
+			pausePaidActive = true;
+			return new Response(
+				JSON.stringify({ message: "PAUSE_PAID_ENGAGED", pausePaid: true }),
+				{ headers },
+			);
+		}
 
-    if (path === '/api/v1/system/pause-publishing' && method === 'POST') {
-      if (!auth.valid) return new Response(JSON.stringify({ error: auth.errorCode }), { status: 401, headers });
-      if (env.DB) {
-        await updateEmergencyControlsInD1(env.DB as D1Database, {
-          pausePublishingActive: true,
-          engagedBy: auth.actorId || 'founder',
-          reason: 'Pause Publishing Operations'
-        });
-      }
-      pausePublishingActive = true;
-      return new Response(JSON.stringify({ message: 'PAUSE_PUBLISHING_ENGAGED', pausePublishing: true }), { headers });
-    }
+		if (path === "/api/v1/system/pause-publishing" && method === "POST") {
+			if (!auth.valid)
+				return new Response(JSON.stringify({ error: auth.errorCode }), {
+					status: 401,
+					headers,
+				});
+			if (env.DB) {
+				await updateEmergencyControlsInD1(env.DB as D1Database, {
+					pausePublishingActive: true,
+					engagedBy: auth.actorId || "founder",
+					reason: "Pause Publishing Operations",
+				});
+			}
+			pausePublishingActive = true;
+			return new Response(
+				JSON.stringify({
+					message: "PAUSE_PUBLISHING_ENGAGED",
+					pausePublishing: true,
+				}),
+				{ headers },
+			);
+		}
 
-    // Fail-Closed Check: If kill switch active, deny all subsequent non-health operations
-    if (emergency.killSwitchActive || killSwitchActive) {
-      return new Response(JSON.stringify({ error: 'SYSTEM_HALTED_BY_KILL_SWITCH' }), { status: 503, headers });
-    }
+		// Fail-Closed Check: If kill switch active, deny all subsequent non-health operations
+		if (emergency.killSwitchActive || killSwitchActive) {
+			return new Response(
+				JSON.stringify({ error: "SYSTEM_HALTED_BY_KILL_SWITCH" }),
+				{ status: 503, headers },
+			);
+		}
 
-    // Finding G1-FIN-001: In G1 staging, financial mutations were disabled. In G2 with STAGE=G2 and D1, mutations are enabled.
-    if (path === '/api/v1/finance/reservations' && method === 'POST' && env?.ENVIRONMENT !== 'local_test' && env?.STAGE !== 'G2') {
-      return new Response(JSON.stringify({
-        error: 'FINANCIAL_MUTATIONS_DISABLED_IN_G1_STAGING',
-        message: 'Persistent D1-backed financial mutations and atomic cross-instance reservations are scheduled for G2.'
-      }), { status: 403, headers });
-    }
+		// Finding G1-FIN-001: In G1 staging, financial mutations were disabled. In G2 with STAGE=G2 and D1, mutations are enabled.
+		if (
+			path === "/api/v1/finance/reservations" &&
+			method === "POST" &&
+			env?.ENVIRONMENT !== "local_test" &&
+			env?.STAGE !== "G2"
+		) {
+			return new Response(
+				JSON.stringify({
+					error: "FINANCIAL_MUTATIONS_DISABLED_IN_G1_STAGING",
+					message:
+						"Persistent D1-backed financial mutations and atomic cross-instance reservations are scheduled for G2.",
+				}),
+				{ status: 403, headers },
+			);
+		}
 
-    // 6. Protected API Routes (Requires Authenticated Founder Session)
-    if (!auth.valid) {
-      return new Response(JSON.stringify({ error: auth.errorCode }), { status: 401, headers });
-    }
+		// 6. Protected API Routes (Requires Authenticated Founder Session)
+		if (!auth.valid) {
+			return new Response(JSON.stringify({ error: auth.errorCode }), {
+				status: 401,
+				headers,
+			});
+		}
 
-    // 6a. Authenticated Founder Session Telemetry & Identity Verification
-    if (path === '/api/v1/auth/session' && method === 'GET') {
-      const expSec = typeof auth.claims?.exp === 'number' ? auth.claims.exp : 0;
-      return new Response(JSON.stringify({
-        authenticated: true,
-        identity: auth.actorId,
-        subjectId: auth.subjectId || null,
-        role: auth.role,
-        provider: auth.provider,
-        mfaStatus: auth.provider === 'google_oidc'
-          ? 'idp_delegated_unverified_at_application'
-          : 'cloudflare_access_zero_trust_policy',
-        mfaEnforcementNote: auth.provider === 'google_oidc'
-          ? 'Google Identity Services assertion verified at IDP tier. Application cannot independently prove hardware-backed 2FA occurred at IDP; claims reflect IDP token assertion only.'
-          : 'Cloudflare Zero Trust Access Policy enforced at network perimeter.',
-        emailVerified: auth.claims?.email_verified === true,
-        expiresAtUtc: expSec > 0 ? new Date(expSec * 1000).toISOString() : null,
-        issuedAtUtc: typeof auth.claims?.iat === 'number' ? new Date(auth.claims.iat * 1000).toISOString() : null
-      }), { headers });
-    }
+		// 6a-0. Initial Authentication: Exchange Verified Identity Assertion for Secure Application Session
+		if (
+			(path === "/api/v1/auth/login" || path === "/api/v1/auth/verify") &&
+			method === "POST"
+		) {
+			const nonce =
+				typeof auth.claims?.nonce === "string" ? auth.claims.nonce : null;
+			if (!nonce) {
+				return new Response(
+					JSON.stringify({
+						error: "NONCE_REQUIRED_FOR_LOGIN",
+						message:
+							"Initial authentication requires a server-issued nonce bound to identity token.",
+					}),
+					{ status: 400, headers },
+				);
+			}
 
-    // 6b. Authenticated Session Logout / Durable Revocation
-    if (path === '/api/v1/auth/logout' && method === 'POST') {
-      const cfAccessJwt = request.headers.get('Cf-Access-Jwt-Assertion');
-      const authHeader = request.headers.get('Authorization');
-      let tokenToRevoke = '';
-      if (cfAccessJwt && cfAccessJwt.trim().length > 0) {
-        tokenToRevoke = cfAccessJwt.trim();
-      } else if (authHeader?.startsWith('Bearer ')) {
-        tokenToRevoke = authHeader.substring(7).trim();
-      }
-      if (tokenToRevoke) {
-        await revokeSessionToken(tokenToRevoke, env.DB, auth.actorId);
-      }
+			// Atomically consume nonce in D1
+			const clientId =
+				env.GOOGLE_CLIENT_ID ||
+				"1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com";
+			if (env.DB) {
+				const consumed = await verifyAndConsumeNonceInD1(
+					env.DB as D1Database,
+					nonce,
+					clientId,
+				);
+				if (!consumed) {
+					return new Response(
+						JSON.stringify({
+							error: "INVALID_OR_CONSUMED_NONCE",
+							message:
+								"Server nonce is invalid, expired, or has already been consumed.",
+						}),
+						{ status: 401, headers },
+					);
+				}
+			}
 
-      const logoutHeaders = new Headers(headers);
-      logoutHeaders.set('Set-Cookie', 'veloryn_session=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict');
+			const sessionResult = await createApplicationSession(
+				auth.actorId || "founder",
+				auth.role,
+				auth.subjectId,
+				auth.provider,
+				env.SESSION_SECRET,
+			);
 
-      return new Response(JSON.stringify({
-        authenticated: false,
-        message: 'SESSION_TERMINATED',
-        actorId: auth.actorId,
-        subjectId: auth.subjectId || null,
-        revoked: true,
-        timestampUtc: new Date().toISOString()
-      }), { headers: logoutHeaders });
-    }
+			const loginHeaders = new Headers(headers);
+			loginHeaders.set(
+				"Set-Cookie",
+				`veloryn_session=${sessionResult.sessionToken}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=28800`,
+			);
 
-    // 6c. Financial Summary
-    if (path === '/api/v1/finance/summary' && method === 'GET') {
-      if (env.DB) {
-        try {
-          const d1Summary = await getFinancialSummaryFromD1(env.DB as D1Database);
-          return new Response(JSON.stringify(d1Summary), { headers });
-        } catch (err) {
-          console.error('[D1_QUERY_ERROR]', err);
-        }
-      }
-      return new Response(JSON.stringify(finance.getSummary()), { headers });
-    }
+			return new Response(
+				JSON.stringify({
+					authenticated: true,
+					sessionToken: sessionResult.sessionToken,
+					expiresAtUtc: sessionResult.expiresAtUtc,
+					identity: auth.actorId,
+					subjectId: auth.subjectId || null,
+					role: auth.role,
+					provider: auth.provider,
+				}),
+				{ headers: loginHeaders },
+			);
+		}
 
-    // 6d. Atomic Financial Reservations
-    if (path === '/api/v1/finance/reservations' && method === 'POST') {
-      if (emergency.pausePaidActive || pausePaidActive) {
-        return new Response(JSON.stringify({ error: 'PAID_OPERATIONS_PAUSED' }), { status: 403, headers });
-      }
+		// 6a-1. Refresh Application Session Token
+		if (path === "/api/v1/auth/refresh" && method === "POST") {
+			const sessionResult = await createApplicationSession(
+				auth.actorId || "founder",
+				auth.role,
+				auth.subjectId,
+				auth.provider,
+				env.SESSION_SECRET,
+			);
 
-      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-      if (!body || typeof body !== 'object') {
-        return new Response(JSON.stringify({ success: false, error: 'INVALID_REQUEST_BODY' }), { status: 400, headers });
-      }
+			const refreshHeaders = new Headers(headers);
+			refreshHeaders.set(
+				"Set-Cookie",
+				`veloryn_session=${sessionResult.sessionToken}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=28800`,
+			);
 
-      if (env.DB) {
-        const res = await reserveBudgetInD1(env.DB as D1Database, {
-          businessUnitId: body.businessUnitId as 'HQ' | 'MAYURIX' | 'SKANDORA',
-          allowanceId: String(body.allowanceId || ''),
-          estimatedCostMyrSen: Number(body.estimatedCostMyrSen),
-          idempotencyKey: body.idempotencyKey ? String(body.idempotencyKey) : undefined,
-          actorId: auth.actorId || 'founder'
-        });
-        if (!res.success) {
-          return new Response(JSON.stringify(res), { status: 400, headers });
-        }
-        return new Response(JSON.stringify(res), { status: 201, headers });
-      }
+			return new Response(
+				JSON.stringify({
+					authenticated: true,
+					sessionToken: sessionResult.sessionToken,
+					expiresAtUtc: sessionResult.expiresAtUtc,
+					identity: auth.actorId,
+					subjectId: auth.subjectId || null,
+					role: auth.role,
+				}),
+				{ headers: refreshHeaders },
+			);
+		}
 
-      const res = finance.reserve({
-        businessUnitId: body.businessUnitId as 'HQ' | 'MAYURIX' | 'SKANDORA',
-        allowanceId: String(body.allowanceId || ''),
-        estimatedCostMyrSen: Number(body.estimatedCostMyrSen)
-      });
-      if (!res.success) {
-        return new Response(JSON.stringify(res), { status: 400, headers });
-      }
-      return new Response(JSON.stringify(res), { status: 201, headers });
-    }
+		// 6a. Authenticated Founder Session Telemetry & Identity Verification
+		if (path === "/api/v1/auth/session" && method === "GET") {
+			const expSec = typeof auth.claims?.exp === "number" ? auth.claims.exp : 0;
+			return new Response(
+				JSON.stringify({
+					authenticated: true,
+					identity: auth.actorId,
+					subjectId: auth.subjectId || null,
+					role: auth.role,
+					provider: auth.provider,
+					mfaStatus:
+						auth.provider === "google_oidc"
+							? "idp_delegated_unverified_at_application"
+							: "cloudflare_access_zero_trust_policy",
+					mfaEnforcementNote:
+						auth.provider === "google_oidc"
+							? "Google Identity Services assertion verified. Application cannot independently prove hardware-backed 2FA occurred at IDP tier; claims reflect IDP token assertion only."
+							: "Cloudflare Zero Trust Access Policy enforced at network perimeter.",
+					emailVerified: auth.claims?.email_verified === true,
+					expiresAtUtc:
+						expSec > 0 ? new Date(expSec * 1000).toISOString() : null,
+					issuedAtUtc:
+						typeof auth.claims?.iat === "number"
+							? new Date(auth.claims.iat * 1000).toISOString()
+							: null,
+				}),
+				{ headers },
+			);
+		}
 
-    // 6e. Business Units Management
-    if (path === '/api/v1/business-units' && method === 'GET') {
-      if (env.DB) {
-        try {
-          const units = await getBusinessUnitsFromD1(env.DB as D1Database);
-          return new Response(JSON.stringify({ businessUnits: units }), { headers });
-        } catch (err) {
-          console.error('[D1_BU_ERROR]', err);
-        }
-      }
-      return new Response(JSON.stringify({
-        businessUnits: [
-          { id: 'HQ', displayName: 'Veloryn Group HQ', legalStatus: 'working_unverified' },
-          { id: 'MAYURIX', displayName: 'Mayurix Worlds', legalStatus: 'working_unverified' },
-          { id: 'SKANDORA', displayName: 'Skandora Picks', legalStatus: 'working_unverified' }
-        ]
-      }), { headers });
-    }
+		// 6b. Authenticated Session Logout / Durable Revocation
+		if (path === "/api/v1/auth/logout" && method === "POST") {
+			const cfAccessJwt = request.headers.get("Cf-Access-Jwt-Assertion");
+			const authHeader = request.headers.get("Authorization");
+			const cookieHeader = request.headers.get("Cookie");
+			let tokenToRevoke = "";
+			if (cfAccessJwt && cfAccessJwt.trim().length > 0) {
+				tokenToRevoke = cfAccessJwt.trim();
+			} else if (authHeader?.startsWith("Bearer ")) {
+				tokenToRevoke = authHeader.substring(7).trim();
+			} else if (cookieHeader) {
+				const cookies = cookieHeader.split(";").map((c) => c.trim());
+				for (const c of cookies) {
+					if (c.startsWith("veloryn_session=")) {
+						tokenToRevoke = c.substring("veloryn_session=".length).trim();
+						break;
+					}
+				}
+			}
+			if (tokenToRevoke) {
+				await revokeSessionToken(tokenToRevoke, env.DB, auth.actorId);
+			}
 
-    // 6f. AI Workforce Management (15 Canonical Profiles)
-    if (path === '/api/v1/workforce/agents' && method === 'GET') {
-      if (env.DB) {
-        try {
-          const agents = await getAgentsFromD1(env.DB as D1Database);
-          return new Response(JSON.stringify({ agents, count: agents.length }), { headers });
-        } catch (err) {
-          console.error('[D1_AGENTS_ERROR]', err);
-        }
-      }
-      return new Response(JSON.stringify({ agents: [], count: 0 }), { headers });
-    }
+			const logoutHeaders = new Headers(headers);
+			logoutHeaders.set(
+				"Set-Cookie",
+				"veloryn_session=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict",
+			);
 
-    if (path.startsWith('/api/v1/workforce/agents/') && method === 'PATCH') {
-      const parts = path.split('/');
-      const agentId = parts[parts.length - 1] || '';
-      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-      const lifecycle = body?.lifecycle;
-      if (lifecycle !== 'active' && lifecycle !== 'paused' && lifecycle !== 'retired') {
-        return new Response(JSON.stringify({ error: 'INVALID_LIFECYCLE' }), { status: 400, headers });
-      }
-      if (env.DB) {
-        const res = await updateAgentLifecycleInD1(
-          env.DB as D1Database,
-          agentId,
-          lifecycle,
-          auth.actorId || 'founder'
-        );
-        if (!res.success) return new Response(JSON.stringify(res), { status: 400, headers });
-        return new Response(JSON.stringify(res), { headers });
-      }
-      return new Response(JSON.stringify({ success: true, agentId, lifecycle }), { headers });
-    }
+			return new Response(
+				JSON.stringify({
+					authenticated: false,
+					message: "SESSION_TERMINATED",
+					actorId: auth.actorId,
+					subjectId: auth.subjectId || null,
+					revoked: true,
+					timestampUtc: new Date().toISOString(),
+				}),
+				{ headers: logoutHeaders },
+			);
+		}
 
-    // 6g. Task Management
-    if (path === '/api/v1/tasks' && method === 'GET') {
-      if (env.DB) {
-        try {
-          const tasks = await getTasksFromD1(env.DB as D1Database);
-          return new Response(JSON.stringify({ tasks, count: tasks.length }), { headers });
-        } catch (err) {
-          console.error('[D1_TASKS_ERROR]', err);
-        }
-      }
-      return new Response(JSON.stringify({ tasks: [], count: 0 }), { headers });
-    }
+		// 6c. Financial Summary
+		if (path === "/api/v1/finance/summary" && method === "GET") {
+			if (env.DB) {
+				try {
+					const d1Summary = await getFinancialSummaryFromD1(
+						env.DB as D1Database,
+					);
+					return new Response(JSON.stringify(d1Summary), { headers });
+				} catch (err) {
+					console.error("[D1_QUERY_ERROR]", err);
+					return new Response(
+						JSON.stringify({ error: "DATABASE_QUERY_FAILED" }),
+						{ status: 500, headers },
+					);
+				}
+			}
+			return new Response(JSON.stringify(finance.getSummary()), { headers });
+		}
 
-    if (path === '/api/v1/tasks' && method === 'POST') {
-      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-      if (!body?.title || !body?.businessUnitId) {
-        return new Response(JSON.stringify({ error: 'MISSING_TASK_FIELDS' }), { status: 400, headers });
-      }
-      if (env.DB) {
-        const res = await createTaskInD1(env.DB as D1Database, {
-          businessUnitId: body.businessUnitId as 'HQ' | 'MAYURIX' | 'SKANDORA',
-          title: String(body.title),
-          priority: typeof body.priority === 'number' ? body.priority : 3,
-          ownerAgentId: body.ownerAgentId ? String(body.ownerAgentId) : null,
-          dependenciesJson: Array.isArray(body.dependenciesJson) ? (body.dependenciesJson as string[]) : [],
-          actorId: auth.actorId || 'founder'
-        });
-        if (!res.success) return new Response(JSON.stringify(res), { status: 400, headers });
-        return new Response(JSON.stringify(res), { status: 201, headers });
-      }
-      return new Response(JSON.stringify({ success: true }), { status: 201, headers });
-    }
+		// 6d. Atomic Financial Reservations
+		if (path === "/api/v1/finance/reservations" && method === "POST") {
+			if (emergency.pausePaidActive || pausePaidActive) {
+				return new Response(
+					JSON.stringify({ error: "PAID_OPERATIONS_PAUSED" }),
+					{ status: 403, headers },
+				);
+			}
 
-    if (path.startsWith('/api/v1/tasks/') && method === 'PATCH') {
-      const parts = path.split('/');
-      const taskId = parts[parts.length - 1] || '';
-      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-      if (!body?.status || typeof body.status !== 'string') {
-        return new Response(JSON.stringify({ error: 'MISSING_STATUS' }), { status: 400, headers });
-      }
-      if (env.DB) {
-        const res = await updateTaskStatusInD1(
-          env.DB as D1Database,
-          taskId,
-          body.status as 'draft' | 'queued' | 'running' | 'awaiting_review' | 'blocked' | 'failed' | 'done',
-          auth.actorId || 'founder'
-        );
-        if (!res.success) return new Response(JSON.stringify(res), { status: 400, headers });
-        return new Response(JSON.stringify(res), { headers });
-      }
-      return new Response(JSON.stringify({ success: true, taskId, status: body.status }), { headers });
-    }
+			const body = (await request.json().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null;
+			if (!body || typeof body !== "object") {
+				return new Response(
+					JSON.stringify({ success: false, error: "INVALID_REQUEST_BODY" }),
+					{ status: 400, headers },
+				);
+			}
 
-    // 6h. Meetings & Strategic Sessions
-    if (path === '/api/v1/meetings' && method === 'GET') {
-      if (env.DB) {
-        try {
-          const meetings = await getMeetingsFromD1(env.DB as D1Database);
-          return new Response(JSON.stringify({ meetings, count: meetings.length }), { headers });
-        } catch (err) {
-          console.error('[D1_MEETINGS_ERROR]', err);
-        }
-      }
-      return new Response(JSON.stringify({ meetings: [], count: 0 }), { headers });
-    }
+			if (env.DB) {
+				const res = await reserveBudgetInD1(env.DB as D1Database, {
+					businessUnitId: body.businessUnitId as "HQ" | "MAYURIX" | "SKANDORA",
+					allowanceId: String(body.allowanceId || ""),
+					estimatedCostMyrSen: Number(body.estimatedCostMyrSen),
+					idempotencyKey: body.idempotencyKey
+						? String(body.idempotencyKey)
+						: undefined,
+					actorId: auth.actorId || "founder",
+				});
+				if (!res.success) {
+					return new Response(JSON.stringify(res), { status: 400, headers });
+				}
+				return new Response(JSON.stringify(res), { status: 201, headers });
+			}
 
-    // 6i. Approvals Governance
-    if (path === '/api/v1/approvals' && method === 'GET') {
-      if (env.DB) {
-        try {
-          const approvals = await getApprovalsFromD1(env.DB as D1Database);
-          return new Response(JSON.stringify({ approvals, count: approvals.length }), { headers });
-        } catch (err) {
-          console.error('[D1_APPROVALS_ERROR]', err);
-        }
-      }
-      return new Response(JSON.stringify({ approvals: [], count: 0 }), { headers });
-    }
+			const res = finance.reserve({
+				businessUnitId: body.businessUnitId as "HQ" | "MAYURIX" | "SKANDORA",
+				allowanceId: String(body.allowanceId || ""),
+				estimatedCostMyrSen: Number(body.estimatedCostMyrSen),
+			});
+			if (!res.success) {
+				return new Response(JSON.stringify(res), { status: 400, headers });
+			}
+			return new Response(JSON.stringify(res), { status: 201, headers });
+		}
 
-    if (path.startsWith('/api/v1/approvals/') && path.endsWith('/decide') && method === 'POST') {
-      const parts = path.split('/');
-      const approvalId = parts[parts.length - 2] || '';
-      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-      const decision = body?.decision;
-      if (decision !== 'approved' && decision !== 'rejected') {
-        return new Response(JSON.stringify({ error: 'INVALID_DECISION' }), { status: 400, headers });
-      }
-      if (env.DB) {
-        const res = await decideApprovalInD1(env.DB as D1Database, approvalId, decision, auth.actorId || 'founder');
-        if (!res.success) return new Response(JSON.stringify(res), { status: 400, headers });
-        return new Response(JSON.stringify(res), { headers });
-      }
-      return new Response(JSON.stringify({ success: true, approvalId, decision }), { headers });
-    }
+		// 6e. Business Units Management
+		if (path === "/api/v1/business-units" && method === "GET") {
+			if (env.DB) {
+				try {
+					const units = await getBusinessUnitsFromD1(env.DB as D1Database);
+					return new Response(JSON.stringify({ businessUnits: units }), {
+						headers,
+					});
+				} catch (err) {
+					console.error("[D1_BU_ERROR]", err);
+					return new Response(
+						JSON.stringify({ error: "DATABASE_QUERY_FAILED" }),
+						{ status: 500, headers },
+					);
+				}
+			}
+			return new Response(
+				JSON.stringify({
+					businessUnits: [
+						{
+							id: "HQ",
+							displayName: "Veloryn Group HQ",
+							legalStatus: "working_unverified",
+						},
+						{
+							id: "MAYURIX",
+							displayName: "Mayurix Worlds",
+							legalStatus: "working_unverified",
+						},
+						{
+							id: "SKANDORA",
+							displayName: "Skandora Picks",
+							legalStatus: "working_unverified",
+						},
+					],
+				}),
+				{ headers },
+			);
+		}
 
-    // 6j. Activity Centre & Audit Event Log
-    if (path === '/api/v1/events' && method === 'GET') {
-      if (env.DB) {
-        try {
-          const events = await getEventLogFromD1(env.DB as D1Database);
-          return new Response(JSON.stringify({ events, count: events.length }), { headers });
-        } catch (err) {
-          console.error('[D1_EVENTS_ERROR]', err);
-        }
-      }
-      return new Response(JSON.stringify({ events: [], count: 0 }), { headers });
-    }
+		// 6f. AI Workforce Management (15 Canonical Profiles)
+		if (path === "/api/v1/workforce/agents" && method === "GET") {
+			if (env.DB) {
+				try {
+					const agents = await getAgentsFromD1(env.DB as D1Database);
+					return new Response(
+						JSON.stringify({ agents, count: agents.length }),
+						{ headers },
+					);
+				} catch (err) {
+					console.error("[D1_AGENTS_ERROR]", err);
+					return new Response(
+						JSON.stringify({ error: "DATABASE_QUERY_FAILED" }),
+						{ status: 500, headers },
+					);
+				}
+			}
+			return new Response(JSON.stringify({ agents: [], count: 0 }), {
+				headers,
+			});
+		}
 
-    if (path === '/api/v1/events/verify' && method === 'GET') {
-      if (env.DB) {
-        try {
-          const chainResult = await verifyEventChainInD1(env.DB as D1Database);
-          return new Response(JSON.stringify(chainResult), { headers });
-        } catch (err) {
-          return new Response(JSON.stringify({ valid: false, error: (err as Error).message }), { status: 500, headers });
-        }
-      }
-      return new Response(JSON.stringify({ valid: true, eventCount: 0, mode: 'simulated' }), { headers });
-    }
+		if (path.startsWith("/api/v1/workforce/agents/") && method === "PATCH") {
+			const parts = path.split("/");
+			const agentId = parts[parts.length - 1] || "";
+			const body = (await request.json().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null;
+			const lifecycle = body?.lifecycle;
+			if (
+				lifecycle !== "active" &&
+				lifecycle !== "paused" &&
+				lifecycle !== "retired"
+			) {
+				return new Response(JSON.stringify({ error: "INVALID_LIFECYCLE" }), {
+					status: 400,
+					headers,
+				});
+			}
+			if (env.DB) {
+				const res = await updateAgentLifecycleInD1(
+					env.DB as D1Database,
+					agentId,
+					lifecycle,
+					auth.actorId || "founder",
+				);
+				if (!res.success)
+					return new Response(JSON.stringify(res), { status: 400, headers });
+				return new Response(JSON.stringify(res), { headers });
+			}
+			return new Response(
+				JSON.stringify({ success: true, agentId, lifecycle }),
+				{ headers },
+			);
+		}
 
-    if (path === '/api/v1/publications' && method === 'POST') {
-      if (emergency.pausePublishingActive || pausePublishingActive) {
-        return new Response(JSON.stringify({ error: 'PUBLISHING_OPERATIONS_PAUSED' }), { status: 403, headers });
-      }
-      return new Response(JSON.stringify({
-        error: 'PUBLISHING_NOT_AUTHORIZED_IN_G2',
-        message: 'Public publishing is disabled in G2. Scheduled for G4 after legal and rights review.'
-      }), { status: 403, headers });
-    }
+		// 6g. Task Management
+		if (path === "/api/v1/tasks" && method === "GET") {
+			if (env.DB) {
+				try {
+					const tasks = await getTasksFromD1(env.DB as D1Database);
+					return new Response(JSON.stringify({ tasks, count: tasks.length }), {
+						headers,
+					});
+				} catch (err) {
+					console.error("[D1_TASKS_ERROR]", err);
+					return new Response(
+						JSON.stringify({ error: "DATABASE_QUERY_FAILED" }),
+						{ status: 500, headers },
+					);
+				}
+			}
+			return new Response(JSON.stringify({ tasks: [], count: 0 }), { headers });
+		}
 
-    return new Response(JSON.stringify({ error: 'NOT_FOUND' }), { status: 404, headers });
-  },
+		if (path === "/api/v1/tasks" && method === "POST") {
+			const body = (await request.json().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null;
+			if (!body?.title || !body?.businessUnitId) {
+				return new Response(JSON.stringify({ error: "MISSING_TASK_FIELDS" }), {
+					status: 400,
+					headers,
+				});
+			}
+			if (env.DB) {
+				const res = await createTaskInD1(env.DB as D1Database, {
+					businessUnitId: body.businessUnitId as "HQ" | "MAYURIX" | "SKANDORA",
+					title: String(body.title),
+					priority: typeof body.priority === "number" ? body.priority : 3,
+					ownerAgentId: body.ownerAgentId ? String(body.ownerAgentId) : null,
+					dependenciesJson: Array.isArray(body.dependenciesJson)
+						? (body.dependenciesJson as string[])
+						: [],
+					actorId: auth.actorId || "founder",
+				});
+				if (!res.success)
+					return new Response(JSON.stringify(res), { status: 400, headers });
+				return new Response(JSON.stringify(res), { status: 201, headers });
+			}
+			return new Response(JSON.stringify({ success: true }), {
+				status: 201,
+				headers,
+			});
+		}
 
-  /**
-   * Cloudflare Queue Consumer Handler
-   * Enforces atomic job claiming, persistent idempotency, retries, dead-letter handling,
-   * and never acknowledges if durable database updates fail.
-   */
-  async queue(batch: { messages: Array<{ id: string; body: QueueMessagePayload; ack: () => void; retry: () => void }> }, env: Env): Promise<void> {
-    for (const message of batch.messages) {
-      try {
-        const body = message.body;
+		if (path.startsWith("/api/v1/tasks/") && method === "PATCH") {
+			const parts = path.split("/");
+			const taskId = parts[parts.length - 1] || "";
+			const body = (await request.json().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null;
+			if (!body?.status || typeof body.status !== "string") {
+				return new Response(JSON.stringify({ error: "MISSING_STATUS" }), {
+					status: 400,
+					headers,
+				});
+			}
+			if (env.DB) {
+				const res = await updateTaskStatusInD1(
+					env.DB as D1Database,
+					taskId,
+					body.status as
+						| "draft"
+						| "queued"
+						| "running"
+						| "awaiting_review"
+						| "blocked"
+						| "failed"
+						| "done",
+					auth.actorId || "founder",
+				);
+				if (!res.success)
+					return new Response(JSON.stringify(res), { status: 400, headers });
+				return new Response(JSON.stringify(res), { headers });
+			}
+			return new Response(
+				JSON.stringify({ success: true, taskId, status: body.status }),
+				{ headers },
+			);
+		}
 
-        // 1. Validate message payload schema
-        if (!body || typeof body !== 'object' || !body.jobId || !body.idempotencyKey) {
-          console.error(`[QUEUE_REJECT] Malformed message ${message.id}: missing jobId or idempotencyKey`);
-          message.ack(); // Drop unprocessable poisoned message
-          continue;
-        }
+		// 6h. Meetings & Strategic Sessions
+		if (path === "/api/v1/meetings" && method === "GET") {
+			if (env.DB) {
+				try {
+					const meetings = await getMeetingsFromD1(env.DB as D1Database);
+					return new Response(
+						JSON.stringify({ meetings, count: meetings.length }),
+						{ headers },
+					);
+				} catch (err) {
+					console.error("[D1_MEETINGS_ERROR]", err);
+					return new Response(
+						JSON.stringify({ error: "DATABASE_QUERY_FAILED" }),
+						{ status: 500, headers },
+					);
+				}
+			}
+			return new Response(JSON.stringify({ meetings: [], count: 0 }), {
+				headers,
+			});
+		}
 
-        // 2. Fail-Closed Guard against unauthorized paid or public operations
-        if (body.isPaidOperation) {
-          console.error(`[QUEUE_SECURITY_BLOCK] Blocked paid operation in G2 queue consumer: ${body.jobId}`);
-          message.ack();
-          continue;
-        }
+		// 6i. Approvals Governance
+		if (path === "/api/v1/approvals" && method === "GET") {
+			if (env.DB) {
+				try {
+					const approvals = await getApprovalsFromD1(env.DB as D1Database);
+					return new Response(
+						JSON.stringify({ approvals, count: approvals.length }),
+						{ headers },
+					);
+				} catch (err) {
+					console.error("[D1_APPROVALS_ERROR]", err);
+					return new Response(
+						JSON.stringify({ error: "DATABASE_QUERY_FAILED" }),
+						{ status: 500, headers },
+					);
+				}
+			}
+			return new Response(JSON.stringify({ approvals: [], count: 0 }), {
+				headers,
+			});
+		}
 
-        if (body.isPublishing) {
-          console.error(`[QUEUE_SECURITY_BLOCK] Blocked public publishing in G2 queue consumer: ${body.jobId}`);
-          message.ack();
-          continue;
-        }
+		if (
+			path.startsWith("/api/v1/approvals/") &&
+			path.endsWith("/decide") &&
+			method === "POST"
+		) {
+			const parts = path.split("/");
+			const approvalId = parts[parts.length - 2] || "";
+			const body = (await request.json().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null;
+			const decision = body?.decision;
+			if (decision !== "approved" && decision !== "rejected") {
+				return new Response(JSON.stringify({ error: "INVALID_DECISION" }), {
+					status: 400,
+					headers,
+				});
+			}
+			if (env.DB) {
+				const res = await decideApprovalInD1(
+					env.DB as D1Database,
+					approvalId,
+					decision,
+					auth.actorId || "founder",
+				);
+				if (!res.success)
+					return new Response(JSON.stringify(res), { status: 400, headers });
+				return new Response(JSON.stringify(res), { headers });
+			}
+			return new Response(
+				JSON.stringify({ success: true, approvalId, decision }),
+				{ headers },
+			);
+		}
 
-        // 3. Persistent D1 atomic claim & idempotency
-        if (env?.DB) {
-          const claim = await claimJobInD1(
-            env.DB as D1Database,
-            body.idempotencyKey,
-            body.type || 'background_job',
-            (body.payload?.businessUnitId as 'HQ' | 'MAYURIX' | 'SKANDORA') || 'HQ'
-          );
+		// 6j. Activity Centre & Audit Event Log
+		if (path === "/api/v1/events" && method === "GET") {
+			if (env.DB) {
+				try {
+					const events = await getEventLogFromD1(env.DB as D1Database);
+					return new Response(
+						JSON.stringify({ events, count: events.length }),
+						{ headers },
+					);
+				} catch (err) {
+					console.error("[D1_EVENTS_ERROR]", err);
+					return new Response(
+						JSON.stringify({ error: "DATABASE_QUERY_FAILED" }),
+						{ status: 500, headers },
+					);
+				}
+			}
+			return new Response(JSON.stringify({ events: [], count: 0 }), {
+				headers,
+			});
+		}
 
-          if (!claim.claimed) {
-            if (claim.alreadyCompleted) {
-              message.ack();
-              continue;
-            }
-            message.retry();
-            continue;
-          }
+		if (path === "/api/v1/events/verify" && method === "GET") {
+			if (env.DB) {
+				try {
+					const chainResult = await verifyEventChainInD1(env.DB as D1Database);
+					return new Response(JSON.stringify(chainResult), { headers });
+				} catch (err) {
+					return new Response(
+						JSON.stringify({ valid: false, error: (err as Error).message }),
+						{ status: 500, headers },
+					);
+				}
+			}
+			return new Response(
+				JSON.stringify({ valid: true, eventCount: 0, mode: "simulated" }),
+				{ headers },
+			);
+		}
 
-          // 4. Safe non-paid background job processing...
-          const completed = await completeJobInD1(env.DB as D1Database, body.idempotencyKey);
-          if (!completed) {
-            console.error(`[QUEUE_DURABLE_FAIL] Database update failed for ${body.idempotencyKey}`);
-            message.retry();
-            continue;
-          }
+		if (path === "/api/v1/publications" && method === "POST") {
+			if (emergency.pausePublishingActive || pausePublishingActive) {
+				return new Response(
+					JSON.stringify({ error: "PUBLISHING_OPERATIONS_PAUSED" }),
+					{ status: 403, headers },
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					error: "PUBLISHING_NOT_AUTHORIZED_IN_G2",
+					message:
+						"Public publishing is disabled in G2. Scheduled for G4 after legal and rights review.",
+				}),
+				{ status: 403, headers },
+			);
+		}
 
-          message.ack();
-        } else {
-          // In-memory deduplication fallback for unit test harness without DB
-          if (processedMessageKeys.has(body.idempotencyKey)) {
-            message.ack();
-            continue;
-          }
-          processedMessageKeys.add(body.idempotencyKey);
-          message.ack();
-        }
-      } catch (err) {
-        console.error(`[QUEUE_ERROR] Processing failed for message ${message.id}:`, err);
-        if (env?.DB && message?.body?.idempotencyKey) {
-          try {
-            await failJobInD1(env.DB as D1Database, message.body.idempotencyKey, String(err));
-          } catch (dbErr) {
-            console.error('[QUEUE_FAIL_RECORD_ERROR]', dbErr);
-          }
-        }
-        message.retry();
-      }
-    }
-  },
+		return new Response(JSON.stringify({ error: "NOT_FOUND" }), {
+			status: 404,
+			headers,
+		});
+	},
 
-  /**
-   * Cloudflare Scheduled Cron Handler
-   * Enforces fail-closed emergency stops and performs stalled background job recovery.
-   */
-  async scheduled(controller: { cron: string; scheduledTime: number }, env: Env): Promise<void> {
-    const scheduledTimeUtc = new Date(controller.scheduledTime).toISOString();
-    console.log(`[CRON_EXEC] Executing scheduled maintenance checkpoint: cron=${controller.cron} at ${scheduledTimeUtc}`);
+	/**
+	 * Cloudflare Queue Consumer Handler
+	 * Enforces atomic job claiming, persistent idempotency, retries, dead-letter handling,
+	 * and never acknowledges if durable database updates fail.
+	 */
+	async queue(
+		batch: {
+			messages: Array<{
+				id: string;
+				body: QueueMessagePayload;
+				ack: () => void;
+				retry: () => void;
+			}>;
+		},
+		env: Env,
+	): Promise<void> {
+		for (const message of batch.messages) {
+			try {
+				const body = message.body;
 
-    let emergency = { killSwitchActive: false };
-    if (env.DB) {
-      try {
-        emergency = await getEmergencyControlsFromD1(env.DB as D1Database);
-        // Recover stalled background jobs
-        const recoveredCount = await recoverStalledJobsInD1(env.DB as D1Database);
-        if (recoveredCount > 0) {
-          console.log(`[CRON_RECOVERY] Recovered ${recoveredCount} stalled jobs in D1`);
-        }
-      } catch (err) {
-        console.warn('[CRON_DB_WARN]', err);
-      }
-    }
+				// 1. Validate message payload schema
+				if (
+					!body ||
+					typeof body !== "object" ||
+					!body.jobId ||
+					!body.idempotencyKey
+				) {
+					console.error(
+						`[QUEUE_REJECT] Malformed message ${message.id}: missing jobId or idempotencyKey`,
+					);
+					message.ack(); // Drop unprocessable poisoned message
+					continue;
+				}
 
-    if (emergency.killSwitchActive || killSwitchActive) {
-      console.warn(`[CRON_HALT] System kill switch active; scheduled background operations skipped.`);
-      return;
-    }
+				// 2. Fail-Closed Guard against unauthorized paid or public operations
+				if (body.isPaidOperation) {
+					console.error(
+						`[QUEUE_SECURITY_BLOCK] Blocked paid operation in G2 queue consumer: ${body.jobId}`,
+					);
+					message.ack();
+					continue;
+				}
 
-    const health = await generateHealthReport(env);
-    if (health.status === 'unavailable' || health.status === 'degraded') {
-      console.warn(`[CRON_HEALTH_ALERT] Subsystem warning detected: ${JSON.stringify(health.subsystems)}`);
-    }
-  }
+				if (body.isPublishing) {
+					console.error(
+						`[QUEUE_SECURITY_BLOCK] Blocked public publishing in G2 queue consumer: ${body.jobId}`,
+					);
+					message.ack();
+					continue;
+				}
+
+				// 3. Persistent D1 atomic claim & idempotency
+				if (env?.DB) {
+					const claim = await claimJobInD1(
+						env.DB as D1Database,
+						body.idempotencyKey,
+						body.type || "background_job",
+						(body.payload?.businessUnitId as "HQ" | "MAYURIX" | "SKANDORA") ||
+							"HQ",
+					);
+
+					if (!claim.claimed) {
+						if (claim.alreadyCompleted) {
+							message.ack();
+							continue;
+						}
+						message.retry();
+						continue;
+					}
+
+					// 4. Safe non-paid background job processing...
+					try {
+						const completed = await completeJobInD1(
+							env.DB as D1Database,
+							body.idempotencyKey,
+						);
+						if (!completed) {
+							console.error(
+								`[QUEUE_DURABLE_FAIL] Database update failed for ${body.idempotencyKey}`,
+							);
+							message.retry();
+							continue;
+						}
+						message.ack();
+					} catch (jobErr) {
+						console.error(
+							`[QUEUE_EXEC_FAIL] Job failed for ${body.idempotencyKey}:`,
+							jobErr,
+						);
+						await failJobInD1(
+							env.DB as D1Database,
+							body.idempotencyKey,
+							(jobErr as Error)?.message || "EXECUTION_FAILED",
+						);
+						message.retry();
+					}
+				} else {
+					// In-memory deduplication fallback for unit test harness without DB
+					if (processedMessageKeys.has(body.idempotencyKey)) {
+						message.ack();
+						continue;
+					}
+					processedMessageKeys.add(body.idempotencyKey);
+					message.ack();
+				}
+			} catch (err) {
+				console.error(
+					`[QUEUE_ERROR] Processing failed for message ${message.id}:`,
+					err,
+				);
+				message.retry();
+			}
+		}
+	},
+
+	/**
+	 * Cloudflare Scheduled Cron Handler
+	 * Enforces fail-closed emergency stops and performs stalled background job recovery.
+	 */
+	async scheduled(
+		controller: { cron: string; scheduledTime: number },
+		env: Env,
+	): Promise<void> {
+		const scheduledTimeUtc = new Date(controller.scheduledTime).toISOString();
+		console.log(
+			`[CRON_EXEC] Executing scheduled maintenance checkpoint: cron=${controller.cron} at ${scheduledTimeUtc}`,
+		);
+
+		let emergency = { killSwitchActive: false };
+		if (env.DB) {
+			try {
+				emergency = await getEmergencyControlsFromD1(env.DB as D1Database);
+				// Recover stalled background jobs and reschedule retries
+				const recovery = await recoverStalledJobsInD1(env.DB as D1Database);
+				if (recovery.recoveredCount > 0 || recovery.deadLetterCount > 0) {
+					console.log(
+						`[CRON_RECOVERY] Recovered ${recovery.recoveredCount} stalled jobs, dead-lettered ${recovery.deadLetterCount}`,
+					);
+				}
+				if (recovery.requeuedKeys.length > 0 && env.VELORYN_JOBS) {
+					const jobsQueue = env.VELORYN_JOBS as unknown as {
+						send: (msg: unknown) => Promise<void>;
+					};
+					for (const key of recovery.requeuedKeys) {
+						await jobsQueue.send({
+							type: "JOB_RETRY",
+							idempotencyKey: key,
+							jobId: `RETRY-${key}`,
+						});
+					}
+				}
+			} catch (err) {
+				console.warn("[CRON_DB_WARN]", err);
+			}
+		}
+
+		if (emergency.killSwitchActive || killSwitchActive) {
+			console.warn(
+				`[CRON_HALT] System kill switch active; scheduled background operations skipped.`,
+			);
+			return;
+		}
+
+		const health = await generateHealthReport(env);
+		if (health.status === "unavailable" || health.status === "degraded") {
+			console.warn(
+				`[CRON_HEALTH_ALERT] Subsystem warning detected: ${JSON.stringify(health.subsystems)}`,
+			);
+		}
+	},
 };

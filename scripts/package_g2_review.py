@@ -20,9 +20,10 @@ g2_review_dir = os.path.join(review_dir, 'g2_review')
 source_zip_path = os.path.join(review_dir, 'VELORYN_G2_SOURCE.zip')
 review_zip_path = os.path.join(review_dir, 'VELORYN_G2_REVIEW.zip')
 
-# 1. Package VELORYN_G2_SOURCE.zip (excluding binaries, node_modules, DB files, and dumps)
-ignore_dirs = {'node_modules', '.git', 'dist', '.wrangler', '.vite', '__pycache__'}
+# 1. Package VELORYN_G2_SOURCE.zip (excluding binaries, node_modules, DB files, and SQL dumps)
+ignore_dirs = {'node_modules', '.git', 'dist', '.wrangler', '.vite', '__pycache__', 'data'}
 ignore_exts = {'.pyc', '.log', '.db', '.sqlite', '.sqlite3', '.dump', '.tar', '.gz'}
+ignore_filenames = {'veloryn_export.sql'}
 
 try:
     current_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=veloryn_hq).decode('utf-8').strip()
@@ -36,6 +37,8 @@ with zipfile.ZipFile(source_zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
         for f in filenames:
             ext = os.path.splitext(f)[1].lower()
             if ext in ignore_exts:
+                continue
+            if f.lower() in ignore_filenames or (f.lower().endswith('.sql') and 'data' in dirpath.lower()):
                 continue
             if f.startswith('.env') and not f.endswith('.example'):
                 continue

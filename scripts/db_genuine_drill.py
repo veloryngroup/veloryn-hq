@@ -128,7 +128,7 @@ cursor.execute("INSERT OR REPLACE INTO event_log (id, event_type, occurred_at_ut
 
 event2_payload = json.dumps({"action": "allowance_granted", "amount_sen": 1000})
 event2_digest = hashlib.sha256(f"EVT-002:{event2_payload}:{event1_digest}".encode('utf-8')).hexdigest()
-cursor.execute("INSERT OR REPLACE INTO event_log (id, event_type, occurred_at_utc, actor_type, actor_id, business_unit_id, correlation_id, payload_redacted_json, outcome, previous_digest, event_digest) VALUES ('EVT-002', 'finance.allowance_created', '2026-11-28T00:01:00Z', 'founder', 'founder', 'HQ', 'CORR-2', ?, 'success', ?, ?);", (event2_payload, event1_digest, event2_digest))
+cursor.execute("INSERT OR REPLACE INTO event_log (id, event_type, occurred_at_utc, actor_type, actor_id, business_unit_id, correlation_id, payload_redacted_json, outcome, previous_digest, event_digest) VALUES ('EVT-002', 'finance.allowance.granted', '2026-11-28T00:01:00Z', 'system', 'founder', 'HQ', 'CORR-2', ?, 'success', ?, ?);", (event2_payload, event1_digest, event2_digest))
 
 conn.commit()
 

@@ -40,6 +40,12 @@ jobs:
       - name: Run Security & Secret Leakage Scanner
         run: node ./scripts/run_security_scan.js
 
+      - name: Run Gitleaks Action
+        uses: gitleaks/gitleaks-action@v2
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Run D1 Database Drill
         run: python ./scripts/db_genuine_drill.py
 
@@ -48,6 +54,13 @@ jobs:
 
       - name: Run Genuine Local HTTP & Worker Test Suite
         run: node ./scripts/test_live_http_endpoints.js
+
+      - name: Apply D1 Database Migrations to Remote Edge
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: '712ecdec2135e14c0b11140a4c82e6bf'
+          command: d1 migrations apply veloryn-staging-d1 --remote
 
       - name: Deploy Worker API Gateway
         uses: cloudflare/wrangler-action@v3

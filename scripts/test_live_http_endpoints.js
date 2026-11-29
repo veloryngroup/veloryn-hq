@@ -61,16 +61,23 @@ const d1Adapter = {
     };
   },
   async batch(statements) {
-    const results = [];
-    for (const s of statements) {
-      try {
-        results.push(await s.all());
-      } catch {
-        const runRes = await s.run();
-        results.push({ results: [], success: runRes.success, meta: runRes.meta });
+    sqliteDb.exec('BEGIN TRANSACTION');
+    try {
+      const results = [];
+      for (const s of statements) {
+        try {
+          results.push(await s.all());
+        } catch {
+          const runRes = await s.run();
+          results.push({ results: [], success: runRes.success, meta: runRes.meta });
+        }
       }
+      sqliteDb.exec('COMMIT');
+      return results;
+    } catch (err) {
+      sqliteDb.exec('ROLLBACK');
+      throw err;
     }
-    return results;
   }
 };
 
@@ -85,6 +92,7 @@ const AUDIENCE = 'aud-veloryn-hq-access-2026';
 const TEAM_DOMAIN = 'veloryn.cloudflareaccess.com';
 const ISSUER = `https://${TEAM_DOMAIN}`;
 const FOUNDER_EMAIL = 'veloryngroup@gmail.com';
+const FOUNDER_SUB = 'google-sub-founder-1234567890';
 const ALLOWED_ORIGINS = 'https://staging.veloryn.pages.dev,https://veloryn.pages.dev';
 
 // Configurable environment passed into Worker
@@ -95,6 +103,8 @@ let currentEnv = {
   CLOUDFLARE_ACCESS_AUD: AUDIENCE,
   CLOUDFLARE_ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
   ALLOWED_FOUNDER_EMAILS: FOUNDER_EMAIL,
+  ALLOWED_FOUNDER_SUBJECT_IDS: FOUNDER_SUB,
+  SESSION_SECRET: 'super-secret-key-for-veloryn-app-session-2026',
   ALLOWED_ORIGINS: ALLOWED_ORIGINS,
   TEST_PUBLIC_KEY_PEM: testPublicKeyPem,
   DB: d1Adapter,
@@ -150,6 +160,7 @@ async function createToken(overrides = {}) {
 
   const jwt = new SignJWT({
     email,
+    sub: overrides.sub ?? FOUNDER_SUB,
     identity_provider: { type: 'cloudflare_access_mfa' }
   })
     .setProtectedHeader({ alg: 'RS256' })
@@ -892,34 +903,69 @@ async function runTestSuite() {
     }
   });
 
-  // T-G2-CANON-04: Server-controlled nonce issuance and single-use consumption
-  await assertCase('T-G2-CANON-04: Server-controlled nonce issuance and single-use consumption', async () => {
+  // T-G2-CANON-04: Server-controlled nonce issuance, initial login session exchange, and replay rejection
+  await assertCase('T-G2-CANON-04: Server nonce issuance, login session exchange, and replay rejection', async () => {
     const nonceRes = await fetch(`${BASE_URL}/api/v1/auth/nonce`);
     if (nonceRes.status !== 200) throw new Error(`Expected 200, got ${nonceRes.status}`);
-    const { nonce, expiresAtUtc } = await nonceRes.json();
-    if (!nonce || !expiresAtUtc) throw new Error('Missing nonce or expiresAtUtc');
+    const { nonce } = await nonceRes.json();
+    if (!nonce) throw new Error('Missing nonce from /api/v1/auth/nonce');
 
-    // First use: successful authentication with nonce
+    // First use: successful initial login with nonce bound to Google ID token
     const tokenWithNonce = await createGoogleToken({ nonce });
-    const verifyRes1 = await fetch(`${BASE_URL}/api/v1/auth/session`, {
+    const loginRes1 = await fetch(`${BASE_URL}/api/v1/auth/login`, {
+      method: 'POST',
       headers: { 'Authorization': `Bearer ${tokenWithNonce}` }
     });
-    if (verifyRes1.status !== 200) throw new Error(`Expected 200 on first nonce use, got ${verifyRes1.status}`);
+    if (loginRes1.status !== 200) {
+      const errBody = await loginRes1.text();
+      throw new Error(`Expected 200 on initial login, got ${loginRes1.status}: ${errBody}`);
+    }
+    const loginData1 = await loginRes1.json();
+    if (!loginData1.sessionToken) throw new Error('Missing sessionToken in login response');
+    const appSessionToken = loginData1.sessionToken;
 
-    // Replay attack: second use of same nonce rejected
-    const verifyRes2 = await fetch(`${BASE_URL}/api/v1/auth/session`, {
+    // Replay attack: second use of same Google token / nonce rejected
+    const loginRes2 = await fetch(`${BASE_URL}/api/v1/auth/login`, {
+      method: 'POST',
       headers: { 'Authorization': `Bearer ${tokenWithNonce}` }
     });
-    if (verifyRes2.status !== 401) throw new Error(`Expected 401 on nonce replay, got ${verifyRes2.status}`);
-    const data2 = await verifyRes2.json();
+    if (loginRes2.status !== 401) throw new Error(`Expected 401 on nonce replay, got ${loginRes2.status}`);
+    const data2 = await loginRes2.json();
     if (data2.error !== 'INVALID_OR_CONSUMED_NONCE') {
       throw new Error(`Expected INVALID_OR_CONSUMED_NONCE, got ${data2.error}`);
     }
+
+    // Verify application session token works on protected endpoints without requiring nonce
+    const sessionRes = await fetch(`${BASE_URL}/api/v1/auth/session`, {
+      headers: { 'Authorization': `Bearer ${appSessionToken}` }
+    });
+    if (sessionRes.status !== 200) throw new Error(`Expected 200 using app session token, got ${sessionRes.status}`);
+    const sessionData = await sessionRes.json();
+    if (!sessionData.authenticated || sessionData.identity !== FOUNDER_EMAIL) {
+      throw new Error(`Invalid session data: ${JSON.stringify(sessionData)}`);
+    }
+
+    // Verify session token refresh
+    const refreshRes = await fetch(`${BASE_URL}/api/v1/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${appSessionToken}` }
+    });
+    if (refreshRes.status !== 200) throw new Error(`Expected 200 on refresh, got ${refreshRes.status}`);
+    const refreshData = await refreshRes.json();
+    if (!refreshData.sessionToken) throw new Error('Missing refreshed sessionToken');
   });
 
   // T-G2-CANON-05: Durable session revocation via logout
   await assertCase('T-G2-CANON-05: Durable session revocation blocks revoked token across Worker requests', async () => {
-    const sessionToken = await createGoogleToken();
+    // Generate fresh session token
+    const nonceRes = await fetch(`${BASE_URL}/api/v1/auth/nonce`);
+    const { nonce } = await nonceRes.json();
+    const token = await createGoogleToken({ nonce });
+    const loginRes = await fetch(`${BASE_URL}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    const { sessionToken } = await loginRes.json();
     
     // Verify valid session before logout
     const check1 = await fetch(`${BASE_URL}/api/v1/auth/session`, {
@@ -951,6 +997,138 @@ async function runTestSuite() {
     if (res.status !== 200) throw new Error(`Expected 200, got ${res.status}`);
     const data = await res.json();
     if (data.valid !== true) throw new Error(`Event chain verification failed: ${JSON.stringify(data)}`);
+  });
+
+  // T-G2-CANON-07: Duplicate idempotency key reservations safely deduplicate without double reserving
+  await assertCase('T-G2-CANON-07: Duplicate idempotency keys prevent duplicate reservation and balance increment', async () => {
+    const dupKey = `IDEMP-DUP-${Date.now()}`;
+    const finBeforeRes = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    const finBefore = await finBeforeRes.json();
+    const reservedBefore = finBefore.reservedMyrSen;
+
+    // First reservation
+    const res1 = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        allowanceId: 'ALW-P1-002',
+        estimatedCostMyrSen: 200,
+        idempotencyKey: dupKey
+      })
+    });
+    if (res1.status !== 201) throw new Error(`Expected 201 on first reservation, got ${res1.status}`);
+
+    // Second reservation with IDENTICAL idempotency key
+    const res2 = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        allowanceId: 'ALW-P1-002',
+        estimatedCostMyrSen: 200,
+        idempotencyKey: dupKey
+      })
+    });
+    if (res2.status !== 201) throw new Error(`Expected 201 on duplicate idempotent replay, got ${res2.status}`);
+    const data2 = await res2.json();
+    if (data2.isIdempotentReplay !== true) {
+      throw new Error(`Expected isIdempotentReplay: true, got ${JSON.stringify(data2)}`);
+    }
+
+    // Verify balance only increased once (by 220 sen, which is 200 * 1.1)
+    const finAfterRes = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    const finAfter = await finAfterRes.json();
+    if (finAfter.reservedMyrSen !== reservedBefore + 220) {
+      throw new Error(`Expected reservedMyrSen to be ${reservedBefore + 220}, got ${finAfter.reservedMyrSen}`);
+    }
+  });
+
+  // T-G2-CANON-08: Database query error fails closed with 503 for emergency controls and 500 for queries
+  await assertCase('T-G2-CANON-08: Database query errors fail closed without fallback simulation', async () => {
+    const originalDb = currentEnv.DB;
+    try {
+      // 1. Emergency controls query failure must fail closed with 503
+      currentEnv.DB = {
+        prepare() {
+          return {
+            bind() { return this; },
+            async first() { throw new Error('FATAL_DATABASE_IO_ERROR'); },
+            async all() { throw new Error('FATAL_DATABASE_IO_ERROR'); },
+            async run() { throw new Error('FATAL_DATABASE_IO_ERROR'); }
+          };
+        },
+        async batch() { throw new Error('FATAL_DATABASE_IO_ERROR'); }
+      };
+
+      const emRes = await fetch(`${BASE_URL}/api/v1/system/emergency-reset`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${validFounderToken}` }
+      });
+      if (emRes.status !== 503) throw new Error(`Expected 503 on DB error in emergency controls, got ${emRes.status}`);
+
+      // 2. Data queries: when emergency controls and auth succeed but data table query fails, must return 500 DATABASE_QUERY_FAILED (zero fallback simulation)
+      currentEnv.DB = {
+        prepare(q) {
+          if (q.includes('emergency_controls') || q.includes('revoked_sessions')) {
+            return originalDb.prepare(q);
+          }
+          return {
+            bind() { return this; },
+            async first() { throw new Error('FATAL_DATABASE_QUERY_ERROR'); },
+            async all() { throw new Error('FATAL_DATABASE_QUERY_ERROR'); },
+            async run() { throw new Error('FATAL_DATABASE_QUERY_ERROR'); }
+          };
+        },
+        async batch() { throw new Error('FATAL_DATABASE_IO_ERROR'); }
+      };
+
+      const finRes = await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+        headers: { 'Authorization': `Bearer ${validFounderToken}` }
+      });
+      if (finRes.status !== 500) throw new Error(`Expected 500 on DB error in finance summary, got ${finRes.status}`);
+      const finData = await finRes.json();
+      if (finData.error !== 'DATABASE_QUERY_FAILED') {
+        throw new Error(`Expected DATABASE_QUERY_FAILED, got ${finData.error}`);
+      }
+    } finally {
+      currentEnv.DB = originalDb;
+    }
+  });
+
+  // T-G2-CANON-09: Background job leasing, recovery, and retry scheduling
+  await assertCase('T-G2-CANON-09: Background job leasing, recovery, and retry scheduling', async () => {
+    const jobKey = `STALLED-JOB-${Date.now()}`;
+    // Claim a job with expired lease (0 minutes)
+    sqliteDb.exec(`INSERT INTO jobs (id, business_unit_id, kind, status, idempotency_key, attempt, max_attempts, lease_expires_at_utc, created_at_utc, updated_at_utc)
+      VALUES ('JOB-STALL-1', 'HQ', 'test.job', 'running', '${jobKey}', 1, 3, datetime('now', '-10 minutes'), datetime('now', '-10 minutes'), datetime('now', '-10 minutes'))`);
+
+    // Run scheduled recovery
+    let requeuedMessages = [];
+    currentEnv.VELORYN_JOBS = {
+      async send(msg) { requeuedMessages.push(msg); }
+    };
+
+    await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: Date.now() }, currentEnv);
+    currentEnv.VELORYN_JOBS = null;
+
+    // Verify job transitioned to queued with error code and next attempt
+    const row = sqliteDb.prepare('SELECT status, error_code, next_attempt_at_utc FROM jobs WHERE idempotency_key = ?').get(jobKey);
+    if (row.status !== 'queued') throw new Error(`Expected status queued, got ${row.status}`);
+    if (row.error_code !== 'LEASE_EXPIRED_REQUEUED') throw new Error(`Expected LEASE_EXPIRED_REQUEUED, got ${row.error_code}`);
+    if (requeuedMessages.length !== 1 || requeuedMessages[0].idempotencyKey !== jobKey) {
+      throw new Error(`Expected 1 requeued message with key ${jobKey}, got ${JSON.stringify(requeuedMessages)}`);
+    }
   });
 
   // 18. Pause Paid Operations

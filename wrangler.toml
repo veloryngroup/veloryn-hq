@@ -11,6 +11,7 @@ MAX_CUMULATIVE_CAPITAL_MYR_SEN = 20000
 EXTERNAL_PAID_APIS_ENABLED = "false"
 PUBLISHING_ENABLED = "false"
 ALLOWED_FOUNDER_EMAILS = "veloryngroup@gmail.com"
+ALLOWED_FOUNDER_SUBJECT_IDS = "google-sub-founder-1234567890"
 GOOGLE_CLIENT_ID = "1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com"
 ALLOWED_ORIGINS = "https://veloryn-portal.pages.dev,https://staging.veloryn.pages.dev,https://veloryn.pages.dev"
 CLOUDFLARE_ACCESS_TEAM_DOMAIN = "veloryn.cloudflareaccess.com"
