@@ -26,8 +26,28 @@ jobs:
       - name: Install Locked Dependencies
         run: npm ci
 
+      - name: Setup Python Runtime for DB Drill
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Fast Biome Linter
+        run: node ./scripts/run_lint.js
+
+      - name: Run Strict TypeScript Typecheck
+        run: node ./scripts/run_typecheck.js
+
+      - name: Run Security & Secret Leakage Scanner
+        run: node ./scripts/run_security_scan.js
+
+      - name: Run D1 Database Drill
+        run: python ./scripts/db_genuine_drill.py
+
       - name: Build Monorepo & Portal Bundle
         run: node ./scripts/run_build.js
+
+      - name: Run Genuine Local HTTP & Worker Test Suite
+        run: node ./scripts/test_live_http_endpoints.js
 
       - name: Deploy Worker API Gateway
         uses: cloudflare/wrangler-action@v3

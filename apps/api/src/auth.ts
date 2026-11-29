@@ -10,6 +10,7 @@
  */
 
 import { jwtVerify, createRemoteJWKSet, importSPKI, decodeJwt, errors } from 'jose';
+import { isSessionTokenRevokedInD1, revokeSessionTokenInD1, verifyAndConsumeNonceInD1, type D1Database } from './db.js';
 
 export interface AuthValidationResult {
   valid: boolean;
@@ -30,28 +31,43 @@ export interface AuthEnv {
   ALLOWED_FOUNDER_SUBJECT_IDS?: string; // Optional immutable IDP subject pinning (e.g. Google sub)
   TEST_PUBLIC_KEY_PEM?: string;        // Dedicated SPKI PEM for cryptographic verification in test mode
   ALLOWED_ORIGINS?: string;            // Exact allowed origin list
+  DB?: unknown;
 }
 
 // In-memory revoked token signature cache (supports genuine session invalidation / logout)
 const revokedTokens = new Set<string>();
 
 /**
- * Revokes an authenticated token session
+ * Revokes an authenticated token session in memory and persistently in D1
  */
-export function revokeSessionToken(token: string): void {
+export async function revokeSessionToken(token: string, db?: unknown, actorId = 'founder'): Promise<void> {
   if (!token) return;
-  // Store the last 64 characters (signature segment) to minimize memory footprint
   const sig = token.includes('.') ? token.split('.').pop() || token : token;
   revokedTokens.add(sig);
+  if (db) {
+    try {
+      await revokeSessionTokenInD1(db as D1Database, token, actorId);
+    } catch (err) {
+      console.warn('[D1_REVOKE_WARN]', err);
+    }
+  }
 }
 
 /**
  * Checks if a token has been explicitly revoked
  */
-export function isSessionTokenRevoked(token: string): boolean {
+export async function isSessionTokenRevoked(token: string, db?: unknown): Promise<boolean> {
   if (!token) return false;
   const sig = token.includes('.') ? token.split('.').pop() || token : token;
-  return revokedTokens.has(sig);
+  if (revokedTokens.has(sig)) return true;
+  if (db) {
+    try {
+      return await isSessionTokenRevokedInD1(db as D1Database, token);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 // Remote JWKS caches
@@ -144,8 +160,8 @@ export async function validateAuthentication(
     return { valid: false, errorCode: 'MISSING_CREDENTIALS' };
   }
 
-  // 1b. Check if the token has been explicitly invalidated / logged out
-  if (isSessionTokenRevoked(token)) {
+  // 1b. Check if the token has been explicitly invalidated / logged out (memory + D1)
+  if (await isSessionTokenRevoked(token, env.DB)) {
     return { valid: false, errorCode: 'SESSION_REVOKED' };
   }
 
@@ -278,10 +294,28 @@ export async function validateAuthentication(
       }
     }
 
-    // 8c. Nonce verification if expected nonce is supplied in request headers (replay protection)
+    // 8c. Nonce verification if expected nonce is supplied in request headers or in D1 (replay protection)
     const expectedNonce = request.headers.get('X-Session-Nonce');
     if (expectedNonce && payload.nonce && payload.nonce !== expectedNonce) {
       return { valid: false, errorCode: 'NONCE_MISMATCH' };
+    }
+
+    const nonceToCheck = expectedNonce || (typeof payload.nonce === 'string' ? payload.nonce : null);
+    if (nonceToCheck && env.DB) {
+      try {
+        const nonceRow = await (env.DB as D1Database)
+          .prepare('SELECT nonce, used_at_utc FROM auth_nonces WHERE nonce = ?')
+          .bind(nonceToCheck)
+          .first<{ nonce: string; used_at_utc: string | null }>();
+        if (nonceRow) {
+          if (nonceRow.used_at_utc) {
+            return { valid: false, errorCode: 'INVALID_OR_CONSUMED_NONCE' };
+          }
+          await verifyAndConsumeNonceInD1(env.DB as D1Database, nonceToCheck);
+        }
+      } catch {
+        // Continue if table doesn't exist in unit test harness
+      }
     }
 
     // 9. Identity provider check

@@ -33,10 +33,11 @@ t0 = time.perf_counter()
 conn = sqlite3.connect(primary_db_path)
 conn.execute("PRAGMA foreign_keys = ON;")
 
-with open(migration_file, 'r', encoding='utf-8') as f:
-    sql_script = f.read()
-
-conn.executescript(sql_script)
+migrations_dir = os.path.join(base_dir, 'migrations')
+migration_files = sorted([f for f in os.listdir(migrations_dir) if f.endswith('.sql')])
+for mf in migration_files:
+    with open(os.path.join(migrations_dir, mf), 'r', encoding='utf-8') as f:
+        conn.executescript(f.read())
 conn.commit()
 migration_time = (time.perf_counter() - t0) * 1000
 print(f"-> Applied canonical migration in {migration_time:.2f}ms.")
@@ -82,14 +83,14 @@ print("-> [PASS] Zero Recurring Subscription Constraint verified (auto_renew=1 r
 print("\n[STEP 3] Populating representative business entities and financial records...")
 
 # 3a. Business Units
-cursor.executemany("INSERT INTO business_units (id, display_name, legal_status, created_at_utc) VALUES (?, ?, ?, ?);", [
+cursor.executemany("INSERT OR REPLACE INTO business_units (id, display_name, legal_status, created_at_utc) VALUES (?, ?, ?, ?);", [
     ('HQ', 'Veloryn Group HQ', 'working_unverified', '2026-11-28T00:00:00Z'),
     ('MAYURIX', 'Mayurix Worlds', 'working_unverified', '2026-11-28T00:00:00Z'),
     ('SKANDORA', 'Skandora Picks', 'working_unverified', '2026-11-28T00:00:00Z')
 ])
 
 # 3b. Founder Capital
-cursor.execute("INSERT INTO founder_capital (id, amount_myr_sen, receipt_ref, transaction_at_utc, created_at_utc) VALUES ('CAP-2026-11', 20000, 'BANK-REF-INIT', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z');")
+cursor.execute("INSERT OR REPLACE INTO founder_capital (id, amount_myr_sen, receipt_ref, transaction_at_utc, created_at_utc) VALUES ('CAP-2026-11', 20000, 'BANK-REF-INIT', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z');")
 
 # 3c. 15 Full AI Workforce Roles
 roles = [
@@ -110,24 +111,24 @@ roles = [
     ('AG-AUD-001', 'Audit', 'Internal Auditor', 'founder', '{"persona":"independent"}', 'v1.0', '[]', 'active')
 ]
 
-cursor.executemany("INSERT INTO agents (id, department, role_name, reports_to, personality_json, prompt_version, permissions_json, lifecycle, created_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '2026-11-28T00:00:00Z');", roles)
+cursor.executemany("INSERT OR REPLACE INTO agents (id, department, role_name, reports_to, personality_json, prompt_version, permissions_json, lifecycle, created_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '2026-11-28T00:00:00Z');", roles)
 
 # 3d. Approvals & Allowances (Golden Scenario A Baseline)
-cursor.execute("INSERT INTO approvals (id, kind, business_unit_id, subject_id, subject_digest, scope_json, status, founder_actor_id, created_at_utc) VALUES ('APP-001', 'spend_allowance', 'HQ', 'ALW-TEST-001', 'DIGEST-A', '{}', 'approved', 'founder', '2026-11-28T00:00:00Z');")
-cursor.execute("INSERT INTO allowances (id, approval_id, business_unit_id, provider_id, model_set_json, purpose, period_start_utc, period_end_utc, total_ceiling_myr_sen, per_call_ceiling_myr_sen, reserved_myr_sen, actual_myr_sen, auto_renew, status) VALUES ('ALW-TEST-001', 'APP-001', 'HQ', 'gateway_mock', '[\"mock-text\"]', 'G1 Local Test Allowance', '2026-11-28T00:00:00Z', '2026-12-05T00:00:00Z', 1000, 250, 275, 0, 0, 'active');")
+cursor.execute("INSERT OR REPLACE INTO approvals (id, kind, business_unit_id, subject_id, subject_digest, scope_json, status, founder_actor_id, created_at_utc) VALUES ('APP-001', 'spend_allowance', 'HQ', 'ALW-TEST-001', 'DIGEST-A', '{}', 'approved', 'founder', '2026-11-28T00:00:00Z');")
+cursor.execute("INSERT OR REPLACE INTO allowances (id, approval_id, business_unit_id, provider_id, model_set_json, purpose, period_start_utc, period_end_utc, total_ceiling_myr_sen, per_call_ceiling_myr_sen, reserved_myr_sen, actual_myr_sen, auto_renew, status) VALUES ('ALW-TEST-001', 'APP-001', 'HQ', 'gateway_mock', '[\"mock-text\"]', 'G1 Local Test Allowance', '2026-11-28T00:00:00Z', '2026-12-05T00:00:00Z', 1000, 250, 275, 0, 0, 'active');")
 
 # 3e. Tasks with Dependency
-cursor.execute("INSERT INTO tasks (id, business_unit_id, owner_agent_id, title, priority, status, dependencies_json, created_at_utc, updated_at_utc) VALUES ('TASK-001', 'MAYURIX', 'AG-CREAT-001', 'Draft Pilot Story Bible', 1, 'done', '[]', '2026-11-28T00:00:00Z', '2026-11-28T01:00:00Z');")
-cursor.execute("INSERT INTO tasks (id, business_unit_id, owner_agent_id, title, priority, status, dependencies_json, created_at_utc, updated_at_utc) VALUES ('TASK-002', 'MAYURIX', 'AG-HIST-001', 'Historical Fact Verification', 1, 'running', '[\"TASK-001\"]', '2026-11-28T01:00:00Z', '2026-11-28T01:05:00Z');")
+cursor.execute("INSERT OR REPLACE INTO tasks (id, business_unit_id, owner_agent_id, title, priority, status, dependencies_json, created_at_utc, updated_at_utc) VALUES ('TASK-001', 'MAYURIX', 'AG-CREAT-001', 'Draft Pilot Story Bible', 1, 'done', '[]', '2026-11-28T00:00:00Z', '2026-11-28T01:00:00Z');")
+cursor.execute("INSERT OR REPLACE INTO tasks (id, business_unit_id, owner_agent_id, title, priority, status, dependencies_json, created_at_utc, updated_at_utc) VALUES ('TASK-002', 'MAYURIX', 'AG-HIST-001', 'Historical Fact Verification', 1, 'running', '[\"TASK-001\"]', '2026-11-28T01:00:00Z', '2026-11-28T01:05:00Z');")
 
 # 3f. Event Log with SHA-256 Digest Chain
 event1_payload = json.dumps({"action": "bootstrap_initialized", "capital_sen": 20000})
 event1_digest = hashlib.sha256(f"EVT-001:{event1_payload}:null".encode('utf-8')).hexdigest()
-cursor.execute("INSERT INTO event_log (id, event_type, occurred_at_utc, actor_type, actor_id, business_unit_id, correlation_id, payload_redacted_json, outcome, previous_digest, event_digest) VALUES ('EVT-001', 'system.bootstrap', '2026-11-28T00:00:00Z', 'system', 'AG-IT-001', 'HQ', 'CORR-1', ?, 'success', NULL, ?);", (event1_payload, event1_digest))
+cursor.execute("INSERT OR REPLACE INTO event_log (id, event_type, occurred_at_utc, actor_type, actor_id, business_unit_id, correlation_id, payload_redacted_json, outcome, previous_digest, event_digest) VALUES ('EVT-001', 'system.bootstrap', '2026-11-28T00:00:00Z', 'system', 'AG-IT-001', 'HQ', 'CORR-1', ?, 'success', NULL, ?);", (event1_payload, event1_digest))
 
 event2_payload = json.dumps({"action": "allowance_granted", "amount_sen": 1000})
 event2_digest = hashlib.sha256(f"EVT-002:{event2_payload}:{event1_digest}".encode('utf-8')).hexdigest()
-cursor.execute("INSERT INTO event_log (id, event_type, occurred_at_utc, actor_type, actor_id, business_unit_id, correlation_id, payload_redacted_json, outcome, previous_digest, event_digest) VALUES ('EVT-002', 'finance.allowance_created', '2026-11-28T00:01:00Z', 'founder', 'founder', 'HQ', 'CORR-2', ?, 'success', ?, ?);", (event2_payload, event1_digest, event2_digest))
+cursor.execute("INSERT OR REPLACE INTO event_log (id, event_type, occurred_at_utc, actor_type, actor_id, business_unit_id, correlation_id, payload_redacted_json, outcome, previous_digest, event_digest) VALUES ('EVT-002', 'finance.allowance_created', '2026-11-28T00:01:00Z', 'founder', 'founder', 'HQ', 'CORR-2', ?, 'success', ?, ?);", (event2_payload, event1_digest, event2_digest))
 
 conn.commit()
 

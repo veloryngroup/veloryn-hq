@@ -29,7 +29,15 @@ INSERT OR IGNORE INTO agents (id, department, role_name, reports_to, personality
 
 -- Initial Approved Golden Scenario Allowance Baseline
 INSERT OR IGNORE INTO approvals (id, kind, business_unit_id, subject_id, subject_digest, scope_json, status, founder_actor_id, created_at_utc) VALUES
-('APP-001', 'spend_allowance', 'HQ', 'ALW-TEST-001', 'DIGEST-A', '{}', 'approved', 'founder', '2026-11-28T00:00:00Z');
+('APP-001', 'spend_allowance', 'HQ', 'ALW-TEST-001', 'DIGEST-A', '{}', 'approved', 'founder', '2026-11-28T00:00:00Z'),
+('APP-MAYURIX-001', 'spend_allowance', 'MAYURIX', 'ALW-P1-001', 'DIGEST-M1', '{"max_spend_myr_sen":5000}', 'approved', 'founder', '2026-11-28T00:00:00Z'),
+('APP-MAYURIX-002', 'spend_allowance', 'MAYURIX', 'ALW-P1-002', 'DIGEST-M2', '{"max_spend_myr_sen":5000}', 'approved', 'founder', '2026-11-28T00:00:00Z'),
+('APP-SKANDORA-001', 'spend_allowance', 'SKANDORA', 'ALW-SKANDORA-001', 'DIGEST-S1', '{"max_spend_myr_sen":5000}', 'approved', 'founder', '2026-11-28T00:00:00Z'),
+('APP-UNAPPROVED-001', 'spend_allowance', 'MAYURIX', 'ALW-UNAPPROVED-001', 'DIGEST-U1', '{}', 'pending', 'founder', '2026-11-28T00:00:00Z');
 
 INSERT OR IGNORE INTO allowances (id, approval_id, business_unit_id, provider_id, model_set_json, purpose, period_start_utc, period_end_utc, total_ceiling_myr_sen, per_call_ceiling_myr_sen, reserved_myr_sen, actual_myr_sen, auto_renew, status) VALUES
-('ALW-TEST-001', 'APP-001', 'HQ', 'gateway_mock', '["mock-text"]', 'G1 Baseline Allowance', '2026-11-28T00:00:00Z', '2026-12-05T00:00:00Z', 1000, 250, 0, 0, 0, 'active');
+('ALW-TEST-001', 'APP-001', 'HQ', 'gateway_mock', '["mock-text"]', 'G1 Baseline Allowance', '2026-11-28T00:00:00Z', '2026-12-05T00:00:00Z', 1000, 250, 0, 0, 0, 'active'),
+('ALW-P1-001', 'APP-MAYURIX-001', 'MAYURIX', 'gateway_mock', '["mock-text"]', 'Mayurix Drama Generation Test', '2026-11-28T00:00:00Z', '2026-12-31T00:00:00Z', 5000, 1000, 0, 0, 0, 'active'),
+('ALW-P1-002', 'APP-MAYURIX-002', 'MAYURIX', 'gateway_mock', '["mock-text"]', 'Mayurix Short Generation Test', '2026-11-28T00:00:00Z', '2026-12-31T00:00:00Z', 5000, 1000, 0, 0, 0, 'active'),
+('ALW-SKANDORA-001', 'APP-SKANDORA-001', 'SKANDORA', 'gateway_mock', '["mock-text"]', 'Skandora Product Scraping Test', '2026-11-28T00:00:00Z', '2026-12-31T00:00:00Z', 5000, 1000, 0, 0, 0, 'active'),
+('ALW-UNAPPROVED-001', 'APP-UNAPPROVED-001', 'MAYURIX', 'gateway_mock', '["mock-text"]', 'Unapproved Test Allowance', '2026-11-28T00:00:00Z', '2026-12-31T00:00:00Z', 5000, 1000, 0, 0, 0, 'active');
