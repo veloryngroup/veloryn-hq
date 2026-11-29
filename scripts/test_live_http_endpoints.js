@@ -92,7 +92,7 @@ const AUDIENCE = 'aud-veloryn-hq-access-2026';
 const TEAM_DOMAIN = 'veloryn.cloudflareaccess.com';
 const ISSUER = `https://${TEAM_DOMAIN}`;
 const FOUNDER_EMAIL = 'veloryngroup@gmail.com';
-const FOUNDER_SUB = 'google-sub-founder-1234567890';
+const FOUNDER_SUB = '1018500179469';
 const ALLOWED_ORIGINS = 'https://staging.veloryn.pages.dev,https://veloryn.pages.dev';
 
 // Configurable environment passed into Worker
@@ -123,7 +123,7 @@ async function createGoogleToken(overrides = {}) {
   const key = overrides.key ?? privateKey;
   const exp = overrides.exp !== undefined ? overrides.exp : '1h';
   const emailVerified = overrides.email_verified !== undefined ? overrides.email_verified : true;
-  const sub = overrides.sub ?? 'google-sub-founder-1234567890';
+  const sub = overrides.sub ?? FOUNDER_SUB;
   const nonce = overrides.nonce;
   const jti = overrides.jti ?? `test-jti-${testTokenSeq}-${Date.now()}`;
 
@@ -641,8 +641,8 @@ async function runTestSuite() {
     if (!data.authenticated || data.identity !== 'veloryngroup@gmail.com' || data.provider !== 'google_oidc') {
       throw new Error(`Unexpected session payload: ${JSON.stringify(data)}`);
     }
-    if (data.subjectId !== 'google-sub-founder-1234567890') {
-      throw new Error(`Expected subjectId 'google-sub-founder-1234567890', got ${data.subjectId}`);
+    if (data.subjectId !== FOUNDER_SUB) {
+      throw new Error(`Expected subjectId '${FOUNDER_SUB}', got ${data.subjectId}`);
     }
     if (!data.mfaEnforcementNote || !data.mfaEnforcementNote.includes('IDP tier')) {
       throw new Error(`Expected transparent MFA note, got ${data.mfaEnforcementNote}`);
@@ -987,6 +987,15 @@ async function runTestSuite() {
     if (check2.status !== 401) throw new Error(`Expected 401 after logout, got ${check2.status}`);
     const data2 = await check2.json();
     if (data2.error !== 'SESSION_REVOKED') throw new Error(`Expected SESSION_REVOKED, got ${data2.error}`);
+
+    // Verify token refresh with revoked session is also rejected with 401 SESSION_REVOKED
+    const refreshRevokedRes = await fetch(`${BASE_URL}/api/v1/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${sessionToken}` }
+    });
+    if (refreshRevokedRes.status !== 401) throw new Error(`Expected 401 on refreshing revoked session, got ${refreshRevokedRes.status}`);
+    const refreshRevokedData = await refreshRevokedRes.json();
+    if (refreshRevokedData.error !== 'SESSION_REVOKED') throw new Error(`Expected SESSION_REVOKED on refresh, got ${refreshRevokedData.error}`);
   });
 
   // T-G2-CANON-06: Event digest chain cryptographic verification
@@ -1051,6 +1060,65 @@ async function runTestSuite() {
     const finAfter = await finAfterRes.json();
     if (finAfter.reservedMyrSen !== reservedBefore + 220) {
       throw new Error(`Expected reservedMyrSen to be ${reservedBefore + 220}, got ${finAfter.reservedMyrSen}`);
+    }
+
+    // Third reservation with SAME idempotency key but DIFFERENT parameters must be rejected
+    const res3 = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        allowanceId: 'ALW-P1-002',
+        estimatedCostMyrSen: 500, // Different amount!
+        idempotencyKey: dupKey
+      })
+    });
+    if (res3.status !== 400) throw new Error(`Expected 400 for idempotency key parameter mismatch, got ${res3.status}`);
+    const data3 = await res3.json();
+    if (data3.error !== 'IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PARAMETERS') {
+      throw new Error(`Expected IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PARAMETERS, got ${data3.error}`);
+    }
+
+    // Fourth: verify rejected reservations leave EVERY affected table strictly unchanged
+    const countResBefore = sqliteDb.prepare('SELECT COUNT(*) as c FROM spend_reservations').get().c;
+    const countLedgerBefore = sqliteDb.prepare('SELECT COUNT(*) as c FROM ledger').get().c;
+    const countAuditBefore = sqliteDb.prepare('SELECT COUNT(*) as c FROM event_log').get().c;
+    const alwBefore = sqliteDb.prepare('SELECT reserved_myr_sen, call_count FROM allowances WHERE id = ?').get('ALW-P1-002');
+
+    const rejectedRes = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        allowanceId: 'ALW-P1-002',
+        estimatedCostMyrSen: 999999, // Exceeds ceiling!
+        idempotencyKey: `REJECTED-KEY-${Date.now()}`
+      })
+    });
+    if (rejectedRes.status !== 400) throw new Error(`Expected 400 on excessive reservation, got ${rejectedRes.status}`);
+
+    const countResAfter = sqliteDb.prepare('SELECT COUNT(*) as c FROM spend_reservations').get().c;
+    const countLedgerAfter = sqliteDb.prepare('SELECT COUNT(*) as c FROM ledger').get().c;
+    const countAuditAfter = sqliteDb.prepare('SELECT COUNT(*) as c FROM event_log').get().c;
+    const alwAfter = sqliteDb.prepare('SELECT reserved_myr_sen, call_count FROM allowances WHERE id = ?').get('ALW-P1-002');
+
+    if (countResBefore !== countResAfter) {
+      throw new Error(`spend_reservations mutated on rejected request! Before: ${countResBefore}, After: ${countResAfter}`);
+    }
+    if (countLedgerBefore !== countLedgerAfter) {
+      throw new Error(`ledger mutated on rejected request! Before: ${countLedgerBefore}, After: ${countLedgerAfter}`);
+    }
+    if (countAuditBefore !== countAuditAfter) {
+      throw new Error(`event_log mutated on rejected request! Before: ${countAuditBefore}, After: ${countAuditAfter}`);
+    }
+    if (alwBefore.reserved_myr_sen !== alwAfter.reserved_myr_sen || alwBefore.call_count !== alwAfter.call_count) {
+      throw new Error(`allowances mutated on rejected request!`);
     }
   });
 
@@ -1128,6 +1196,42 @@ async function runTestSuite() {
     if (row.error_code !== 'LEASE_EXPIRED_REQUEUED') throw new Error(`Expected LEASE_EXPIRED_REQUEUED, got ${row.error_code}`);
     if (requeuedMessages.length !== 1 || requeuedMessages[0].idempotencyKey !== jobKey) {
       throw new Error(`Expected 1 requeued message with key ${jobKey}, got ${JSON.stringify(requeuedMessages)}`);
+    }
+  });
+
+  // T-AUTH-12: Missing SESSION_SECRET fails closed with 500 SESSION_SECRET_CONFIGURATION_MISSING
+  await assertCase('T-AUTH-12: Missing SESSION_SECRET fails closed with SESSION_SECRET_CONFIGURATION_MISSING', async () => {
+    const savedSecret = currentEnv.SESSION_SECRET;
+    currentEnv.SESSION_SECRET = undefined;
+    
+    const nonceRes = await fetch(`${BASE_URL}/api/v1/auth/nonce`);
+    const { nonce } = await nonceRes.json();
+    const token = await createGoogleToken({ nonce });
+    const loginRes = await fetch(`${BASE_URL}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    currentEnv.SESSION_SECRET = savedSecret; // Restore
+    
+    if (loginRes.status !== 500) throw new Error(`Expected 500 on missing secret, got ${loginRes.status}`);
+    const data = await loginRes.json();
+    if (data.error !== 'SESSION_SECRET_CONFIGURATION_MISSING') {
+      throw new Error(`Expected SESSION_SECRET_CONFIGURATION_MISSING, got ${data.error}`);
+    }
+  });
+
+  // T-AUTH-13: Raw Google ID token directly accessing protected route rejected with 401 APPLICATION_SESSION_REQUIRED
+  await assertCase('T-AUTH-13: Raw Google ID token directly accessing protected route rejected with 401 APPLICATION_SESSION_REQUIRED', async () => {
+    currentEnv.REQUIRE_APP_SESSION = 'true';
+    const googleToken = await createGoogleToken();
+    const res = await fetch(`${BASE_URL}/api/v1/auth/session`, {
+      headers: { 'Authorization': `Bearer ${googleToken}` }
+    });
+    currentEnv.REQUIRE_APP_SESSION = undefined; // Restore
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+    const data = await res.json();
+    if (data.error !== 'APPLICATION_SESSION_REQUIRED') {
+      throw new Error(`Expected APPLICATION_SESSION_REQUIRED, got ${data.error}`);
     }
   });
 

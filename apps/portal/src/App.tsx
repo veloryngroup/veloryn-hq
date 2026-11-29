@@ -1,5 +1,5 @@
 import type React from "react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 // Live Worker API Base URL
 const API_BASE = "https://veloryn-api.veloryn-hq.workers.dev";
@@ -200,94 +200,178 @@ export const App: React.FC = () => {
 		}
 	}, [authenticatedFetch]);
 
-	// Auth verification & session exchange
-	const verifySession = useCallback(
-		async (token: string) => {
-			setAuthState("verifying");
-			try {
-				// 1. Try exchanging token via POST /api/v1/auth/login (for initial Google OIDC assertion)
-				let sessionToken = token;
-				let identity = "veloryngroup@gmail.com";
-				let loginSuccess = false;
-
-				try {
-					const loginRes = await fetch(`${API_BASE}/api/v1/auth/login`, {
-						method: "POST",
-						headers: {
-							"Content-Type": "application/json",
-							Authorization: `Bearer ${token}`,
-						},
-					});
-					if (loginRes.status === 200) {
-						const loginData = await loginRes.json().catch(() => ({}));
-						if (loginData.sessionToken) {
-							sessionToken = loginData.sessionToken;
-							identity = loginData.identity || identity;
-							loginSuccess = true;
-						}
-					}
-				} catch {}
-
-				// 2. If not initial login, verify active session via GET /api/v1/auth/session
-				if (!loginSuccess) {
-					const res = await fetch(`${API_BASE}/api/v1/auth/session`, {
-						headers: {
-							"Content-Type": "application/json",
-							Authorization: `Bearer ${token}`,
-						},
-					});
-					const data = await res.json().catch(() => ({}));
-					if (res.status === 200 && data.authenticated === true) {
-						identity = data.identity || identity;
-						loginSuccess = true;
-						sessionToken = token;
-					}
-				}
-
-				if (loginSuccess) {
-					setAuthToken(sessionToken);
-					sessionStorage.setItem("veloryn_auth_token", sessionToken);
-					setFounderIdentity(identity);
-					setAuthState("verified");
-					await loadDashboardData();
-				} else {
-					setAuthToken("");
-					sessionStorage.removeItem("veloryn_auth_token");
-					setAuthState("failed");
-				}
-			} catch {
-				setAuthToken("");
-				sessionStorage.removeItem("veloryn_auth_token");
-				setAuthState("failed");
-			}
-		},
-		[loadDashboardData],
+	// Server-controlled nonce and GIS initialization
+	const exchangeGoogleTokenRef = useRef<(credential: string) => Promise<void>>(
+		() => Promise.resolve(),
 	);
+	const fetchNonceAndInitGoogleRef = useRef<() => void>(() => {});
 
-	useEffect(() => {
-		// Fetch server-controlled nonce on mount
+	const initGoogleSignIn = useCallback((nonceVal: string, retries = 5) => {
+		const google = (
+			window as unknown as {
+				google?: {
+					accounts?: {
+						id?: {
+							initialize: (cfg: {
+								client_id: string;
+								nonce: string;
+								callback: (r: { credential: string }) => void;
+								auto_select?: boolean;
+							}) => void;
+							renderButton: (
+								el: HTMLElement,
+								opts: Record<string, unknown>,
+							) => void;
+						};
+					};
+				};
+			}
+		).google;
+
+		if (google?.accounts?.id) {
+			google.accounts.id.initialize({
+				client_id:
+					"1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com",
+				nonce: nonceVal,
+				callback: (response: { credential: string }) => {
+					if (response?.credential) {
+						exchangeGoogleTokenRef.current(response.credential);
+					}
+				},
+				auto_select: false,
+			});
+			const btnEl = document.getElementById("google-signin-btn");
+			if (btnEl) {
+				btnEl.innerHTML = "";
+				google.accounts.id.renderButton(btnEl, {
+					theme: "filled_blue",
+					size: "medium",
+					type: "standard",
+				});
+			}
+		} else if (retries > 0) {
+			setTimeout(() => initGoogleSignIn(nonceVal, retries - 1), 300);
+		}
+	}, []);
+
+	const fetchNonceAndInitGoogle = useCallback(() => {
 		fetch(`${API_BASE}/api/v1/auth/nonce`)
 			.then((r) => r.json())
 			.then((d) => {
 				if (d.nonce) {
 					sessionStorage.setItem("veloryn_auth_nonce", d.nonce);
+					initGoogleSignIn(d.nonce);
 				}
 			})
-			.catch(() => {});
+			.catch((err) => {
+				console.warn("Nonce retrieval error:", err);
+			});
+	}, [initGoogleSignIn]);
 
-		if (authToken) {
-			verifySession(authToken);
+	fetchNonceAndInitGoogleRef.current = fetchNonceAndInitGoogle;
+
+	// Initial token exchange: strictly exchanges Google credential for application session token.
+	// Fails closed with ZERO fallback to accepting raw Google token!
+	const exchangeGoogleToken = useCallback(
+		async (googleCredential: string) => {
+			setAuthState("verifying");
+			try {
+				const loginRes = await fetch(`${API_BASE}/api/v1/auth/login`, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: `Bearer ${googleCredential}`,
+					},
+				});
+
+				const loginData = await loginRes.json().catch(() => ({}));
+				if (loginRes.status === 200 && loginData.sessionToken) {
+					const token = loginData.sessionToken;
+					setAuthToken(token);
+					sessionStorage.setItem("veloryn_auth_token", token);
+					setFounderIdentity(loginData.identity || "veloryngroup@gmail.com");
+					setAuthState("verified");
+					setFeedback({
+						message: "Authenticated: Application session active (8h lifetime)",
+						type: "success",
+					});
+					await loadDashboardData();
+				} else {
+					setAuthToken("");
+					sessionStorage.removeItem("veloryn_auth_token");
+					setAuthState("failed");
+					setFeedback({
+						message: `Authentication rejected: ${loginData.error || "Token exchange failed"}`,
+						type: "error",
+					});
+					fetchNonceAndInitGoogleRef.current();
+				}
+			} catch (err: unknown) {
+				setAuthToken("");
+				sessionStorage.removeItem("veloryn_auth_token");
+				setAuthState("failed");
+				setFeedback({
+					message: `Network error during authentication: ${(err as Error).message}`,
+					type: "error",
+				});
+				fetchNonceAndInitGoogleRef.current();
+			}
+		},
+		[loadDashboardData],
+	);
+
+	exchangeGoogleTokenRef.current = exchangeGoogleToken;
+
+	// Verifies existing application session on page reload via GET /api/v1/auth/session
+	const verifyStoredSession = useCallback(
+		async (token: string) => {
+			setAuthState("verifying");
+			try {
+				const res = await fetch(`${API_BASE}/api/v1/auth/session`, {
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: `Bearer ${token}`,
+					},
+				});
+				const data = await res.json().catch(() => ({}));
+				if (res.status === 200 && data.authenticated === true) {
+					setFounderIdentity(data.identity || "veloryngroup@gmail.com");
+					setAuthState("verified");
+					await loadDashboardData();
+				} else {
+					// Session invalid, expired, or revoked
+					setAuthToken("");
+					sessionStorage.removeItem("veloryn_auth_token");
+					setAuthState("unauthenticated");
+					fetchNonceAndInitGoogle();
+				}
+			} catch {
+				setAuthToken("");
+				sessionStorage.removeItem("veloryn_auth_token");
+				setAuthState("unauthenticated");
+				fetchNonceAndInitGoogle();
+			}
+		},
+		[loadDashboardData, fetchNonceAndInitGoogle],
+	);
+
+	// On mount: check stored session token or fetch nonce and initialize Google Sign-In
+	useEffect(() => {
+		const storedToken = sessionStorage.getItem("veloryn_auth_token");
+		if (storedToken) {
+			verifyStoredSession(storedToken);
 		} else {
 			setAuthState("unauthenticated");
+			fetchNonceAndInitGoogle();
 			// Load public telemetry
 			fetch(`${API_BASE}/api/v1/finance/summary`)
 				.then((r) => r.json())
 				.then((d) => setFinance(d))
 				.catch(() => {});
 		}
-	}, [authToken, verifySession]);
+	}, [verifyStoredSession, fetchNonceAndInitGoogle]);
 
-	// Handle Google Credential
+	// Global callback attachment for GIS
 	useEffect(() => {
 		(
 			window as unknown as {
@@ -295,21 +379,33 @@ export const App: React.FC = () => {
 			}
 		).handleGoogleCredentialResponse = (response) => {
 			if (response?.credential) {
-				verifySession(response.credential);
+				exchangeGoogleToken(response.credential);
 			}
 		};
-	}, [verifySession]);
+	}, [exchangeGoogleToken]);
 
+	// Sign out: durable revocation on server, cookie clearance, and state reset
 	const handleSignOut = async () => {
 		if (authToken) {
 			try {
-				await authenticatedFetch("/api/v1/auth/logout", { method: "POST" });
+				await fetch(`${API_BASE}/api/v1/auth/logout`, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: `Bearer ${authToken}`,
+					},
+				});
 			} catch {}
 		}
 		setAuthToken("");
 		sessionStorage.removeItem("veloryn_auth_token");
 		setAuthState("unauthenticated");
 		setFounderIdentity("");
+		setFeedback({
+			message: "Signed out. Session revoked.",
+			type: "info",
+		});
+		fetchNonceAndInitGoogle();
 	};
 
 	const handleReserveBudget = async (e: React.FormEvent) => {
@@ -527,21 +623,10 @@ export const App: React.FC = () => {
 					) : authState === "verifying" ? (
 						<span className="badge badge-cyan">Verifying Session...</span>
 					) : (
-						<>
+						<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
 							<span className="badge badge-gray">Unauthenticated</span>
-							<div
-								id="g_id_onload"
-								data-client_id="1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com"
-								data-callback="handleGoogleCredentialResponse"
-								data-auto_prompt="false"
-							></div>
-							<div
-								className="g_id_signin"
-								data-type="standard"
-								data-size="medium"
-								data-theme="filled_blue"
-							></div>
-						</>
+							<div id="google-signin-btn" />
+						</div>
 					)}
 					<button
 						type="button"

@@ -255,15 +255,32 @@ export async function reserveBudgetInD1(
 		params.idempotencyKey ||
 		`RES-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
-	// Idempotency check: if reservation already exists with this idempotency key, replay it safely
+	// Idempotency check: if reservation already exists with this idempotency key, verify parameters
 	const existingReservation = await db
 		.prepare(
-			"SELECT id, buffered_cost_myr_sen, status FROM spend_reservations WHERE idempotency_key = ?",
+			"SELECT id, business_unit_id, allowance_id, raw_cost_myr_sen, buffered_cost_myr_sen, status FROM spend_reservations WHERE idempotency_key = ?",
 		)
 		.bind(idempotencyKey)
-		.first<{ id: string; buffered_cost_myr_sen: number; status: string }>();
+		.first<{
+			id: string;
+			business_unit_id: string;
+			allowance_id: string;
+			raw_cost_myr_sen: number;
+			buffered_cost_myr_sen: number;
+			status: string;
+		}>();
 
 	if (existingReservation) {
+		if (
+			existingReservation.business_unit_id !== params.businessUnitId ||
+			existingReservation.allowance_id !== params.allowanceId ||
+			existingReservation.raw_cost_myr_sen !== rawCost
+		) {
+			return {
+				success: false,
+				error: "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PARAMETERS",
+			};
+		}
 		return {
 			success: true,
 			reservationId: existingReservation.id,
@@ -457,19 +474,35 @@ export async function reserveBudgetInD1(
 			eventDigest,
 		);
 
+	// Step 1: Execute conditional allowance update first.
+	// If criteria fail (e.g. ceiling exceeded), changes === 0 and the operation aborts immediately.
+	// This guarantees that rejected reservations CANNOT create reservation, ledger, or audit rows.
+	const updateRes = await stmtUpdate.run();
+	const updateChanges =
+		updateRes?.meta?.changes ?? (updateRes?.success ? 1 : 0);
+	if (updateChanges === 0) {
+		return { success: false, error: "EXCEEDS_GLOBAL_CAPITAL_CEILING" };
+	}
+
+	// Step 2: Persist spend reservation, ledger, and tamper-evident audit log transactionally.
 	try {
-		const results = await db.batch([
-			stmtUpdate,
-			stmtRes,
-			stmtLedger,
-			stmtAudit,
-		]);
-		const updateChanges =
-			results[0]?.meta?.changes ?? (results[0]?.success ? 1 : 0);
-		if (updateChanges === 0) {
-			return { success: false, error: "EXCEEDS_GLOBAL_CAPITAL_CEILING" };
-		}
+		await db.batch([stmtRes, stmtLedger, stmtAudit]);
 	} catch (err) {
+		// Roll back the allowance reserved balance on any batch insertion failure
+		try {
+			await db
+				.prepare(
+					`UPDATE allowances
+					 SET reserved_myr_sen = reserved_myr_sen - ?,
+					     call_count = call_count - 1
+					 WHERE id = ?`,
+				)
+				.bind(worstCaseCostSen, params.allowanceId)
+				.run();
+		} catch (revertErr) {
+			console.error("[CRITICAL_ALLOWANCE_ROLLBACK_FAILED]", revertErr);
+		}
+
 		const errStr = String(err);
 		if (
 			errStr.includes("idempotency_key") ||
@@ -479,11 +512,27 @@ export async function reserveBudgetInD1(
 		) {
 			const existing = await db
 				.prepare(
-					"SELECT id, buffered_cost_myr_sen FROM spend_reservations WHERE idempotency_key = ?",
+					"SELECT id, business_unit_id, allowance_id, raw_cost_myr_sen, buffered_cost_myr_sen FROM spend_reservations WHERE idempotency_key = ?",
 				)
 				.bind(idempotencyKey)
-				.first<{ id: string; buffered_cost_myr_sen: number }>();
+				.first<{
+					id: string;
+					business_unit_id: string;
+					allowance_id: string;
+					raw_cost_myr_sen: number;
+					buffered_cost_myr_sen: number;
+				}>();
 			if (existing) {
+				if (
+					existing.business_unit_id !== params.businessUnitId ||
+					existing.allowance_id !== params.allowanceId ||
+					existing.raw_cost_myr_sen !== rawCost
+				) {
+					return {
+						success: false,
+						error: "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PARAMETERS",
+					};
+				}
 				return {
 					success: true,
 					reservationId: existing.id,
@@ -1414,7 +1463,7 @@ export async function updateTaskStatusInD1(
 						.prepare("SELECT status FROM tasks WHERE id = ?")
 						.bind(depId)
 						.first<{ status: string }>();
-					if (!dep || dep.status !== "done") {
+					if (dep?.status !== "done") {
 						await db
 							.prepare(
 								"UPDATE tasks SET status = 'blocked', updated_at_utc = ? WHERE id = ?",
@@ -1592,7 +1641,7 @@ export async function decideApprovalInD1(
 		.bind(approvalId)
 		.first<{ id: string; status: string }>();
 
-	if (!existing || existing.status !== "pending") {
+	if (existing?.status !== "pending") {
 		return { success: false, error: "APPROVAL_NOT_PENDING_OR_NOT_FOUND" };
 	}
 

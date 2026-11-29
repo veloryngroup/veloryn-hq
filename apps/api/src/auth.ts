@@ -49,25 +49,27 @@ export interface AuthEnv {
 // In-memory revoked token signature cache (supports genuine session invalidation / logout)
 const revokedTokens = new Set<string>();
 
-const SESSION_SECRET_SEED = "veloryn-hq-session-secret-key-2026-founder-safe";
-let sessionKeyPromise: Promise<CryptoKey> | null = null;
+/**
+ * Derives an HMAC-SHA256 CryptoKey strictly from the configured worker secret.
+ * Fails closed if the secret is not provided or empty - zero hardcoded fallback seeds.
+ */
 function getSessionCryptoKey(secret?: string): Promise<CryptoKey> {
-	if (!sessionKeyPromise) {
-		const rawSecret = secret || SESSION_SECRET_SEED;
-		const enc = new TextEncoder();
-		sessionKeyPromise = crypto.subtle.importKey(
-			"raw",
-			enc.encode(rawSecret),
-			{ name: "HMAC", hash: "SHA-256" },
-			false,
-			["sign", "verify"],
-		);
+	if (!secret || secret.trim().length === 0) {
+		throw new Error("SESSION_SECRET_CONFIGURATION_MISSING");
 	}
-	return sessionKeyPromise;
+	const enc = new TextEncoder();
+	return crypto.subtle.importKey(
+		"raw",
+		enc.encode(secret.trim()),
+		{ name: "HMAC", hash: "SHA-256" },
+		false,
+		["sign", "verify"],
+	);
 }
 
 /**
- * Creates a cryptographically signed application session token
+ * Creates a cryptographically signed application session token.
+ * Requires a valid secret and fails closed if secret is missing.
  */
 export async function createApplicationSession(
 	actorId: string,
@@ -76,6 +78,9 @@ export async function createApplicationSession(
 	provider: "google_oidc" | "cloudflare_access" | "local_test" = "google_oidc",
 	secret?: string,
 ): Promise<{ sessionToken: string; expiresAtUtc: string }> {
+	if (!secret || secret.trim().length === 0) {
+		throw new Error("SESSION_SECRET_CONFIGURATION_MISSING");
+	}
 	const key = await getSessionCryptoKey(secret);
 	const now = Math.floor(Date.now() / 1000);
 	const exp = now + 8 * 60 * 60; // 8-hour session lifetime
@@ -253,6 +258,12 @@ export async function validateAuthentication(
 
 	// 3b. If token is an internal application session token, verify via HS256
 	if (unverifiedPayload.type === "veloryn_app_session") {
+		if (!env.SESSION_SECRET || env.SESSION_SECRET.trim().length === 0) {
+			return {
+				valid: false,
+				errorCode: "SESSION_SECRET_CONFIGURATION_MISSING",
+			};
+		}
 		try {
 			const sessionKey = await getSessionCryptoKey(env.SESSION_SECRET);
 			const { payload } = await jwtVerify(token, sessionKey, {

@@ -16,6 +16,7 @@ import {
 	type AuthEnv,
 	type AuthValidationResult,
 	createApplicationSession,
+	isSessionTokenRevoked,
 	revokeSessionToken,
 	validateAuthentication,
 } from "./auth.js";
@@ -55,6 +56,7 @@ const processedMessageKeys = new Set<string>();
 export interface Env extends AuthEnv, MonitoringEnv {
 	ENVIRONMENT: string;
 	STAGE?: string;
+	REQUIRE_APP_SESSION?: string;
 	GOOGLE_CLIENT_ID?: string;
 	CLOUDFLARE_ACCESS_AUD?: string;
 	CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
@@ -421,6 +423,17 @@ export default {
 				}
 			}
 
+			if (!env.SESSION_SECRET || env.SESSION_SECRET.trim().length === 0) {
+				return new Response(
+					JSON.stringify({
+						error: "SESSION_SECRET_CONFIGURATION_MISSING",
+						message:
+							"Worker session secret is not configured. Server is failing closed.",
+					}),
+					{ status: 500, headers },
+				);
+			}
+
 			const sessionResult = await createApplicationSession(
 				auth.actorId || "founder",
 				auth.role,
@@ -451,6 +464,46 @@ export default {
 
 		// 6a-1. Refresh Application Session Token
 		if (path === "/api/v1/auth/refresh" && method === "POST") {
+			// Extract token to verify it has not been revoked
+			const cfAccessJwt = request.headers.get("Cf-Access-Jwt-Assertion");
+			const authHeader = request.headers.get("Authorization");
+			const cookieHeader = request.headers.get("Cookie");
+			let currentToken = "";
+			if (cfAccessJwt && cfAccessJwt.trim().length > 0) {
+				currentToken = cfAccessJwt.trim();
+			} else if (authHeader?.startsWith("Bearer ")) {
+				currentToken = authHeader.substring(7).trim();
+			} else if (cookieHeader) {
+				const cookies = cookieHeader.split(";").map((c) => c.trim());
+				for (const c of cookies) {
+					if (c.startsWith("veloryn_session=")) {
+						currentToken = c.substring("veloryn_session=".length).trim();
+						break;
+					}
+				}
+			}
+
+			if (await isSessionTokenRevoked(currentToken, env.DB)) {
+				return new Response(
+					JSON.stringify({
+						error: "SESSION_REVOKED",
+						message: "Session has been explicitly terminated.",
+					}),
+					{ status: 401, headers },
+				);
+			}
+
+			if (!env.SESSION_SECRET || env.SESSION_SECRET.trim().length === 0) {
+				return new Response(
+					JSON.stringify({
+						error: "SESSION_SECRET_CONFIGURATION_MISSING",
+						message:
+							"Worker session secret is not configured. Server is failing closed.",
+					}),
+					{ status: 500, headers },
+				);
+			}
+
 			const sessionResult = await createApplicationSession(
 				auth.actorId || "founder",
 				auth.role,
@@ -475,6 +528,25 @@ export default {
 					role: auth.role,
 				}),
 				{ headers: refreshHeaders },
+			);
+		}
+
+		// 6a-2. Protected Route Session Gate: Outside of local_test, operational routes strictly require application sessions
+		const isAuthExchange =
+			path === "/api/v1/auth/login" || path === "/api/v1/auth/verify";
+		if (
+			!isAuthExchange &&
+			auth.claims?.type !== "veloryn_app_session" &&
+			auth.provider === "google_oidc" &&
+			(env.ENVIRONMENT !== "local_test" || env.REQUIRE_APP_SESSION === "true")
+		) {
+			return new Response(
+				JSON.stringify({
+					error: "APPLICATION_SESSION_REQUIRED",
+					message:
+						"Protected routes require an authenticated application session token. Exchange your identity assertion via /api/v1/auth/login first.",
+				}),
+				{ status: 401, headers },
 			);
 		}
 
