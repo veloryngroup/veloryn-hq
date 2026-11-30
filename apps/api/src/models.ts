@@ -5,7 +5,11 @@
  */
 
 import type { D1Database } from './db.js';
-import { reserveDailyAiQuotaInD1, recordDailyAiUsageInD1 } from './db.js';
+import {
+	reserveDailyAiQuotaInD1,
+	releaseDailyAiQuotaInD1,
+	reconcileDailyAiUsageInD1
+} from './db.js';
 
 export interface WorkerAiBinding {
 	run(
@@ -21,6 +25,78 @@ export interface WorkerAiBinding {
 	): Promise<unknown>;
 }
 
+export interface ModelNeuronRates {
+	inputNeuronsPerMillion: number;
+	outputNeuronsPerMillion: number;
+}
+
+/**
+ * Official Cloudflare Workers AI per-model Neuron metering rates:
+ * Base Rate: $0.011 / 1,000 Neurons with 10,000 free Neurons/day (resets 00:00 UTC).
+ * Fails closed on Workers Free plan without billing.
+ */
+export const MODEL_NEURON_RATES: Record<string, ModelNeuronRates> = {
+	'@cf/meta/llama-3.1-8b-instruct': {
+		inputNeuronsPerMillion: 25608,
+		outputNeuronsPerMillion: 75147
+	},
+	'@cf/meta/llama-3.1-8b-instruct-fp8': {
+		inputNeuronsPerMillion: 13778,
+		outputNeuronsPerMillion: 26128
+	},
+	'@cf/meta/llama-3.2-3b-instruct': {
+		inputNeuronsPerMillion: 7500,
+		outputNeuronsPerMillion: 22000
+	},
+	'@cf/mistral/mistral-7b-instruct-v0.2': {
+		inputNeuronsPerMillion: 22000,
+		outputNeuronsPerMillion: 66000
+	},
+	'@cf/qwen/qwen1.5-7b-chat': {
+		inputNeuronsPerMillion: 22000,
+		outputNeuronsPerMillion: 66000
+	},
+	'veloryn-rule-engine-v1': {
+		inputNeuronsPerMillion: 0,
+		outputNeuronsPerMillion: 0
+	}
+};
+
+const DEFAULT_NEURON_RATES: ModelNeuronRates = {
+	inputNeuronsPerMillion: 25608,
+	outputNeuronsPerMillion: 75147
+};
+
+/**
+ * Calculates actual neurons consumed for a completed inference call
+ * based on verified official Cloudflare Workers AI per-model token rates.
+ */
+export function calculateNeuronsConsumed(
+	modelId: string,
+	promptTokens: number,
+	completionTokens: number
+): number {
+	const rates = MODEL_NEURON_RATES[modelId] ?? DEFAULT_NEURON_RATES;
+	const inputNeurons = (promptTokens * rates.inputNeuronsPerMillion) / 1_000_000;
+	const outputNeurons = (completionTokens * rates.outputNeuronsPerMillion) / 1_000_000;
+	return Math.max(1, Math.ceil(inputNeurons + outputNeurons));
+}
+
+/**
+ * Pre-reserves sufficient quota for both input tokens and maximum output tokens
+ * before executing inference to prevent unmetered overruns.
+ */
+export function estimateWorstCaseNeurons(
+	modelId: string,
+	promptTokens: number,
+	maxTokens: number
+): number {
+	const rates = MODEL_NEURON_RATES[modelId] ?? DEFAULT_NEURON_RATES;
+	const inputNeurons = (promptTokens * rates.inputNeuronsPerMillion) / 1_000_000;
+	const maxOutputNeurons = (maxTokens * rates.outputNeuronsPerMillion) / 1_000_000;
+	return Math.max(1, Math.ceil(inputNeurons + maxOutputNeurons));
+}
+
 export interface ModelPolicy {
 	id: string;
 	providerId: string;
@@ -29,7 +105,8 @@ export interface ModelPolicy {
 	contextWindowTokens: number;
 	maxTokens: number;
 	costPerMillionSen: 0; // Guaranteed RM0.00
-	neuronsPerToken: number;
+	inputNeuronsPerMillion: number;
+	outputNeuronsPerMillion: number;
 	bestFor: 'general' | 'creative' | 'analytical' | 'deterministic' | 'fast';
 	description: string;
 }
@@ -43,7 +120,8 @@ export const FREE_TIER_MODELS: Record<string, ModelPolicy> = {
 		contextWindowTokens: 8192,
 		maxTokens: 4096,
 		costPerMillionSen: 0,
-		neuronsPerToken: 0,
+		inputNeuronsPerMillion: 0,
+		outputNeuronsPerMillion: 0,
 		bestFor: 'deterministic',
 		description: 'Offline deterministic rule engine for financial calculations and invariant checks.'
 	},
@@ -55,7 +133,8 @@ export const FREE_TIER_MODELS: Record<string, ModelPolicy> = {
 		contextWindowTokens: 128000,
 		maxTokens: 2048,
 		costPerMillionSen: 0,
-		neuronsPerToken: 0.001,
+		inputNeuronsPerMillion: 25608,
+		outputNeuronsPerMillion: 75147,
 		bestFor: 'general',
 		description: 'Meta Llama 3.1 8B Instruct on Cloudflare Workers AI. Primary general reasoning and executive coordination model.'
 	},
@@ -67,7 +146,8 @@ export const FREE_TIER_MODELS: Record<string, ModelPolicy> = {
 		contextWindowTokens: 128000,
 		maxTokens: 2048,
 		costPerMillionSen: 0,
-		neuronsPerToken: 0.0005,
+		inputNeuronsPerMillion: 7500,
+		outputNeuronsPerMillion: 22000,
 		bestFor: 'fast',
 		description: 'Meta Llama 3.2 3B Instruct on Cloudflare Workers AI. Ultra-low neuron consumption for fast operational turns.'
 	},
@@ -79,7 +159,8 @@ export const FREE_TIER_MODELS: Record<string, ModelPolicy> = {
 		contextWindowTokens: 32768,
 		maxTokens: 2048,
 		costPerMillionSen: 0,
-		neuronsPerToken: 0.001,
+		inputNeuronsPerMillion: 22000,
+		outputNeuronsPerMillion: 66000,
 		bestFor: 'creative',
 		description: 'Mistral 7B Instruct v0.2 on Cloudflare Workers AI. Rich creative drama, storytelling, and audience communications.'
 	},
@@ -91,7 +172,8 @@ export const FREE_TIER_MODELS: Record<string, ModelPolicy> = {
 		contextWindowTokens: 32768,
 		maxTokens: 2048,
 		costPerMillionSen: 0,
-		neuronsPerToken: 0.001,
+		inputNeuronsPerMillion: 22000,
+		outputNeuronsPerMillion: 66000,
 		bestFor: 'analytical',
 		description: 'Qwen 1.5 7B Chat on Cloudflare Workers AI. Deep multilingual nuance and Southeast Asian cultural folklore depth.'
 	}
@@ -155,7 +237,8 @@ export function routeModelForRole(
 		contextWindowTokens: 128000,
 		maxTokens: 2048,
 		costPerMillionSen: 0,
-		neuronsPerToken: 0.001,
+		inputNeuronsPerMillion: 25608,
+		outputNeuronsPerMillion: 75147,
 		bestFor: 'general',
 		description: 'Meta Llama 3.1 8B Instruct on Cloudflare Workers AI.'
 	};
@@ -228,17 +311,20 @@ export async function executeModelInference(
 	const modelId = options?.model || '@cf/meta/llama-3.1-8b-instruct';
 	const todayUtc = new Date().toISOString().split('T')[0] || '2026-11-30';
 
-	// 1. Calculate prompt tokens
+	// 1. Calculate prompt tokens & worst-case output reservation
 	const promptText = messages.map(m => `${m.role}: ${m.content}`).join('\n\n');
 	const estimatedPromptTokens = estimateTokens(promptText);
-	const estimatedNeurons = Math.max(1, Math.round(estimatedPromptTokens * 0.001));
+	const maxTokens = options?.maxTokens || 1536;
+	const estimatedWorstCaseNeurons = estimateWorstCaseNeurons(modelId, estimatedPromptTokens, maxTokens);
 
 	// 2. Atomic Daily Quota Reservation in D1 (Ceiling: 10,000 Neurons)
+	let quotaReserved = false;
 	if (env.DB) {
-		const quotaCheck = await reserveDailyAiQuotaInD1(env.DB, todayUtc, estimatedNeurons);
+		const quotaCheck = await reserveDailyAiQuotaInD1(env.DB, todayUtc, estimatedWorstCaseNeurons);
 		if (!quotaCheck.allowed) {
 			throw new Error(quotaCheck.error || 'FREE_QUOTA_EXHAUSTED: Daily 10,000 Neurons free quota exceeded.');
 		}
+		quotaReserved = true;
 	}
 
 	let outputText = '';
@@ -253,7 +339,7 @@ export async function executeModelInference(
 			provider = 'cloudflare_workers_ai_binding';
 			const aiRes = await env.AI.run(modelId, {
 				messages,
-				max_tokens: options?.maxTokens || 1536,
+				max_tokens: maxTokens,
 				temperature: options?.temperature ?? 0.3
 			}) as Record<string, unknown> | string;
 
@@ -290,7 +376,7 @@ export async function executeModelInference(
 					},
 					body: JSON.stringify({
 						messages,
-						max_tokens: options?.maxTokens || 1536,
+						max_tokens: maxTokens,
 						temperature: options?.temperature ?? 0.3
 					})
 				}
@@ -308,8 +394,14 @@ export async function executeModelInference(
 			outputText = apiData.result.response;
 			isMeasured = true;
 		}
-		// C. Local Test AI Instruction-Following Runner (For offline local CI tests without live secrets)
+		// C. Local Test AI Instruction-Following Runner (Restricted strictly to automated test environments)
 		else {
+			const isExplicitTestEnv = env.ENVIRONMENT === 'local_test' || env.ALLOW_LOCAL_TEST_RUNNER === 'true';
+			if (!isExplicitTestEnv) {
+				throw new Error(
+					`AI_PROVIDER_UNAVAILABLE: Real Cloudflare Workers AI provider is unavailable in environment "${env.ENVIRONMENT || 'unspecified'}". In staging and production, the server fails closed to preserve authentic execution and RM0 invariants.`
+				);
+			}
 			provider = 'local_test_ai_runner';
 			isMeasured = false;
 			outputText = executeLocalInstructionRunner(messages);
@@ -320,13 +412,13 @@ export async function executeModelInference(
 		}
 
 		const totalTokens = promptTokens + completionTokens;
-		const neuronsConsumed = Math.max(1, Math.round(totalTokens * 0.001));
+		const actualNeurons = calculateNeuronsConsumed(modelId, promptTokens, completionTokens);
 		const latencyMs = Date.now() - startTime;
 
-		// 3. Atomically Record Usage in D1
-		if (env.DB) {
-			await recordDailyAiUsageInD1(env.DB, todayUtc, {
-				neuronsConsumed,
+		// 3. Atomically Reconcile Quota in D1 (reconciles reservation with actual consumption)
+		if (env.DB && quotaReserved) {
+			await reconcileDailyAiUsageInD1(env.DB, todayUtc, estimatedWorstCaseNeurons, {
+				neuronsConsumed: actualNeurons,
 				promptTokens,
 				completionTokens
 			});
@@ -342,16 +434,14 @@ export async function executeModelInference(
 				totalTokens,
 				isMeasured
 			},
-			neuronsConsumed,
+			neuronsConsumed: actualNeurons,
 			costMyrSen: 0,
 			latencyMs
 		};
 	} catch (err: unknown) {
-		// Decrement active inferences in D1 if failed
-		if (env.DB) {
-			await env.DB.prepare(
-				'UPDATE daily_ai_quotas SET active_inferences = MAX(0, active_inferences - 1) WHERE date_utc = ?'
-			).bind(todayUtc).run().catch(() => {});
+		// Recovery: Atomically refund reserved neurons and decrement active inferences in D1
+		if (env.DB && quotaReserved) {
+			await releaseDailyAiQuotaInD1(env.DB, todayUtc, estimatedWorstCaseNeurons);
 		}
 		throw err;
 	}

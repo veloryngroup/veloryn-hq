@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { generateKeyPair, exportSPKI, SignJWT } from 'jose';
 import worker from '../dist/apps/api/src/index.js';
+import { reserveDailyAiQuotaInD1, releaseDailyAiQuotaInD1, reconcileDailyAiUsageInD1, getDailyAiQuotaFromD1 } from '../dist/apps/api/src/db.js';
+import { executeModelInference, calculateNeuronsConsumed, estimateWorstCaseNeurons, MODEL_NEURON_RATES } from '../dist/apps/api/src/models.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1781,6 +1783,122 @@ async function runTestSuite() {
 
     // Restore quota for subsequent test runs
     sqliteDb.prepare(`UPDATE daily_ai_quotas SET neurons_consumed = 0 WHERE date_utc = ?`).run(today);
+  });
+
+  // T-G3-14: Atomic concurrent quota reservations reject beyond 10,000 ceiling without double increment
+  await assertCase('T-G3-14: Atomic conditional reservation rejects when quota exceeded without partial increments', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    // Initialize quota with 9,000 neurons consumed
+    sqliteDb.prepare(`
+      INSERT INTO daily_ai_quotas (date_utc, neurons_consumed, requests_count, neuron_ceiling, active_inferences, updated_at_utc)
+      VALUES (?, 9000, 10, 10000, 0, ?)
+      ON CONFLICT(date_utc) DO UPDATE SET neurons_consumed = 9000, active_inferences = 0
+    `).run(today, new Date().toISOString());
+
+    // First reservation of 600 neurons: 9000 + 600 = 9600 <= 10000 -> succeeds
+    const res1 = await reserveDailyAiQuotaInD1(d1Adapter, today, 600);
+    if (!res1.allowed) throw new Error(`Expected first reservation of 600 to succeed, got error: ${res1.error}`);
+
+    // Check DB state after first reservation
+    const rowAfter1 = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (rowAfter1.neurons_consumed !== 9600) throw new Error(`Expected 9600 neurons consumed, got ${rowAfter1.neurons_consumed}`);
+    if (rowAfter1.active_inferences !== 1) throw new Error(`Expected 1 active inference, got ${rowAfter1.active_inferences}`);
+
+    // Second reservation of 600 neurons: 9600 + 600 = 10200 > 10000 -> must fail atomically
+    const res2 = await reserveDailyAiQuotaInD1(d1Adapter, today, 600);
+    if (res2.allowed) throw new Error(`Expected second reservation of 600 to be rejected, but it succeeded`);
+    if (!res2.error?.includes('FREE_QUOTA_EXHAUSTED')) throw new Error(`Expected FREE_QUOTA_EXHAUSTED error, got: ${res2.error}`);
+
+    // Verify DB was NOT mutated by rejected reservation
+    const rowAfter2 = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (rowAfter2.neurons_consumed !== 9600) throw new Error(`Expected neurons consumed to remain 9600, got ${rowAfter2.neurons_consumed}`);
+    if (rowAfter2.active_inferences !== 1) throw new Error(`Expected active inferences to remain 1, got ${rowAfter2.active_inferences}`);
+
+    // Cleanup: release first reservation
+    await releaseDailyAiQuotaInD1(d1Adapter, today, 600);
+    const rowClean = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (rowClean.neurons_consumed !== 9000) throw new Error(`Expected neurons refunded to 9000, got ${rowClean.neurons_consumed}`);
+    if (rowClean.active_inferences !== 0) throw new Error(`Expected active inferences reset to 0, got ${rowClean.active_inferences}`);
+  });
+
+  // T-G3-15: Concurrency ceiling (>= 3 active inferences) atomically rejects 4th simultaneous inference
+  await assertCase('T-G3-15: Concurrency ceiling (>= 3 active inferences) atomically rejects simultaneous inference', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    // Set active_inferences to 3
+    sqliteDb.prepare(`
+      INSERT INTO daily_ai_quotas (date_utc, neurons_consumed, requests_count, neuron_ceiling, active_inferences, updated_at_utc)
+      VALUES (?, 1000, 5, 10000, 3, ?)
+      ON CONFLICT(date_utc) DO UPDATE SET active_inferences = 3, neurons_consumed = 1000
+    `).run(today, new Date().toISOString());
+
+    // Attempting reservation while active_inferences = 3 must fail
+    const res = await reserveDailyAiQuotaInD1(d1Adapter, today, 100);
+    if (res.allowed) throw new Error(`Expected reservation to be rejected due to concurrency limit, but it succeeded`);
+    if (!res.error?.includes('CONCURRENCY_LIMIT_REACHED')) {
+      throw new Error(`Expected CONCURRENCY_LIMIT_REACHED error, got: ${res.error}`);
+    }
+
+    // Verify active_inferences remained 3 and neurons did not change
+    const row = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (row.active_inferences !== 3) throw new Error(`Expected active_inferences 3, got ${row.active_inferences}`);
+    if (row.neurons_consumed !== 1000) throw new Error(`Expected neurons 1000, got ${row.neurons_consumed}`);
+
+    // Reset active inferences
+    sqliteDb.prepare(`UPDATE daily_ai_quotas SET active_inferences = 0, neurons_consumed = 0 WHERE date_utc = ?`).run(today);
+  });
+
+  // T-G3-16: Failed inference recovery cleanly refunds reserved neurons and restores active_inferences to 0
+  await assertCase('T-G3-16: Failed inference recovery cleanly refunds reserved neurons and restores active_inferences', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    sqliteDb.prepare(`
+      INSERT INTO daily_ai_quotas (date_utc, neurons_consumed, requests_count, neuron_ceiling, active_inferences, updated_at_utc)
+      VALUES (?, 500, 2, 10000, 0, ?)
+      ON CONFLICT(date_utc) DO UPDATE SET neurons_consumed = 500, active_inferences = 0
+    `).run(today, new Date().toISOString());
+
+    // Pre-reserve 350 neurons
+    const reserveRes = await reserveDailyAiQuotaInD1(d1Adapter, today, 350);
+    if (!reserveRes.allowed) throw new Error(`Expected reservation to succeed`);
+
+    let dbRow = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (dbRow.neurons_consumed !== 850) throw new Error(`Expected 850 neurons consumed, got ${dbRow.neurons_consumed}`);
+    if (dbRow.active_inferences !== 1) throw new Error(`Expected 1 active inference, got ${dbRow.active_inferences}`);
+
+    // Trigger failure recovery
+    await releaseDailyAiQuotaInD1(d1Adapter, today, 350);
+
+    dbRow = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (dbRow.neurons_consumed !== 500) throw new Error(`Expected neurons refunded to 500, got ${dbRow.neurons_consumed}`);
+    if (dbRow.active_inferences !== 0) throw new Error(`Expected active inferences decremented to 0, got ${dbRow.active_inferences}`);
+  });
+
+  // T-G3-17: Staging fail-closed enforcement throws AI_PROVIDER_UNAVAILABLE when in staging and no live provider
+  await assertCase('T-G3-17: Staging fail-closed enforcement throws AI_PROVIDER_UNAVAILABLE without live AI provider', async () => {
+    let errorCaught = null;
+    try {
+      await executeModelInference(
+        {
+          ENVIRONMENT: 'staging',
+          DB: d1Adapter
+        },
+        [{ role: 'user', content: 'Test staging without AI binding' }]
+      );
+    } catch (err) {
+      errorCaught = err;
+    }
+
+    if (!errorCaught) throw new Error('Expected executeModelInference to fail closed in staging without provider, but it succeeded');
+    const errMsg = String(errorCaught?.message || errorCaught);
+    if (!errMsg.includes('AI_PROVIDER_UNAVAILABLE')) {
+      throw new Error(`Expected error to contain AI_PROVIDER_UNAVAILABLE, got: ${errMsg}`);
+    }
+
+    // Verify active_inferences is 0 (refunded and cleaned up)
+    const today = new Date().toISOString().substring(0, 10);
+    const row = sqliteDb.prepare('SELECT active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (row && row.active_inferences !== 0) {
+      throw new Error(`Expected active_inferences to be 0 after failed inference, got ${row.active_inferences}`);
+    }
   });
 
   console.log(`\n======================================================================`);

@@ -1432,15 +1432,15 @@ export async function decideApprovalInD1(
 // ----------------------------------------------------------------------------
 
 export interface AgentMemoryRecord {
-	id: string;
-	agentId: string;
-	memoryType: 'episodic' | 'semantic' | 'fact' | 'sop';
-	taskId: string | null;
-	contextTopic: string;
-	content: string;
-	confidence: number;
-	evidenceRefs: string[];
-	createdAtUtc: string;
+  id: string;
+  agentId: string;
+  memoryType: 'episodic' | 'semantic' | 'fact' | 'sop';
+  taskId: string | null;
+  contextTopic: string;
+  content: string;
+  confidence: number;
+  evidenceRefs: string[];
+  createdAtUtc: string;
 }
 
 export interface AgentMetricRecord {
@@ -1476,69 +1476,69 @@ export interface TaskDeliverableRecord {
 }
 
 export interface ModelCatalogRecord {
-	id: string;
-	providerId: string;
-	exactApiModel: string;
-	version: string;
-	modality: string[];
-	features: string[];
-	costSnapshot: Record<string, unknown>;
-	allowedForProduction: boolean;
-	lastCheckedAtUtc: string | null;
+  id: string;
+  providerId: string;
+  exactApiModel: string;
+  version: string;
+  modality: string[];
+  features: string[];
+  costSnapshot: Record<string, unknown>;
+  allowedForProduction: boolean;
+  lastCheckedAtUtc: string | null;
 }
 
 export async function getAgentMemoriesFromD1(
-	db: D1Database,
-	agentId?: string
+  db: D1Database,
+  agentId?: string
 ): Promise<AgentMemoryRecord[]> {
-	if (agentId) {
-		const query = 'SELECT id, agent_id, memory_type, task_id, context_topic, content, confidence, evidence_refs_json, created_at_utc FROM agent_memories WHERE agent_id = ? ORDER BY created_at_utc DESC LIMIT 20';
-		const rows = await db.prepare(query).bind(agentId).all<{
-			id: string;
-			agent_id: string;
-			memory_type: 'episodic' | 'semantic' | 'fact' | 'sop';
-			task_id: string | null;
-			context_topic: string;
-			content: string;
-			confidence: number;
-			evidence_refs_json: string;
-			created_at_utc: string;
-		}>();
-		return (rows.results || []).map(r => ({
-			id: r.id,
-			agentId: r.agent_id,
-			memoryType: r.memory_type,
-			taskId: r.task_id,
-			contextTopic: r.context_topic,
-			content: r.content,
-			confidence: r.confidence,
-			evidenceRefs: JSON.parse(r.evidence_refs_json || '[]'),
-			createdAtUtc: r.created_at_utc
-		}));
-	}
-	const query = 'SELECT id, agent_id, memory_type, task_id, context_topic, content, confidence, evidence_refs_json, created_at_utc FROM agent_memories ORDER BY created_at_utc DESC LIMIT 50';
-	const rows = await db.prepare(query).all<{
-		id: string;
-		agent_id: string;
-		memory_type: 'episodic' | 'semantic' | 'fact' | 'sop';
-		task_id: string | null;
-		context_topic: string;
-		content: string;
-		confidence: number;
-		evidence_refs_json: string;
-		created_at_utc: string;
-	}>();
-	return (rows.results || []).map(r => ({
-		id: r.id,
-		agentId: r.agent_id,
-		memoryType: r.memory_type,
-		taskId: r.task_id,
-		contextTopic: r.context_topic,
-		content: r.content,
-		confidence: r.confidence,
-		evidenceRefs: JSON.parse(r.evidence_refs_json || '[]'),
-		createdAtUtc: r.created_at_utc
-	}));
+  if (agentId) {
+    const query = 'SELECT id, agent_id, memory_type, task_id, context_topic, content, confidence, evidence_refs_json, created_at_utc FROM agent_memories WHERE agent_id = ? ORDER BY created_at_utc DESC LIMIT 20';
+    const rows = await db.prepare(query).bind(agentId).all<{
+      id: string;
+      agent_id: string;
+      memory_type: 'episodic' | 'semantic' | 'fact' | 'sop';
+      task_id: string | null;
+      context_topic: string;
+      content: string;
+      confidence: number;
+      evidence_refs_json: string;
+      created_at_utc: string;
+    }>();
+    return (rows.results || []).map(r => ({
+      id: r.id,
+      agentId: r.agent_id,
+      memoryType: r.memory_type,
+      taskId: r.task_id,
+      contextTopic: r.context_topic,
+      content: r.content,
+      confidence: r.confidence,
+      evidenceRefs: JSON.parse(r.evidence_refs_json || '[]'),
+      createdAtUtc: r.created_at_utc
+    }));
+  }
+  const query = 'SELECT id, agent_id, memory_type, task_id, context_topic, content, confidence, evidence_refs_json, created_at_utc FROM agent_memories ORDER BY created_at_utc DESC LIMIT 50';
+  const rows = await db.prepare(query).all<{
+    id: string;
+    agent_id: string;
+    memory_type: 'episodic' | 'semantic' | 'fact' | 'sop';
+    task_id: string | null;
+    context_topic: string;
+    content: string;
+    confidence: number;
+    evidence_refs_json: string;
+    created_at_utc: string;
+  }>();
+  return (rows.results || []).map(r => ({
+    id: r.id,
+    agentId: r.agent_id,
+    memoryType: r.memory_type,
+    taskId: r.task_id,
+    contextTopic: r.context_topic,
+    content: r.content,
+    confidence: r.confidence,
+    evidenceRefs: JSON.parse(r.evidence_refs_json || '[]'),
+    createdAtUtc: r.created_at_utc
+  }));
 }
 
 export async function getAgentMetricsFromD1(db: D1Database): Promise<AgentMetricRecord[]> {
@@ -1647,57 +1647,57 @@ export async function getTaskDeliverablesFromD1(db: D1Database, taskId?: string)
 }
 
 export async function getMeetingTranscriptsFromD1(db: D1Database, meetingId: string) {
-	const rows = await db.prepare(
-		'SELECT id, meeting_id, turn_number, agent_id, speech, structured_action_json, token_count, created_at_utc FROM meeting_transcripts WHERE meeting_id = ? ORDER BY turn_number ASC'
-	).bind(meetingId).all<{
-		id: string;
-		meeting_id: string;
-		turn_number: number;
-		agent_id: string;
-		speech: string;
-		structured_action_json: string;
-		token_count: number;
-		created_at_utc: string;
-	}>();
+  const rows = await db.prepare(
+    'SELECT id, meeting_id, turn_number, agent_id, speech, structured_action_json, token_count, created_at_utc FROM meeting_transcripts WHERE meeting_id = ? ORDER BY turn_number ASC'
+  ).bind(meetingId).all<{
+    id: string;
+    meeting_id: string;
+    turn_number: number;
+    agent_id: string;
+    speech: string;
+    structured_action_json: string;
+    token_count: number;
+    created_at_utc: string;
+  }>();
 
-	return (rows.results || []).map(r => ({
-		id: r.id,
-		meetingId: r.meeting_id,
-		turnNumber: r.turn_number,
-		agentId: r.agent_id,
-		speech: r.speech,
-		structuredAction: JSON.parse(r.structured_action_json || '{}'),
-		tokenCount: r.token_count,
-		createdAtUtc: r.created_at_utc
-	}));
+  return (rows.results || []).map(r => ({
+    id: r.id,
+    meetingId: r.meeting_id,
+    turnNumber: r.turn_number,
+    agentId: r.agent_id,
+    speech: r.speech,
+    structuredAction: JSON.parse(r.structured_action_json || '{}'),
+    tokenCount: r.token_count,
+    createdAtUtc: r.created_at_utc
+  }));
 }
 
 export async function getModelCatalogFromD1(db: D1Database): Promise<ModelCatalogRecord[]> {
-	const rows = await db.prepare(
-		'SELECT id, provider_id, exact_api_model, version, modality_json, feature_json, cost_snapshot_json, allowed_for_production, last_checked_at_utc FROM models ORDER BY id ASC'
-	).all<{
-		id: string;
-		provider_id: string;
-		exact_api_model: string;
-		version: string;
-		modality_json: string;
-		feature_json: string;
-		cost_snapshot_json: string;
-		allowed_for_production: number;
-		last_checked_at_utc: string | null;
-	}>();
+  const rows = await db.prepare(
+    'SELECT id, provider_id, exact_api_model, version, modality_json, feature_json, cost_snapshot_json, allowed_for_production, last_checked_at_utc FROM models ORDER BY id ASC'
+  ).all<{
+    id: string;
+    provider_id: string;
+    exact_api_model: string;
+    version: string;
+    modality_json: string;
+    feature_json: string;
+    cost_snapshot_json: string;
+    allowed_for_production: number;
+    last_checked_at_utc: string | null;
+  }>();
 
-	return (rows.results || []).map(r => ({
-		id: r.id,
-		providerId: r.provider_id,
-		exactApiModel: r.exact_api_model,
-		version: r.version,
-		modality: JSON.parse(r.modality_json || '[]'),
-		features: JSON.parse(r.feature_json || '[]'),
-		costSnapshot: JSON.parse(r.cost_snapshot_json || '{}'),
-		allowedForProduction: r.allowed_for_production === 1,
-		lastCheckedAtUtc: r.last_checked_at_utc
-	}));
+  return (rows.results || []).map(r => ({
+    id: r.id,
+    providerId: r.provider_id,
+    exactApiModel: r.exact_api_model,
+    version: r.version,
+    modality: JSON.parse(r.modality_json || '[]'),
+    features: JSON.parse(r.feature_json || '[]'),
+    costSnapshot: JSON.parse(r.cost_snapshot_json || '{}'),
+    allowedForProduction: r.allowed_for_production === 1,
+    lastCheckedAtUtc: r.last_checked_at_utc
+  }));
 }
 
 export interface DailyAiQuotaRecord {
@@ -1751,6 +1751,11 @@ export async function getDailyAiQuotaFromD1(db: D1Database, dateUtc?: string): P
 	};
 }
 
+/**
+ * Atomically reserves daily AI quota in D1 using a single conditional UPDATE.
+ * Eliminates separate read-then-update race conditions across concurrent requests.
+ * Enforces both the 10,000 daily neuron ceiling and the maximum 3 concurrent inferences limit.
+ */
 export async function reserveDailyAiQuotaInD1(
 	db: D1Database,
 	dateUtc: string,
@@ -1763,56 +1768,114 @@ export async function reserveDailyAiQuotaInD1(
 		 VALUES (?, 0, 0, 0, 0, 10000, 0, ?)`
 	).bind(dateUtc, now).run();
 
-	// Check ceiling and concurrency atomically
-	const row = await db.prepare(
-		'SELECT neurons_consumed, neuron_ceiling, active_inferences FROM daily_ai_quotas WHERE date_utc = ?'
-	).bind(dateUtc).first<{ neurons_consumed: number; neuron_ceiling: number; active_inferences: number }>();
+	// Atomic conditional reservation: checks ceiling and concurrency in a single atomic SQL statement
+	const updateRes = await db.prepare(
+		`UPDATE daily_ai_quotas
+		 SET active_inferences = active_inferences + 1,
+		     neurons_consumed = neurons_consumed + ?,
+		     updated_at_utc = ?
+		 WHERE date_utc = ?
+		   AND (neurons_consumed + ?) <= neuron_ceiling
+		   AND active_inferences < 3`
+	).bind(estimatedNeurons, now, dateUtc, estimatedNeurons).run();
 
-	const consumed = row?.neurons_consumed ?? 0;
-	const ceiling = row?.neuron_ceiling ?? 10000;
-	const active = row?.active_inferences ?? 0;
+	const changes = updateRes?.meta?.changes ?? (updateRes?.success ? 1 : 0);
+	if (changes === 0) {
+		// Reservation failed: inspect row atomically to determine exact failure cause
+		const row = await db.prepare(
+			'SELECT neurons_consumed, neuron_ceiling, active_inferences FROM daily_ai_quotas WHERE date_utc = ?'
+		).bind(dateUtc).first<{ neurons_consumed: number; neuron_ceiling: number; active_inferences: number }>();
 
-	if (consumed + estimatedNeurons > ceiling) {
+		const consumed = row?.neurons_consumed ?? 0;
+		const ceiling = row?.neuron_ceiling ?? 10000;
+		const active = row?.active_inferences ?? 0;
+
+		if (active >= 3) {
+			return {
+				allowed: false,
+				remainingNeurons: Math.max(0, ceiling - consumed),
+				error: 'CONCURRENCY_LIMIT_REACHED: Maximum 3 concurrent free-tier inferences allowed.'
+			};
+		}
+
 		return {
 			allowed: false,
 			remainingNeurons: Math.max(0, ceiling - consumed),
-			error: `FREE_QUOTA_EXHAUSTED: Daily free allocation of ${ceiling} Neurons exhausted (${consumed} consumed). Paid overflow strictly prohibited by RM0 invariant.`
+			error: `FREE_QUOTA_EXHAUSTED: Daily free allocation of ${ceiling} Neurons exhausted (${consumed} consumed). Reserving ${estimatedNeurons} Neurons would exceed ceiling. Paid overflow strictly prohibited by RM0 invariant.`
 		};
 	}
 
-	if (active >= 3) {
-		return {
-			allowed: false,
-			remainingNeurons: Math.max(0, ceiling - consumed),
-			error: 'CONCURRENCY_LIMIT_REACHED: Maximum 3 concurrent free-tier inferences allowed.'
-		};
-	}
+	// Succeeded: fetch updated remaining
+	const afterRow = await db.prepare(
+		'SELECT neurons_consumed, neuron_ceiling FROM daily_ai_quotas WHERE date_utc = ?'
+	).bind(dateUtc).first<{ neurons_consumed: number; neuron_ceiling: number }>();
 
-	// Increment active inferences
-	await db.prepare(
-		'UPDATE daily_ai_quotas SET active_inferences = active_inferences + 1, updated_at_utc = ? WHERE date_utc = ?'
-	).bind(now, dateUtc).run();
+	const currentConsumed = afterRow?.neurons_consumed ?? 0;
+	const currentCeiling = afterRow?.neuron_ceiling ?? 10000;
 
 	return {
 		allowed: true,
-		remainingNeurons: Math.max(0, ceiling - consumed - estimatedNeurons)
+		remainingNeurons: Math.max(0, currentCeiling - currentConsumed)
 	};
 }
 
+/**
+ * Recovers quota when an inference request fails, errors out, or is aborted.
+ * Atomically decrements active_inferences and refunds the pre-reserved neurons.
+ */
+export async function releaseDailyAiQuotaInD1(
+	db: D1Database,
+	dateUtc: string,
+	reservedNeurons: number
+): Promise<void> {
+	const now = new Date().toISOString();
+	await db.prepare(
+		`UPDATE daily_ai_quotas
+		 SET active_inferences = MAX(0, active_inferences - 1),
+		     neurons_consumed = MAX(0, neurons_consumed - ?),
+		     updated_at_utc = ?
+		 WHERE date_utc = ?`
+	).bind(reservedNeurons, now, dateUtc).run().catch(() => {});
+}
+
+/**
+ * Reconciles pre-reserved quota with actual measured/calculated consumption upon successful inference.
+ * Reconciles neurons_consumed = neurons_consumed - reservedNeurons + actualNeurons,
+ * records tokens and request count, and decrements active_inferences.
+ */
+export async function reconcileDailyAiUsageInD1(
+	db: D1Database,
+	dateUtc: string,
+	reservedNeurons: number,
+	actualUsage: { neuronsConsumed: number; promptTokens: number; completionTokens: number }
+): Promise<void> {
+	const now = new Date().toISOString();
+	await db.prepare(
+		`UPDATE daily_ai_quotas
+		 SET active_inferences = MAX(0, active_inferences - 1),
+		     neurons_consumed = MAX(0, neurons_consumed - ? + ?),
+		     requests_count = requests_count + 1,
+		     prompt_tokens = prompt_tokens + ?,
+		     completion_tokens = completion_tokens + ?,
+		     updated_at_utc = ?
+		 WHERE date_utc = ?`
+	).bind(
+		reservedNeurons,
+		actualUsage.neuronsConsumed,
+		actualUsage.promptTokens,
+		actualUsage.completionTokens,
+		now,
+		dateUtc
+	).run();
+}
+
+/**
+ * Backwards-compatible legacy helper recording usage directly.
+ */
 export async function recordDailyAiUsageInD1(
 	db: D1Database,
 	dateUtc: string,
 	usage: { neuronsConsumed: number; promptTokens: number; completionTokens: number }
 ): Promise<void> {
-	const now = new Date().toISOString();
-	await db.prepare(
-		`UPDATE daily_ai_quotas 
-		 SET neurons_consumed = neurons_consumed + ?,
-		     requests_count = requests_count + 1,
-		     prompt_tokens = prompt_tokens + ?,
-		     completion_tokens = completion_tokens + ?,
-		     active_inferences = MAX(0, active_inferences - 1),
-		     updated_at_utc = ?
-		 WHERE date_utc = ?`
-	).bind(usage.neuronsConsumed, usage.promptTokens, usage.completionTokens, now, dateUtc).run();
+	return reconcileDailyAiUsageInD1(db, dateUtc, 0, usage);
 }
