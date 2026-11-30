@@ -376,55 +376,11 @@ export async function reserveBudgetInD1(
 	const digestPayload = `${eventId}|finance.allowance.reserved|${now}|${params.actorId}|${previousDigest}|${payloadString}`;
 	const eventDigest = await computeSha256(digestPayload);
 
-	// Statement 1: Conditional atomic allowance update with independent RM200 ceiling enforcement
-	// and inclusion of outstanding reservations from all allowances until reconciled
-	const stmtUpdate = db
-		.prepare(
-			`UPDATE allowances
-     SET reserved_myr_sen = reserved_myr_sen + ?,
-         call_count = call_count + 1
-     WHERE id = ?
-       AND business_unit_id = ?
-       AND status = 'active'
-       AND ? >= period_start_utc
-       AND ? <= period_end_utc
-       AND (per_call_ceiling_myr_sen = 0 OR ? <= per_call_ceiling_myr_sen)
-       AND (call_limit = 0 OR call_count < call_limit)
-       AND (reserved_myr_sen + actual_myr_sen + ?) <= total_ceiling_myr_sen
-       AND EXISTS (
-         SELECT 1 FROM approvals ap
-         WHERE ap.id = allowances.approval_id
-           AND ap.status = 'approved'
-           AND (ap.expires_at_utc IS NULL OR ap.expires_at_utc >= ?)
-       )
-       AND ? <= (
-         MIN(20000, (SELECT COALESCE(SUM(amount_myr_sen), 0) FROM founder_capital))
-         - (SELECT COALESCE(SUM(reserved_myr_sen), 0) FROM allowances)
-         - (SELECT COALESCE(SUM(amount_myr_sen), 0) FROM ledger WHERE event_type = 'expense')
-       )`,
-		)
-		.bind(
-			worstCaseCostSen,
-			params.allowanceId,
-			params.businessUnitId,
-			now,
-			now,
-			worstCaseCostSen,
-			worstCaseCostSen,
-			now,
-			worstCaseCostSen,
-		);
-
-	// Statement 2: Spend reservation record (UNIQUE constraint on idempotency_key prevents concurrent duplicates)
+	// Statement 1: Spend reservation record (Protected by trg_spend_reservations_validate and trg_spend_reservations_after_insert)
 	const stmtRes = db
 		.prepare(
 			`INSERT INTO spend_reservations (id, idempotency_key, business_unit_id, allowance_id, raw_cost_myr_sen, buffered_cost_myr_sen, fx_rate_applied, status, actor_id, created_at_utc)
-     SELECT ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?
-     WHERE EXISTS (
-       SELECT 1 FROM allowances
-       WHERE id = ? AND business_unit_id = ? AND status = 'active'
-         AND (reserved_myr_sen + actual_myr_sen) <= total_ceiling_myr_sen
-     )`,
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`,
 		)
 		.bind(
 			reservationId,
@@ -436,15 +392,13 @@ export async function reserveBudgetInD1(
 			multiplier.toString(),
 			params.actorId,
 			now,
-			params.allowanceId,
-			params.businessUnitId,
 		);
 
-	// Statement 3: Transactional ledger entry
+	// Statement 2: Transactional ledger entry
 	const stmtLedger = db
 		.prepare(
 			`INSERT INTO ledger (id, business_unit_id, event_type, amount_myr_sen, currency, authorization_id, external_receipt_ref, created_at_utc)
-     VALUES (?, ?, 'reservation', ?, 'MYR', ?, ?, ?)`,
+			 VALUES (?, ?, 'reservation', ?, 'MYR', ?, ?, ?)`,
 		)
 		.bind(
 			ledgerId,
@@ -455,11 +409,11 @@ export async function reserveBudgetInD1(
 			now,
 		);
 
-	// Statement 4: Transactional audit event log entry
+	// Statement 3: Transactional audit event log entry
 	const stmtAudit = db
 		.prepare(
 			`INSERT INTO event_log (id, event_type, occurred_at_utc, actor_type, actor_id, business_unit_id, task_id, job_id, correlation_id, causation_id, payload_redacted_json, approval_id, outcome, reserved_cost_myr_sen, actual_cost_myr_sen, previous_digest, event_digest)
-     VALUES (?, 'finance.allowance.reserved', ?, 'founder', ?, ?, NULL, NULL, ?, NULL, ?, ?, 'success', ?, 0, ?, ?)`,
+			 VALUES (?, 'finance.allowance.reserved', ?, 'founder', ?, ?, NULL, NULL, ?, NULL, ?, ?, 'success', ?, 0, ?, ?)`,
 		)
 		.bind(
 			eventId,
@@ -474,43 +428,41 @@ export async function reserveBudgetInD1(
 			eventDigest,
 		);
 
-	// Step 1: Execute conditional allowance update first.
-	// If criteria fail (e.g. ceiling exceeded), changes === 0 and the operation aborts immediately.
-	// This guarantees that rejected reservations CANNOT create reservation, ledger, or audit rows.
-	const updateRes = await stmtUpdate.run();
-	const updateChanges =
-		updateRes?.meta?.changes ?? (updateRes?.success ? 1 : 0);
-	if (updateChanges === 0) {
-		return { success: false, error: "EXCEEDS_GLOBAL_CAPITAL_CEILING" };
-	}
-
-	// Step 2: Persist spend reservation, ledger, and tamper-evident audit log transactionally.
+	// Execute spend reservation, ledger, and tamper-evident audit log in a SINGLE atomic database transaction.
+	// Consistency across allowance balances, reservations, ledger entries, and audit events is enforced
+	// directly by database triggers (trg_spend_reservations_validate and trg_spend_reservations_after_insert).
+	// If any statement, trigger, or constraint fails, the database engine rolls back the entire batch atomically.
+	// No partial mutations can survive, and no application-level compensating rollbacks are required.
 	try {
 		await db.batch([stmtRes, stmtLedger, stmtAudit]);
-	} catch (err) {
-		// Roll back the allowance reserved balance on any batch insertion failure
-		try {
-			await db
-				.prepare(
-					`UPDATE allowances
-					 SET reserved_myr_sen = reserved_myr_sen - ?,
-					     call_count = call_count - 1
-					 WHERE id = ?`,
-				)
-				.bind(worstCaseCostSen, params.allowanceId)
-				.run();
-		} catch (revertErr) {
-			console.error("[CRITICAL_ALLOWANCE_ROLLBACK_FAILED]", revertErr);
+	} catch (err: unknown) {
+		const errStr = err instanceof Error ? err.message : String(err);
+
+		// Handle database-level trigger constraint rejections
+		if (
+			errStr.includes("EXCEEDS_GLOBAL_CAPITAL_CEILING") ||
+			errStr.includes("ALLOWANCE_CEILING_EXCEEDED") ||
+			errStr.includes("PER_CALL_CEILING_EXCEEDED") ||
+			errStr.includes("ALLOWANCE_NOT_FOUND_OR_INACTIVE") ||
+			errStr.includes("ALLOWANCE_CALL_LIMIT_EXCEEDED") ||
+			errStr.includes("APPROVAL_INVALID_OR_EXPIRED")
+		) {
+			const matchedCode =
+				errStr.includes("EXCEEDS_GLOBAL_CAPITAL_CEILING") ? "EXCEEDS_GLOBAL_CAPITAL_CEILING" :
+				errStr.includes("ALLOWANCE_CEILING_EXCEEDED") ? "ALLOWANCE_CEILING_EXCEEDED" :
+				errStr.includes("PER_CALL_CEILING_EXCEEDED") ? "PER_CALL_LIMIT_EXCEEDED" :
+				errStr.includes("ALLOWANCE_NOT_FOUND_OR_INACTIVE") ? "ALLOWANCE_NOT_FOUND_OR_INACTIVE" :
+				errStr.includes("ALLOWANCE_CALL_LIMIT_EXCEEDED") ? "CALL_LIMIT_EXCEEDED" :
+				"APPROVAL_INVALID_OR_EXPIRED";
+			return { success: false, error: matchedCode };
 		}
 
-		const errStr = String(err);
+		// Handle concurrent duplicate idempotency key race condition
 		if (
 			errStr.includes("idempotency_key") ||
-			errStr.includes(
-				"UNIQUE constraint failed: spend_reservations.idempotency_key",
-			)
+			errStr.includes("UNIQUE constraint failed: spend_reservations.idempotency_key")
 		) {
-			const existing = await db
+			const raced = await db
 				.prepare(
 					"SELECT id, business_unit_id, allowance_id, raw_cost_myr_sen, buffered_cost_myr_sen FROM spend_reservations WHERE idempotency_key = ?",
 				)
@@ -522,11 +474,11 @@ export async function reserveBudgetInD1(
 					raw_cost_myr_sen: number;
 					buffered_cost_myr_sen: number;
 				}>();
-			if (existing) {
+			if (raced) {
 				if (
-					existing.business_unit_id !== params.businessUnitId ||
-					existing.allowance_id !== params.allowanceId ||
-					existing.raw_cost_myr_sen !== rawCost
+					raced.business_unit_id !== params.businessUnitId ||
+					raced.allowance_id !== params.allowanceId ||
+					raced.raw_cost_myr_sen !== rawCost
 				) {
 					return {
 						success: false,
@@ -535,20 +487,22 @@ export async function reserveBudgetInD1(
 				}
 				return {
 					success: true,
-					reservationId: existing.id,
-					reservedAmountSen: existing.buffered_cost_myr_sen,
-					bufferedCostMyrSen: existing.buffered_cost_myr_sen,
+					reservationId: raced.id,
+					reservedAmountSen: raced.buffered_cost_myr_sen,
+					bufferedCostMyrSen: raced.buffered_cost_myr_sen,
 					isIdempotentReplay: true,
 				};
 			}
 		}
+
+		// If cryptographic event digest chain collided under concurrency, retry once with fresh parent digest
 		if (
 			errStr.includes("previous_digest") ||
 			errStr.includes("idx_event_log_prev_digest")
 		) {
-			// Retry once if concurrent events collided on the same parent hash
 			return await reserveBudgetInD1(db, params);
 		}
+
 		throw err;
 	}
 

@@ -92,7 +92,7 @@ const AUDIENCE = 'aud-veloryn-hq-access-2026';
 const TEAM_DOMAIN = 'veloryn.cloudflareaccess.com';
 const ISSUER = `https://${TEAM_DOMAIN}`;
 const FOUNDER_EMAIL = 'veloryngroup@gmail.com';
-const FOUNDER_SUB = '1018500179469';
+const FOUNDER_SUB = '116134220914639576427';
 const ALLOWED_ORIGINS = 'https://staging.veloryn.pages.dev,https://veloryn.pages.dev';
 
 // Configurable environment passed into Worker
@@ -1119,6 +1119,61 @@ async function runTestSuite() {
     }
     if (alwBefore.reserved_myr_sen !== alwAfter.reserved_myr_sen || alwBefore.call_count !== alwAfter.call_count) {
       throw new Error(`allowances mutated on rejected request!`);
+    }
+
+    // Fifth: verify injected database failure during batch transaction leaves ALL tables completely unchanged
+    const countResBeforeInject = sqliteDb.prepare('SELECT COUNT(*) as c FROM spend_reservations').get().c;
+    const countLedgerBeforeInject = sqliteDb.prepare('SELECT COUNT(*) as c FROM ledger').get().c;
+    const countAuditBeforeInject = sqliteDb.prepare('SELECT COUNT(*) as c FROM event_log').get().c;
+    const alwBeforeInject = sqliteDb.prepare('SELECT reserved_myr_sen, call_count FROM allowances WHERE id = ?').get('ALW-P1-002');
+
+    const originalBatch = currentEnv.DB.batch;
+    currentEnv.DB.batch = async (statements) => {
+      sqliteDb.exec('BEGIN TRANSACTION');
+      try {
+        await statements[0].run();
+        throw new Error('INJECTED_DATABASE_TRANSACTION_FAILURE');
+      } catch (err) {
+        sqliteDb.exec('ROLLBACK');
+        throw err;
+      }
+    };
+
+    try {
+      const injectRes = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${validFounderToken}`
+        },
+        body: JSON.stringify({
+          businessUnitId: 'MAYURIX',
+          allowanceId: 'ALW-P1-002',
+          estimatedCostMyrSen: 100,
+          idempotencyKey: `INJECT-FAIL-${Date.now()}`
+        })
+      });
+      if (injectRes.status !== 500) throw new Error(`Expected 500 on injected batch failure, got ${injectRes.status}`);
+    } finally {
+      currentEnv.DB.batch = originalBatch;
+    }
+
+    const countResAfterInject = sqliteDb.prepare('SELECT COUNT(*) as c FROM spend_reservations').get().c;
+    const countLedgerAfterInject = sqliteDb.prepare('SELECT COUNT(*) as c FROM ledger').get().c;
+    const countAuditAfterInject = sqliteDb.prepare('SELECT COUNT(*) as c FROM event_log').get().c;
+    const alwAfterInject = sqliteDb.prepare('SELECT reserved_myr_sen, call_count FROM allowances WHERE id = ?').get('ALW-P1-002');
+
+    if (countResBeforeInject !== countResAfterInject) {
+      throw new Error(`spend_reservations mutated on injected failure! Before: ${countResBeforeInject}, After: ${countResAfterInject}`);
+    }
+    if (countLedgerBeforeInject !== countLedgerAfterInject) {
+      throw new Error(`ledger mutated on injected failure! Before: ${countLedgerBeforeInject}, After: ${countLedgerAfterInject}`);
+    }
+    if (countAuditBeforeInject !== countAuditAfterInject) {
+      throw new Error(`event_log mutated on injected failure! Before: ${countAuditBeforeInject}, After: ${countAuditAfterInject}`);
+    }
+    if (alwBeforeInject.reserved_myr_sen !== alwAfterInject.reserved_myr_sen || alwBeforeInject.call_count !== alwAfterInject.call_count) {
+      throw new Error(`allowances mutated on injected failure! Trigger update was not rolled back!`);
     }
   });
 

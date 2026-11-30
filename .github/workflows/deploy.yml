@@ -61,6 +61,22 @@ jobs:
           accountId: '712ecdec2135e14c0b11140a4c82e6bf'
           command: d1 migrations apply veloryn-staging-d1 --remote
 
+      - name: Ensure Worker SESSION_SECRET Exists
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: '712ecdec2135e14c0b11140a4c82e6bf'
+        run: |
+          echo "Verifying SESSION_SECRET provisioning on Cloudflare Worker (veloryn-api)..."
+          SECRETS_LIST=$(npx wrangler secret list --name veloryn-api || echo "[]")
+          if echo "$SECRETS_LIST" | grep -q '"name": "SESSION_SECRET"'; then
+            echo "CONFIRMED: SESSION_SECRET is already provisioned on Worker."
+          else
+            echo "Provisioning cryptographically random 256-bit SESSION_SECRET..."
+            SEC_VAL=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")
+            echo "$SEC_VAL" | npx wrangler secret put SESSION_SECRET --name veloryn-api
+            echo "CONFIRMED: SESSION_SECRET provisioned successfully."
+          fi
+
       - name: Deploy Worker API Gateway
         uses: cloudflare/wrangler-action@v3
         with:
