@@ -33,6 +33,7 @@ import {
 	getAgentsFromD1,
 	getApprovalsFromD1,
 	getBusinessUnitsFromD1,
+	getDailyAiQuotaFromD1,
 	getEmergencyControlsFromD1,
 	getEventLogFromD1,
 	getFinancialSummaryFromD1,
@@ -49,8 +50,10 @@ import {
 	verifyAndConsumeNonceInD1,
 	verifyEventChainInD1,
 } from "./db.js";
-import { executeAgentTask } from "./workforce.js";
+import { executeAgentTask, WORKFORCE_ROSTER, UNIVERSAL_SYSTEM_POLICY } from "./workforce.js";
 import { executeCollaborativeMeeting } from "./meetings.js";
+import { executeModelInference } from "./models.js";
+import type { WorkerAiBinding } from "./models.js";
 import { validateAgentInput } from "./security.js";
 
 const finance = new FinanceManager();
@@ -851,6 +854,20 @@ export default {
 			return new Response(JSON.stringify({ deliverables: [], count: 0 }), { headers });
 		}
 
+		// 6f-4b. Daily AI Quota & Free Neurons Telemetry
+		if (path === "/api/v1/workforce/quotas" && method === "GET") {
+			if (env.DB) {
+				try {
+					const quotas = await getDailyAiQuotaFromD1(env.DB as D1Database);
+					return new Response(JSON.stringify({ quotas }), { headers });
+				} catch (err) {
+					console.error("[D1_QUOTAS_ERROR]", err);
+					return new Response(JSON.stringify({ error: "DATABASE_QUERY_FAILED" }), { status: 500, headers });
+				}
+			}
+			return new Response(JSON.stringify({ quotas: { dateUtc: "today", neuronsConsumed: 0, neuronCeiling: 10000, activeInferences: 0 } }), { headers });
+		}
+
 		// 6f-5. Autonomous Task Execution Engine
 		if (path.startsWith("/api/v1/workforce/tasks/") && path.endsWith("/execute") && method === "POST") {
 			const parts = path.split("/");
@@ -862,7 +879,8 @@ export default {
 						env.DB as D1Database,
 						taskId,
 						auth.actorId || "founder",
-						body?.instruction ? String(body.instruction) : undefined
+						body?.instruction ? String(body.instruction) : undefined,
+						env as unknown as { AI?: WorkerAiBinding; [key: string]: unknown }
 					);
 					if (!result.success) {
 						return new Response(JSON.stringify(result), { status: 400, headers });
@@ -887,13 +905,17 @@ export default {
 			}
 			if (env.DB) {
 				try {
-					const result = await executeCollaborativeMeeting(env.DB as D1Database, {
-						meetingId: body.meetingId ? String(body.meetingId) : undefined,
-						title: String(body.title),
-						businessUnitId: body.businessUnitId as "HQ" | "MAYURIX" | "SKANDORA",
-						agenda: body.agenda as string[],
-						participants: Array.isArray(body.participants) ? (body.participants as string[]) : undefined
-					});
+					const result = await executeCollaborativeMeeting(
+						env.DB as D1Database,
+						{
+							meetingId: body.meetingId ? String(body.meetingId) : undefined,
+							title: String(body.title),
+							businessUnitId: body.businessUnitId as "HQ" | "MAYURIX" | "SKANDORA",
+							agenda: body.agenda as string[],
+							participants: Array.isArray(body.participants) ? (body.participants as string[]) : undefined
+						},
+						env as unknown as { AI?: WorkerAiBinding; [key: string]: unknown }
+					);
 					return new Response(JSON.stringify(result), { status: 200, headers });
 				} catch (err) {
 					console.error("[MEETING_RUN_ERROR]", err);
@@ -922,7 +944,7 @@ export default {
 			return new Response(JSON.stringify({ transcript: [], count: 0 }), { headers });
 		}
 
-		// 6f-8. Inter-Agent Chat with Security Filtering
+		// 6f-8. Inter-Agent Chat with Security Filtering & Genuine Reasoning
 		if (path === "/api/v1/workforce/chat" && method === "POST") {
 			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
 			if (!body?.message || !body?.agentId) {
@@ -939,13 +961,33 @@ export default {
 					{ status: 400, headers }
 				);
 			}
+			const agentId = String(body.agentId);
+			const agent = WORKFORCE_ROSTER[agentId];
+			let replyText = `Acknowledged by ${agentId}. Guidelines verified under universal system policy.`;
+			if (agent) {
+				try {
+					const chatInf = await executeModelInference(
+						env as unknown as { AI?: WorkerAiBinding; [key: string]: unknown },
+						[
+							{ role: "system", content: `${UNIVERSAL_SYSTEM_POLICY}\nYou are ${agent.roleName} (${agent.id}). Respond concisely and professionally in persona to an internal staff inquiry.` },
+							{ role: "user", content: securityCheck.sanitizedText }
+						],
+						{ maxTokens: 256, temperature: 0.3 }
+					);
+					if (chatInf?.text) {
+						replyText = chatInf.text.trim();
+					}
+				} catch {
+					// Fallback to standard policy acknowledgment if offline
+				}
+			}
 			return new Response(
 				JSON.stringify({
 					success: true,
 					sender: auth.actorId || "founder",
 					agentId: body.agentId,
 					sanitizedMessage: securityCheck.sanitizedText,
-					reply: `Acknowledged by ${body.agentId}. Task guidelines verified under universal system policy.`
+					reply: replyText
 				}),
 				{ headers }
 			);

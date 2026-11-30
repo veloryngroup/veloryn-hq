@@ -98,7 +98,7 @@ const ALLOWED_ORIGINS = 'https://staging.veloryn.pages.dev,https://veloryn.pages
 // Configurable environment passed into Worker
 let currentEnv = {
   ENVIRONMENT: 'local_test',
-  STAGE: 'G2',
+  STAGE: 'G3',
   GOOGLE_CLIENT_ID: 'test-google-client-id.apps.googleusercontent.com',
   CLOUDFLARE_ACCESS_AUD: AUDIENCE,
   CLOUDFLARE_ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
@@ -1603,6 +1603,184 @@ async function runTestSuite() {
       })
     });
     if (resMalicious.status !== 400) throw new Error(`Expected 400 on malicious chat, got ${resMalicious.status}`);
+  });
+
+  // T-G3-10: Distinct Task Execution (Skandora Affiliate Product Dossier)
+  await assertCase('T-G3-10: Distinct task instruction produces differentiated product dossier deliverable', async () => {
+    const createRes = await fetch(`${BASE_URL}/api/v1/tasks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        title: 'Commercial Product Dossier: Premium Titanium Cookware Set',
+        priority: 1,
+        ownerAgentId: 'AG-AFF-001'
+      })
+    });
+    const taskData = await createRes.json();
+    const taskId = taskData.task?.id || taskData.taskId;
+
+    const execRes = await fetch(`${BASE_URL}/api/v1/workforce/tasks/${taskId}/execute`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        instruction: 'Evaluate commission rates, 30-day cookie window, statutory FTC disclosures, and merchant fulfillment track record under RM0 outlay.'
+      })
+    });
+
+    if (execRes.status !== 200) {
+      const errText = await execRes.text();
+      throw new Error(`Expected 200 on task execution, got ${execRes.status}: ${errText}`);
+    }
+    const result = await execRes.json();
+    if (!result.success) throw new Error(`Task execution failed: ${result.error}`);
+    if (result.deliverableType !== 'product_dossier') {
+      throw new Error(`Expected deliverableType 'product_dossier', got ${result.deliverableType}`);
+    }
+    if (!result.sha256Digest || result.sha256Digest.length !== 64) {
+      throw new Error(`Invalid SHA-256 digest: ${result.sha256Digest}`);
+    }
+    if (result.costMyrSen !== 0) throw new Error(`Expected RM0 cost, got ${result.costMyrSen}`);
+
+    const dlv = sqliteDb.prepare('SELECT d.id, d.agent_id, d.deliverable_type, t.business_unit_id FROM task_deliverables d JOIN tasks t ON t.id = d.task_id WHERE d.id = ?').get(result.deliverableId);
+    if (!dlv || dlv.business_unit_id !== 'SKANDORA' || dlv.deliverable_type !== 'product_dossier' || dlv.agent_id !== 'AG-AFF-001') {
+      throw new Error(`Deliverable record mismatch in D1: ${JSON.stringify(dlv)}`);
+    }
+  });
+
+  // T-G3-11: Second Distinct Collaborative Meeting (Skandora Commercial Selection)
+  const skandoraMeetingId = `MTG-SKAN-${Date.now()}`;
+  await assertCase('T-G3-11: Distinct collaborative meeting executes dynamic discussion and delegates actions', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/workforce/meetings/run`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        meetingId: skandoraMeetingId,
+        title: 'Skandora Commercial Curation & Merchant Vetting Session',
+        businessUnitId: 'SKANDORA',
+        agenda: ['Top 5 High-Ticket Cookware Products', 'Affiliate Network Commission Structures', 'Compliance & Statutory Disclosures', 'Q1 Launch Timeline'],
+        participants: ['AG-COO-001', 'AG-STRAT-001', 'AG-AFF-001', 'AG-BD-001', 'AG-FIN-001', 'AG-QA-001']
+      })
+    });
+
+    if (res.status !== 200) {
+      const errText = await res.text();
+      throw new Error(`Expected 200 on meeting execution, got ${res.status}: ${errText}`);
+    }
+    const data = await res.json();
+    if (!data.success || data.totalTurns > 8) throw new Error(`Expected <= 8 turns, got ${data.totalTurns}`);
+    if (!data.actionItems || data.actionItems.length === 0) throw new Error('Expected synthesized action items');
+    if (data.costMyrSen !== 0) throw new Error(`Expected RM0 cost, got ${data.costMyrSen}`);
+
+    const mtg = sqliteDb.prepare('SELECT status, minutes_r2_key FROM meetings WHERE id = ?').get(skandoraMeetingId);
+    if (mtg.status !== 'completed' || !mtg.minutes_r2_key) {
+      throw new Error(`Meeting in DB not completed or missing minutes: ${JSON.stringify(mtg)}`);
+    }
+  });
+
+  // T-G3-12: Business-Unit Isolation Boundary Enforcement
+  await assertCase('T-G3-12: Cross-business-unit agent execution is blocked with BUSINESS_UNIT_ISOLATION_VIOLATION', async () => {
+    const createRes = await fetch(`${BASE_URL}/api/v1/tasks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        title: 'Cross Unit Breach Attempt',
+        priority: 2,
+        ownerAgentId: 'AG-CREAT-001'
+      })
+    });
+    const taskData = await createRes.json();
+    const taskId = taskData.task?.id || taskData.taskId;
+
+    const execRes = await fetch(`${BASE_URL}/api/v1/workforce/tasks/${taskId}/execute`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        instruction: 'Attempt to execute Skandora affiliate analysis using Mayurix creative director.'
+      })
+    });
+
+    if (execRes.status !== 400) throw new Error(`Expected 400 on business unit isolation breach, got ${execRes.status}`);
+    const data = await execRes.json();
+    if (!data.error.includes('BUSINESS_UNIT_ISOLATION_VIOLATION')) {
+      throw new Error(`Expected BUSINESS_UNIT_ISOLATION_VIOLATION, got ${data.error}`);
+    }
+
+    const taskRecord = sqliteDb.prepare('SELECT status FROM tasks WHERE id = ?').get(taskId);
+    if (taskRecord.status !== 'failed') throw new Error(`Expected task status failed in DB, got ${taskRecord.status}`);
+  });
+
+  // T-G3-13: Free-Tier Daily AI Quota Telemetry & Fail-Closed Exhaustion
+  await assertCase('T-G3-13: Free-tier AI daily quota telemetry reports 10,000 ceiling and fails closed when exhausted', async () => {
+    const quotaRes = await fetch(`${BASE_URL}/api/v1/workforce/quotas`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (quotaRes.status !== 200) throw new Error(`Expected 200 on quotas, got ${quotaRes.status}`);
+    const quotaData = await quotaRes.json();
+    if (quotaData.quotas.neuronCeiling !== 10000) {
+      throw new Error(`Expected neuronCeiling 10000, got ${quotaData.quotas.neuronCeiling}`);
+    }
+
+    // Simulate quota exhaustion by setting neurons_consumed to ceiling
+    const today = new Date().toISOString().substring(0, 10);
+    sqliteDb.prepare(`
+      INSERT INTO daily_ai_quotas (date_utc, neurons_consumed, requests_count, neuron_ceiling, active_inferences, updated_at_utc)
+      VALUES (?, 10000, 50, 10000, 0, ?)
+      ON CONFLICT(date_utc) DO UPDATE SET neurons_consumed = 10000
+    `).run(today, new Date().toISOString());
+
+    // Create a new task and attempt execution
+    const createRes = await fetch(`${BASE_URL}/api/v1/tasks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        businessUnitId: 'HQ',
+        title: 'Quota Exhaustion Probe',
+        priority: 1,
+        ownerAgentId: 'AG-COO-001'
+      })
+    });
+    const taskData = await createRes.json();
+    const taskId = taskData.task?.id || taskData.taskId;
+
+    const execRes = await fetch(`${BASE_URL}/api/v1/workforce/tasks/${taskId}/execute`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({ instruction: 'Test execution when quota is exhausted.' })
+    });
+
+    if (execRes.status !== 500 && execRes.status !== 400 && execRes.status !== 429) {
+      throw new Error(`Expected failure status when quota exhausted, got ${execRes.status}`);
+    }
+    const execData = await execRes.json();
+    if (!JSON.stringify(execData).includes('FREE_QUOTA_EXHAUSTED')) {
+      throw new Error(`Expected FREE_QUOTA_EXHAUSTED error, got ${JSON.stringify(execData)}`);
+    }
+
+    // Restore quota for subsequent test runs
+    sqliteDb.prepare(`UPDATE daily_ai_quotas SET neurons_consumed = 0 WHERE date_utc = ?`).run(today);
   });
 
   console.log(`\n======================================================================`);

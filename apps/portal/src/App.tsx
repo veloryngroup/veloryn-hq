@@ -2,29 +2,24 @@ import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 // Live Worker API Base URL
-const API_BASE = "https://veloryn-api.veloryn-hq.workers.dev";
+const API_BASE = 'https://veloryn-api.veloryn-hq.workers.dev';
 
 interface FinancialSummary {
-	totalCapitalMyrSen: number;
-	spentMyrSen: number;
-	reservedMyrSen: number;
-	availableCashMyrSen: number;
-	formatted: {
-		total: string;
-		spent: string;
-		reserved: string;
-		available: string;
-	};
-	storageMode: string;
+  totalCapitalMyrSen: number;
+  spentMyrSen: number;
+  reservedMyrSen: number;
+  availableCashMyrSen: number;
+  formatted: { total: string; spent: string; reserved: string; available: string };
+  storageMode: string;
 }
 
 interface Agent {
-	id: string;
-	department: string;
-	roleName: string;
-	reportsTo: string | null;
-	promptVersion: string;
-	lifecycle: "active" | "paused" | "retired";
+  id: string;
+  department: string;
+  roleName: string;
+  reportsTo: string | null;
+  promptVersion: string;
+  lifecycle: 'active' | 'paused' | 'retired';
 }
 
 interface AgentMetric {
@@ -65,29 +60,22 @@ interface TaskDeliverable {
 }
 
 interface Task {
-	id: string;
-	businessUnitId: "HQ" | "MAYURIX" | "SKANDORA";
-	ownerAgentId: string | null;
-	title: string;
-	priority: number;
-	status:
-		| "draft"
-		| "queued"
-		| "running"
-		| "awaiting_review"
-		| "blocked"
-		| "failed"
-		| "done";
-	dependenciesJson: string[];
+  id: string;
+  businessUnitId: 'HQ' | 'MAYURIX' | 'SKANDORA';
+  ownerAgentId: string | null;
+  title: string;
+  priority: number;
+  status: 'draft' | 'queued' | 'running' | 'awaiting_review' | 'blocked' | 'failed' | 'done';
+  dependenciesJson: string[];
 }
 
 interface Meeting {
-	id: string;
-	title: string;
-	businessUnitId: "HQ" | "MAYURIX" | "SKANDORA";
-	participantsJson: string[];
-	agendaJson: string[];
-	status: "scheduled" | "running" | "completed";
+  id: string;
+  title: string;
+  businessUnitId: 'HQ' | 'MAYURIX' | 'SKANDORA';
+  participantsJson: string[];
+  agendaJson: string[];
+  status: 'scheduled' | 'running' | 'completed';
 	startedAtUtc?: string | null;
 	completedAtUtc?: string | null;
 }
@@ -113,35 +101,29 @@ interface ModelCatalogItem {
 }
 
 interface Approval {
-	id: string;
-	kind: string;
-	businessUnitId: string | null;
-	subjectId: string;
-	subjectDigest: string;
-	status:
-		| "pending"
-		| "approved"
-		| "rejected"
-		| "deferred"
-		| "revoked"
-		| "expired";
+  id: string;
+  kind: string;
+  businessUnitId: string | null;
+  subjectId: string;
+  subjectDigest: string;
+  status: 'pending' | 'approved' | 'rejected' | 'deferred' | 'revoked' | 'expired';
 }
 
 interface AuditEvent {
-	id: string;
-	eventType: string;
-	occurredAtUtc: string;
-	actorId: string;
-	businessUnitId: string | null;
-	eventDigest: string;
-	previousDigest: string | null;
-	isMock?: boolean;
+  id: string;
+  eventType: string;
+  occurredAtUtc: string;
+  actorId: string;
+  businessUnitId: string | null;
+  eventDigest: string;
+  previousDigest: string | null;
+  isMock?: boolean;
 }
 
 interface EmergencyState {
-	killSwitchActive: boolean;
-	pausePaidActive: boolean;
-	pausePublishingActive: boolean;
+  killSwitchActive: boolean;
+  pausePaidActive: boolean;
+  pausePublishingActive: boolean;
 }
 
 export const App: React.FC = () => {
@@ -204,16 +186,14 @@ export const App: React.FC = () => {
 	const [executingTaskId, setExecutingTaskId] = useState<string | null>(null);
 	const [runningMeeting, setRunningMeeting] = useState<boolean>(false);
 
-	// Forms states
-	const [resUnit, setResUnit] = useState<"HQ" | "MAYURIX" | "SKANDORA">("HQ");
-	const [resAllowance, setResAllowance] = useState("ALW-TEST-001");
-	const [resAmount, setResAmount] = useState("200");
-	const [taskUnit, setTaskUnit] = useState<"HQ" | "MAYURIX" | "SKANDORA">(
-		"MAYURIX",
-	);
-	const [taskTitle, setTaskTitle] = useState("");
-	const [taskPriority, setTaskPriority] = useState(3);
-	const [taskOwner, setTaskOwner] = useState("");
+  // Forms states
+  const [resUnit, setResUnit] = useState<'HQ' | 'MAYURIX' | 'SKANDORA'>('HQ');
+  const [resAllowance, setResAllowance] = useState('ALW-TEST-001');
+  const [resAmount, setResAmount] = useState('200');
+  const [taskUnit, setTaskUnit] = useState<'HQ' | 'MAYURIX' | 'SKANDORA'>('MAYURIX');
+  const [taskTitle, setTaskTitle] = useState('');
+  const [taskPriority, setTaskPriority] = useState(3);
+  const [taskOwner, setTaskOwner] = useState('');
 	const [newMeetingTitle, setNewMeetingTitle] = useState(
 		"Mayurix Worlds Q4 Folklore Production Review",
 	);
@@ -224,21 +204,18 @@ export const App: React.FC = () => {
 		"Lore authenticity, shot budgeting, zero-cost pipeline",
 	);
 
-	const authenticatedFetch = useCallback(
-		async (path: string, options: RequestInit = {}) => {
-			const headers = new Headers(options.headers || {});
-			headers.set("Content-Type", "application/json");
-			if (authToken) {
-				headers.set("Authorization", `Bearer ${authToken}`);
-			}
-			const nonce = sessionStorage.getItem("veloryn_auth_nonce");
-			if (nonce) {
-				headers.set("X-Session-Nonce", nonce);
-			}
-			return fetch(`${API_BASE}${path}`, { ...options, headers });
-		},
-		[authToken],
-	);
+  const authenticatedFetch = useCallback(async (path: string, options: RequestInit = {}) => {
+    const headers = new Headers(options.headers || {});
+    headers.set('Content-Type', 'application/json');
+    if (authToken) {
+      headers.set('Authorization', `Bearer ${authToken}`);
+    }
+    const nonce = sessionStorage.getItem('veloryn_auth_nonce');
+    if (nonce) {
+      headers.set('X-Session-Nonce', nonce);
+    }
+    return fetch(`${API_BASE}${path}`, { ...options, headers });
+  }, [authToken]);
 
 	const loadDashboardData = useCallback(async () => {
 		try {
@@ -312,75 +289,75 @@ export const App: React.FC = () => {
 		}
 	}, [authenticatedFetch]);
 
-	// Server-controlled nonce and GIS initialization
-	const exchangeGoogleTokenRef = useRef<(credential: string) => Promise<void>>(
-		() => Promise.resolve(),
-	);
-	const fetchNonceAndInitGoogleRef = useRef<() => void>(() => {});
+  // Server-controlled nonce and GIS initialization
+  const exchangeGoogleTokenRef = useRef<(credential: string) => Promise<void>>(
+    () => Promise.resolve(),
+  );
+  const fetchNonceAndInitGoogleRef = useRef<() => void>(() => { });
 
-	const initGoogleSignIn = useCallback((nonceVal: string, retries = 5) => {
-		const google = (
-			window as unknown as {
-				google?: {
-					accounts?: {
-						id?: {
-							initialize: (cfg: {
-								client_id: string;
-								nonce: string;
-								callback: (r: { credential: string }) => void;
-								auto_select?: boolean;
-							}) => void;
-							renderButton: (
-								el: HTMLElement,
-								opts: Record<string, unknown>,
-							) => void;
-						};
-					};
-				};
-			}
-		).google;
+  const initGoogleSignIn = useCallback((nonceVal: string, retries = 5) => {
+    const google = (
+      window as unknown as {
+        google?: {
+          accounts?: {
+            id?: {
+              initialize: (cfg: {
+                client_id: string;
+                nonce: string;
+                callback: (r: { credential: string }) => void;
+                auto_select?: boolean;
+              }) => void;
+              renderButton: (
+                el: HTMLElement,
+                opts: Record<string, unknown>,
+              ) => void;
+            };
+          };
+        };
+      }
+    ).google;
 
-		if (google?.accounts?.id) {
-			google.accounts.id.initialize({
-				client_id:
-					"1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com",
-				nonce: nonceVal,
-				callback: (response: { credential: string }) => {
-					if (response?.credential) {
-						exchangeGoogleTokenRef.current(response.credential);
-					}
-				},
-				auto_select: false,
-			});
-			const btnEl = document.getElementById("google-signin-btn");
-			if (btnEl) {
-				btnEl.innerHTML = "";
-				google.accounts.id.renderButton(btnEl, {
-					theme: "filled_blue",
-					size: "medium",
-					type: "standard",
-				});
-			}
-		} else if (retries > 0) {
-			setTimeout(() => initGoogleSignIn(nonceVal, retries - 1), 300);
-		}
-	}, []);
+    if (google?.accounts?.id) {
+      google.accounts.id.initialize({
+        client_id:
+          "1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com",
+        nonce: nonceVal,
+        callback: (response: { credential: string }) => {
+          if (response?.credential) {
+            exchangeGoogleTokenRef.current(response.credential);
+          }
+        },
+        auto_select: false,
+      });
+      const btnEl = document.getElementById("google-signin-btn");
+      if (btnEl) {
+        btnEl.innerHTML = "";
+        google.accounts.id.renderButton(btnEl, {
+          theme: "filled_blue",
+          size: "medium",
+          type: "standard",
+        });
+      }
+    } else if (retries > 0) {
+      setTimeout(() => initGoogleSignIn(nonceVal, retries - 1), 300);
+    }
+  }, []);
 
-	const fetchNonceAndInitGoogle = useCallback(() => {
-		fetch(`${API_BASE}/api/v1/auth/nonce`)
-			.then((r) => r.json())
-			.then((d) => {
-				if (d.nonce) {
-					sessionStorage.setItem("veloryn_auth_nonce", d.nonce);
-					initGoogleSignIn(d.nonce);
-				}
-			})
-			.catch((err) => {
-				console.warn("Nonce retrieval error:", err);
-			});
-	}, [initGoogleSignIn]);
+  const fetchNonceAndInitGoogle = useCallback(() => {
+    fetch(`${API_BASE}/api/v1/auth/nonce`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.nonce) {
+          sessionStorage.setItem("veloryn_auth_nonce", d.nonce);
+          initGoogleSignIn(d.nonce);
+        }
+      })
+      .catch((err) => {
+        console.warn("Nonce retrieval error:", err);
+      });
+  }, [initGoogleSignIn]);
 
-	fetchNonceAndInitGoogleRef.current = fetchNonceAndInitGoogle;
+  fetchNonceAndInitGoogleRef.current = fetchNonceAndInitGoogle;
 
 	const exchangeGoogleToken = useCallback(
 		async (googleCredential: string) => {
@@ -394,43 +371,43 @@ export const App: React.FC = () => {
 					},
 				});
 
-				const loginData = await loginRes.json().catch(() => ({}));
-				if (loginRes.status === 200 && loginData.sessionToken) {
-					const token = loginData.sessionToken;
-					setAuthToken(token);
-					sessionStorage.setItem("veloryn_auth_token", token);
-					setFounderIdentity(loginData.identity || "veloryngroup@gmail.com");
-					setAuthState("verified");
-					setFeedback({
-						message: "Authenticated: Application session active (8h lifetime)",
-						type: "success",
-					});
-					await loadDashboardData();
-				} else {
-					setAuthToken("");
-					sessionStorage.removeItem("veloryn_auth_token");
-					setAuthState("failed");
-					setFeedback({
-						message: `Authentication rejected: ${loginData.error || "Token exchange failed"}`,
-						type: "error",
-					});
-					fetchNonceAndInitGoogleRef.current();
-				}
-			} catch (err: unknown) {
-				setAuthToken("");
-				sessionStorage.removeItem("veloryn_auth_token");
-				setAuthState("failed");
-				setFeedback({
-					message: `Network error during authentication: ${(err as Error).message}`,
-					type: "error",
-				});
-				fetchNonceAndInitGoogleRef.current();
-			}
-		},
-		[loadDashboardData],
-	);
+        const loginData = await loginRes.json().catch(() => ({}));
+        if (loginRes.status === 200 && loginData.sessionToken) {
+          const token = loginData.sessionToken;
+          setAuthToken(token);
+          sessionStorage.setItem("veloryn_auth_token", token);
+          setFounderIdentity(loginData.identity || "veloryngroup@gmail.com");
+          setAuthState("verified");
+          setFeedback({
+            message: "Authenticated: Application session active (8h lifetime)",
+            type: "success",
+          });
+          await loadDashboardData();
+        } else {
+          setAuthToken("");
+          sessionStorage.removeItem("veloryn_auth_token");
+          setAuthState("failed");
+          setFeedback({
+            message: `Authentication rejected: ${loginData.error || "Token exchange failed"}`,
+            type: "error",
+          });
+          fetchNonceAndInitGoogleRef.current();
+        }
+      } catch (err: unknown) {
+        setAuthToken("");
+        sessionStorage.removeItem("veloryn_auth_token");
+        setAuthState("failed");
+        setFeedback({
+          message: `Network error during authentication: ${(err as Error).message}`,
+          type: "error",
+        });
+        fetchNonceAndInitGoogleRef.current();
+      }
+    },
+    [loadDashboardData],
+  );
 
-	exchangeGoogleTokenRef.current = exchangeGoogleToken;
+  exchangeGoogleTokenRef.current = exchangeGoogleToken;
 
 	const verifyStoredSession = useCallback(
 		async (token: string) => {
@@ -512,65 +489,47 @@ export const App: React.FC = () => {
 		fetchNonceAndInitGoogle();
 	};
 
-	const handleReserveBudget = async (e: React.FormEvent) => {
-		e.preventDefault();
-		const amountSen = parseInt(resAmount, 10);
-		const idempotencyKey = `IDEMP-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-		setFeedback({
-			message: "Submitting atomic reservation to D1...",
-			type: "info",
-		});
-		try {
-			const res = await authenticatedFetch("/api/v1/finance/reservations", {
-				method: "POST",
-				body: JSON.stringify({
-					businessUnitId: resUnit,
-					allowanceId: resAllowance,
-					estimatedCostMyrSen: amountSen,
-					idempotencyKey,
-				}),
-			});
-			const d = await res.json();
-			if (res.ok) {
-				setFeedback({
-					message: `Reservation Confirmed: Buffered RM${(d.reservedAmountSen / 100).toFixed(2)} reserved in D1`,
-					type: "success",
-				});
-				await loadDashboardData();
-			} else {
-				setFeedback({
-					message: `Reservation Failed: ${d.error || "Check ceiling or approval limits"}`,
-					type: "error",
-				});
-			}
-		} catch (err: unknown) {
-			setFeedback({
-				message: `Network error: ${(err as Error).message}`,
-				type: "error",
-			});
-		}
-	};
+  const handleReserveBudget = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const amountSen = parseInt(resAmount, 10);
+    const idempotencyKey = `IDEMP-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    setFeedback({ message: 'Submitting atomic reservation to D1...', type: 'info' });
+    try {
+      const res = await authenticatedFetch('/api/v1/finance/reservations', {
+        method: 'POST',
+        body: JSON.stringify({
+          businessUnitId: resUnit,
+          allowanceId: resAllowance,
+          estimatedCostMyrSen: amountSen,
+          idempotencyKey
+        })
+      });
+      const d = await res.json();
+      if (res.ok) {
+        setFeedback({ message: `Reservation Confirmed: Buffered RM${(d.reservedAmountSen / 100).toFixed(2)} reserved in D1`, type: 'success' });
+        await loadDashboardData();
+      } else {
+        setFeedback({ message: `Reservation Failed: ${d.error || 'Check ceiling or approval limits'}`, type: 'error' });
+      }
+    } catch (err: unknown) {
+      setFeedback({ message: `Network error: ${(err as Error).message}`, type: 'error' });
+    }
+  };
 
-	const handleToggleAgent = async (
-		agentId: string,
-		currentLifecycle: string,
-	) => {
-		const next = currentLifecycle === "active" ? "paused" : "active";
-		try {
-			const res = await authenticatedFetch(
-				`/api/v1/workforce/agents/${agentId}`,
-				{
-					method: "PATCH",
-					body: JSON.stringify({ lifecycle: next }),
-				},
-			);
-			if (res.ok) {
-				await loadDashboardData();
-			}
-		} catch (err: unknown) {
-			alert(`Agent toggle failed: ${(err as Error).message}`);
-		}
-	};
+  const handleToggleAgent = async (agentId: string, currentLifecycle: string) => {
+    const next = currentLifecycle === 'active' ? 'paused' : 'active';
+    try {
+      const res = await authenticatedFetch(`/api/v1/workforce/agents/${agentId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ lifecycle: next })
+      });
+      if (res.ok) {
+        await loadDashboardData();
+      }
+    } catch (err: unknown) {
+      alert(`Agent toggle failed: ${(err as Error).message}`);
+    }
+  };
 
 	const handleViewMemories = async (agentId: string) => {
 		try {
@@ -591,50 +550,44 @@ export const App: React.FC = () => {
 		}
 	};
 
-	const handleCreateTask = async (e: React.FormEvent) => {
-		e.preventDefault();
-		try {
-			const res = await authenticatedFetch("/api/v1/tasks", {
-				method: "POST",
-				body: JSON.stringify({
-					businessUnitId: taskUnit,
-					title: taskTitle,
-					priority: taskPriority,
-					ownerAgentId: taskOwner || null,
-				}),
-			});
-			if (res.ok) {
-				setTaskTitle("");
-				setFeedback({
-					message: "Task dispatched to pipeline in D1",
-					type: "success",
-				});
-				await loadDashboardData();
-			}
-		} catch (err: unknown) {
-			setFeedback({
-				message: `Task creation failed: ${(err as Error).message}`,
-				type: "error",
-			});
-		}
-	};
+  const handleCreateTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await authenticatedFetch('/api/v1/tasks', {
+        method: 'POST',
+        body: JSON.stringify({
+          businessUnitId: taskUnit,
+          title: taskTitle,
+          priority: taskPriority,
+          ownerAgentId: taskOwner || null
+        })
+      });
+      if (res.ok) {
+        setTaskTitle('');
+        setFeedback({ message: 'Task dispatched to pipeline in D1', type: 'success' });
+        await loadDashboardData();
+      }
+    } catch (err: unknown) {
+      setFeedback({ message: `Task creation failed: ${(err as Error).message}`, type: 'error' });
+    }
+  };
 
-	const handleUpdateTaskStatus = async (taskId: string, status: string) => {
-		try {
-			const res = await authenticatedFetch(`/api/v1/tasks/${taskId}`, {
-				method: "PATCH",
-				body: JSON.stringify({ status }),
-			});
-			if (res.ok) {
-				await loadDashboardData();
-			} else {
-				const d = await res.json();
-				alert(`Status update failed: ${d.error || "Blocked"}`);
-			}
-		} catch (err: unknown) {
-			alert(`Update failed: ${(err as Error).message}`);
-		}
-	};
+  const handleUpdateTaskStatus = async (taskId: string, status: string) => {
+    try {
+      const res = await authenticatedFetch(`/api/v1/tasks/${taskId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status })
+      });
+      if (res.ok) {
+        await loadDashboardData();
+      } else {
+        const d = await res.json();
+        alert(`Status update failed: ${d.error || 'Blocked'}`);
+      }
+    } catch (err: unknown) {
+      alert(`Update failed: ${(err as Error).message}`);
+    }
+  };
 
 	const handleExecuteTask = async (taskId: string) => {
 		setExecutingTaskId(taskId);
@@ -763,83 +716,54 @@ export const App: React.FC = () => {
 		}
 	};
 
-	const handleDecideApproval = async (
-		approvalId: string,
-		decision: "approved" | "rejected",
-	) => {
-		try {
-			const res = await authenticatedFetch(
-				`/api/v1/approvals/${approvalId}/decide`,
-				{
-					method: "POST",
-					body: JSON.stringify({ decision }),
-				},
-			);
-			if (res.ok) {
-				await loadDashboardData();
-			}
-		} catch (err: unknown) {
-			alert(`Approval decision failed: ${(err as Error).message}`);
-		}
-	};
+  const handleDecideApproval = async (approvalId: string, decision: 'approved' | 'rejected') => {
+    try {
+      const res = await authenticatedFetch(`/api/v1/approvals/${approvalId}/decide`, {
+        method: 'POST',
+        body: JSON.stringify({ decision })
+      });
+      if (res.ok) {
+        await loadDashboardData();
+      }
+    } catch (err: unknown) {
+      alert(`Approval decision failed: ${(err as Error).message}`);
+    }
+  };
 
-	const handleVerifyChain = async () => {
-		setChainStatus("Verifying cryptographic SHA-256 links in D1...");
-		try {
-			const res = await authenticatedFetch("/api/v1/events/verify");
-			const d = await res.json();
-			if (d.valid) {
-				setIsChainValid(true);
-				setChainStatus(
-					`Chain Verified: ${d.eventCount} events sequentially validated without forks`,
-				);
-			} else {
-				setIsChainValid(false);
-				setChainStatus(
-					`Chain Broken: Fork at event #${d.brokenSequence} (${d.brokenEventId})`,
-				);
-			}
-		} catch (err: unknown) {
-			setIsChainValid(false);
-			setChainStatus(`Verification error: ${(err as Error).message}`);
-		}
-	};
+  const handleVerifyChain = async () => {
+    setChainStatus('Verifying cryptographic SHA-256 links in D1...');
+    try {
+      const res = await authenticatedFetch('/api/v1/events/verify');
+      const d = await res.json();
+      if (d.valid) {
+        setIsChainValid(true);
+        setChainStatus(`Chain Verified: ${d.eventCount} events sequentially validated without forks`);
+      } else {
+        setIsChainValid(false);
+        setChainStatus(`Chain Broken: Fork at event #${d.brokenSequence} (${d.brokenEventId})`);
+      }
+    } catch (err: unknown) {
+      setIsChainValid(false);
+      setChainStatus(`Verification error: ${(err as Error).message}`);
+    }
+  };
 
-	const handleEmergencyAction = async (
-		action: "kill-switch" | "pause-paid" | "pause-publishing" | "reset",
-	) => {
-		if (
-			action === "kill-switch" &&
-			!confirm(
-				"CONFIRM EMERGENCY KILL SWITCH: This will immediately halt all operations across all business units.",
-			)
-		) {
-			return;
-		}
-		const endpoint =
-			action === "reset"
-				? "/api/v1/system/emergency-reset"
-				: `/api/v1/system/${action}`;
-		try {
-			const res = await authenticatedFetch(endpoint, { method: "POST" });
-			const d = await res.json();
-			setFeedback({
-				message: `Emergency control applied: ${d.message || action}`,
-				type: "info",
-			});
-			await loadDashboardData();
-		} catch (err: unknown) {
-			setFeedback({
-				message: `Emergency control failed: ${(err as Error).message}`,
-				type: "error",
-			});
-		}
-	};
+  const handleEmergencyAction = async (action: 'kill-switch' | 'pause-paid' | 'pause-publishing' | 'reset') => {
+    if (action === 'kill-switch' && !confirm('CONFIRM EMERGENCY KILL SWITCH: This will immediately halt all operations across all business units.')) {
+      return;
+    }
+    const endpoint = action === 'reset' ? '/api/v1/system/emergency-reset' : `/api/v1/system/${action}`;
+    try {
+      const res = await authenticatedFetch(endpoint, { method: 'POST' });
+      const d = await res.json();
+      setFeedback({ message: `Emergency control applied: ${d.message || action}`, type: 'info' });
+      await loadDashboardData();
+    } catch (err: unknown) {
+      setFeedback({ message: `Emergency control failed: ${(err as Error).message}`, type: 'error' });
+    }
+  };
 
-	const filteredAgents =
-		deptFilter === "ALL"
-			? agents
-			: agents.filter((a) => a.department === deptFilter);
+  const filteredAgents = deptFilter === 'ALL' ? agents : agents.filter(a => a.department === deptFilter);
 
 	return (
 		<div style={{ maxWidth: 1200, margin: "0 auto" }}>
@@ -933,32 +857,20 @@ export const App: React.FC = () => {
 				</div>
 			</section>
 
-			{/* Global Feedback Banner */}
-			{feedback && (
-				<div
-					style={{
-						padding: "10px 16px",
-						borderRadius: 6,
-						marginBottom: 16,
-						fontSize: 13,
-						background:
-							feedback.type === "success"
-								? "rgba(34,197,94,0.15)"
-								: feedback.type === "error"
-									? "rgba(239,68,68,0.15)"
-									: "rgba(56,189,248,0.15)",
-						border: `1px solid ${feedback.type === "success" ? "#22C55E" : feedback.type === "error" ? "#EF4444" : "#38BDF8"}`,
-						color:
-							feedback.type === "success"
-								? "#4ADE80"
-								: feedback.type === "error"
-									? "#F87171"
-									: "#38BDF8",
-					}}
-				>
-					{feedback.message}
-				</div>
-			)}
+      {/* Global Feedback Banner */}
+      {feedback && (
+        <div style={{
+          padding: '10px 16px',
+          borderRadius: 6,
+          marginBottom: 16,
+          fontSize: 13,
+          background: feedback.type === 'success' ? 'rgba(34,197,94,0.15)' : feedback.type === 'error' ? 'rgba(239,68,68,0.15)' : 'rgba(56,189,248,0.15)',
+          border: `1px solid ${feedback.type === 'success' ? '#22C55E' : feedback.type === 'error' ? '#EF4444' : '#38BDF8'}`,
+          color: feedback.type === 'success' ? '#4ADE80' : feedback.type === 'error' ? '#F87171' : '#38BDF8'
+        }}>
+          {feedback.message}
+        </div>
+      )}
 
 			{/* Navigation Tabs */}
 			<nav className="tabs-nav">
@@ -1027,135 +939,76 @@ export const App: React.FC = () => {
 				</button>
 			</nav>
 
-			{/* Tab 1: Finance & Ledger */}
-			{activeTab === "finance" && (
-				<div className="grid-2">
-					<div className="card">
-						<div className="card-header">
-							<h3 className="card-title">D1 Allowances & Cost Centers</h3>
-							<span className="badge badge-cyan">Zero-Race SQL</span>
-						</div>
-						<div className="table-container">
-							<table>
-								<thead>
-									<tr>
-										<th>Allowance ID</th>
-										<th>Unit</th>
-										<th>Ceiling</th>
-										<th>Status</th>
-									</tr>
-								</thead>
-								<tbody>
-									<tr>
-										<td>
-											<code>ALW-TEST-001</code>
-										</td>
-										<td>
-											<span className="badge badge-amber">
-												HQ (Simulated Seed)
-											</span>
-										</td>
-										<td>RM 10.00</td>
-										<td>
-											<span className="badge badge-green">active</span>
-										</td>
-									</tr>
-									<tr>
-										<td>
-											<code>ALW-MAYURIX-01</code>
-										</td>
-										<td>
-											<span className="badge badge-cyan">Mayurix Worlds</span>
-										</td>
-										<td>RM 0.00</td>
-										<td>
-											<span className="badge badge-gray">standby</span>
-										</td>
-									</tr>
-									<tr>
-										<td>
-											<code>ALW-SKANDORA-01</code>
-										</td>
-										<td>
-											<span className="badge badge-green">Skandora Picks</span>
-										</td>
-										<td>RM 0.00</td>
-										<td>
-											<span className="badge badge-gray">standby</span>
-										</td>
-									</tr>
-								</tbody>
-							</table>
-						</div>
-						<p className="notice">
-							Seeded allowances are strictly simulated. Real production
-							expenditure requires explicit Founder approval and remains RM0.00.
-						</p>
-					</div>
+      {/* Tab 1: Finance & Ledger */}
+      {activeTab === 'finance' && (
+        <div className="grid-2">
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">D1 Allowances & Cost Centers</h3>
+              <span className="badge badge-cyan">Zero-Race SQL</span>
+            </div>
+            <div className="table-container">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Allowance ID</th>
+                    <th>Unit</th>
+                    <th>Ceiling</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>ALW-TEST-001</code></td>
+                    <td><span className="badge badge-amber">HQ (Simulated Seed)</span></td>
+                    <td>RM 10.00</td>
+                    <td><span className="badge badge-green">active</span></td>
+                  </tr>
+                  <tr>
+                    <td><code>ALW-MAYURIX-01</code></td>
+                    <td><span className="badge badge-cyan">Mayurix Worlds</span></td>
+                    <td>RM 0.00</td>
+                    <td><span className="badge badge-gray">standby</span></td>
+                  </tr>
+                  <tr>
+                    <td><code>ALW-SKANDORA-01</code></td>
+                    <td><span className="badge badge-green">Skandora Picks</span></td>
+                    <td>RM 0.00</td>
+                    <td><span className="badge badge-gray">standby</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p className="notice">Seeded allowances are strictly simulated. Real production expenditure requires explicit Founder approval and remains RM0.00.</p>
+          </div>
 
-					<div className="card">
-						<div className="card-header">
-							<h3 className="card-title">Execute Atomic Budget Reservation</h3>
-							<span className="badge badge-green">Transactional Batch</span>
-						</div>
-						<form onSubmit={handleReserveBudget}>
-							<div className="form-group">
-								<label className="form-label" htmlFor="res-unit">
-									Target Business Unit
-								</label>
-								<select
-									id="res-unit"
-									value={resUnit}
-									onChange={(e) =>
-										setResUnit(e.target.value as "HQ" | "MAYURIX" | "SKANDORA")
-									}
-								>
-									<option value="HQ">Veloryn Group HQ (Governance)</option>
-									<option value="MAYURIX">
-										Mayurix Worlds (AI Drama/Shorts)
-									</option>
-									<option value="SKANDORA">
-										Skandora Picks (Affiliate Curation)
-									</option>
-								</select>
-							</div>
-							<div className="form-group">
-								<label className="form-label" htmlFor="res-allowance">
-									Allowance ID
-								</label>
-								<input
-									id="res-allowance"
-									type="text"
-									value={resAllowance}
-									onChange={(e) => setResAllowance(e.target.value)}
-									required
-								/>
-							</div>
-							<div className="form-group">
-								<label className="form-label" htmlFor="res-amount">
-									Estimated Amount (MYR Sen, e.g. 200 = RM2.00)
-								</label>
-								<input
-									id="res-amount"
-									type="number"
-									min="1"
-									max="20000"
-									value={resAmount}
-									onChange={(e) => setResAmount(e.target.value)}
-									required
-								/>
-							</div>
-							<button
-								type="submit"
-								className="btn btn-primary"
-								style={{ width: "100%" }}
-							>
-								Execute Atomic Reservation (10% Buffer)
-							</button>
-						</form>
-					</div>
-				</div>
-			)}
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">Execute Atomic Budget Reservation</h3>
+              <span className="badge badge-green">Transactional Batch</span>
+            </div>
+            <form onSubmit={handleReserveBudget}>
+              <div className="form-group">
+                <label className="form-label" htmlFor="res-unit">Target Business Unit</label>
+                <select id="res-unit" value={resUnit} onChange={e => setResUnit(e.target.value as 'HQ' | 'MAYURIX' | 'SKANDORA')}>
+                  <option value="HQ">Veloryn Group HQ (Governance)</option>
+                  <option value="MAYURIX">Mayurix Worlds (AI Drama/Shorts)</option>
+                  <option value="SKANDORA">Skandora Picks (Affiliate Curation)</option>
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label" htmlFor="res-allowance">Allowance ID</label>
+                <input id="res-allowance" type="text" value={resAllowance} onChange={e => setResAllowance(e.target.value)} required />
+              </div>
+              <div className="form-group">
+                <label className="form-label" htmlFor="res-amount">Estimated Amount (MYR Sen, e.g. 200 = RM2.00)</label>
+                <input id="res-amount" type="number" min="1" max="20000" value={resAmount} onChange={e => setResAmount(e.target.value)} required />
+              </div>
+              <button type="submit" className="btn btn-primary" style={{ width: '100%' }}>Execute Atomic Reservation (10% Buffer)</button>
+            </form>
+          </div>
+        </div>
+      )}
 
 			{/* Tab 2: AI Workforce */}
 			{activeTab === "workforce" && (
@@ -1301,62 +1154,38 @@ export const App: React.FC = () => {
 				</div>
 			)}
 
-			{/* Tab 3: Business Units */}
-			{activeTab === "units" && (
-				<div className="grid-3">
-					<div className="card">
-						<div className="card-header">
-							<h3 className="card-title">Veloryn Group HQ</h3>
-							<span className="badge badge-cyan">Parent / Governance</span>
-						</div>
-						<p>
-							<strong>Legal Status:</strong> <code>working_unverified</code>
-						</p>
-						<p>
-							<strong>Primary Function:</strong> Executive coordination,
-							financial accounting, legal clearance, safety guardrails.
-						</p>
-						<p>
-							<strong>Capital Holding:</strong> Manages cumulative RM200.00
-							ceiling.
-						</p>
-					</div>
-					<div className="card">
-						<div className="card-header">
-							<h3 className="card-title">Mayurix Worlds</h3>
-							<span className="badge badge-amber">Business Unit A</span>
-						</div>
-						<p>
-							<strong>Legal Status:</strong> <code>working_unverified</code>
-						</p>
-						<p>
-							<strong>Domain:</strong> AI Drama, Lore-Rich Web Shorts, Digital
-							Cinema.
-						</p>
-						<p>
-							<strong>Operational Rule:</strong> Paid API ops and public
-							publishing strictly paused until G4.
-						</p>
-					</div>
-					<div className="card">
-						<div className="card-header">
-							<h3 className="card-title">Skandora Picks</h3>
-							<span className="badge badge-green">Business Unit B</span>
-						</div>
-						<p>
-							<strong>Legal Status:</strong> <code>working_unverified</code>
-						</p>
-						<p>
-							<strong>Domain:</strong> Automated High-Value Product & Deal
-							Curation.
-						</p>
-						<p>
-							<strong>Operational Rule:</strong> Zero sponsored ad spend;
-							strictly organic syndication.
-						</p>
-					</div>
-				</div>
-			)}
+      {/* Tab 3: Business Units */}
+      {activeTab === 'units' && (
+        <div className="grid-3">
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">Veloryn Group HQ</h3>
+              <span className="badge badge-cyan">Parent / Governance</span>
+            </div>
+            <p><strong>Legal Status:</strong> <code>working_unverified</code></p>
+            <p><strong>Primary Function:</strong> Executive coordination, financial accounting, legal clearance, safety guardrails.</p>
+            <p><strong>Capital Holding:</strong> Manages cumulative RM200.00 ceiling.</p>
+          </div>
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">Mayurix Worlds</h3>
+              <span className="badge badge-amber">Business Unit A</span>
+            </div>
+            <p><strong>Legal Status:</strong> <code>working_unverified</code></p>
+            <p><strong>Domain:</strong> AI Drama, Lore-Rich Web Shorts, Digital Cinema.</p>
+            <p><strong>Operational Rule:</strong> Paid API ops and public publishing strictly paused until G4.</p>
+          </div>
+          <div className="card">
+            <div className="card-header">
+              <h3 className="card-title">Skandora Picks</h3>
+              <span className="badge badge-green">Business Unit B</span>
+            </div>
+            <p><strong>Legal Status:</strong> <code>working_unverified</code></p>
+            <p><strong>Domain:</strong> Automated High-Value Product & Deal Curation.</p>
+            <p><strong>Operational Rule:</strong> Zero sponsored ad spend; strictly organic syndication.</p>
+          </div>
+        </div>
+      )}
 
 			{/* Tab 4: Tasks Pipeline */}
 			{activeTab === "tasks" && (
@@ -2272,3 +2101,4 @@ export const App: React.FC = () => {
 };
 
 export default App;
+
