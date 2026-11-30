@@ -343,7 +343,6 @@ export async function executeModelInference(
 	const promptText = messages.map(m => `${m.role}: ${m.content}`).join('\n\n');
 	const estimatedPromptTokens = estimateTokensConservatively(promptText);
 	const maxTokens = options?.maxTokens || 1536;
-	const inferenceId = `INF-${Date.now()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
 
 	let outputText = '';
 	let provider: 'cloudflare_workers_ai_binding' | 'cloudflare_workers_ai_rest' | 'local_test_ai_runner' = 'local_test_ai_runner';
@@ -351,6 +350,7 @@ export async function executeModelInference(
 	let promptTokens = estimatedPromptTokens;
 	let completionTokens = 0;
 	let reservedNeuronsForSuccess = 0;
+	let successfulReservationId: string | undefined;
 
 	// A. Native Cloudflare Workers AI Binding (Production & Cloudflare Edge Runtime)
 	if (env.AI && typeof env.AI.run === 'function') {
@@ -369,7 +369,7 @@ export async function executeModelInference(
 		for (const cand of uniqueCandidates) {
 			// Reserve quota separately for each attempted candidate using candidate-specific rates
 			const candWorstCaseNeurons = estimateWorstCaseNeurons(cand, estimatedPromptTokens, maxTokens);
-			const reservation = await reserveDailyAiQuotaInD1(env.DB, todayUtc, candWorstCaseNeurons);
+			const reservation = await reserveDailyAiQuotaInD1(env.DB, todayUtc, candWorstCaseNeurons, undefined, cand);
 
 			if (!reservation.allowed) {
 				// Stop fallback execution immediately when quota is exhausted
@@ -389,6 +389,7 @@ export async function executeModelInference(
 				if (aiRes) {
 					actualModelId = cand;
 					reservedNeuronsForSuccess = candWorstCaseNeurons;
+					successfulReservationId = reservation.reservationId;
 					break;
 				}
 			} catch (candErr) {
@@ -396,7 +397,7 @@ export async function executeModelInference(
 				console.warn(`[WORKERS_AI_CANDIDATE_FAILED] ${cand}:`, candErr);
 				// Do not refund uncertain provider consumption after timeouts or failed responses!
 				// Only decrement active_inferences in D1, retaining reserved neurons in quota totals.
-				await releaseActiveInferenceInD1(env.DB, todayUtc, 0);
+				await releaseActiveInferenceInD1(env.DB, todayUtc, 0, reservation.reservationId);
 
 				// Stop fallback execution if daily quota is exhausted
 				if (reservation.remainingNeurons < 100) {
@@ -424,11 +425,11 @@ export async function executeModelInference(
 				outputText = JSON.stringify(aiRes);
 			}
 
-			// Check if provider returned actual measured usage
+			// Check if provider returned actual measured usage (both prompt and completion tokens must be measured)
 			const usage = (aiRes as { usage?: { prompt_tokens?: number; completion_tokens?: number } }).usage;
-			if (usage && typeof usage.prompt_tokens === 'number') {
+			if (usage && typeof usage.prompt_tokens === 'number' && typeof usage.completion_tokens === 'number') {
 				promptTokens = usage.prompt_tokens;
-				completionTokens = usage.completion_tokens || estimateTokensConservatively(outputText);
+				completionTokens = usage.completion_tokens;
 				isMeasured = true;
 			} else {
 				promptTokens = estimatedPromptTokens;
@@ -441,10 +442,11 @@ export async function executeModelInference(
 	else if (env.CLOUDFLARE_API_TOKEN && env.CLOUDFLARE_ACCOUNT_ID) {
 		provider = 'cloudflare_workers_ai_rest';
 		const restWorstCaseNeurons = estimateWorstCaseNeurons(actualModelId, estimatedPromptTokens, maxTokens);
-		const reservation = await reserveDailyAiQuotaInD1(env.DB, todayUtc, restWorstCaseNeurons);
+		const reservation = await reserveDailyAiQuotaInD1(env.DB, todayUtc, restWorstCaseNeurons, undefined, actualModelId);
 		if (!reservation.allowed) {
 			throw new Error(reservation.error || 'FREE_QUOTA_EXHAUSTED: Daily 10,000 Neurons free quota exceeded.');
 		}
+		const restReservationId = reservation.reservationId;
 		reservedNeuronsForSuccess = restWorstCaseNeurons;
 
 		try {
@@ -466,27 +468,39 @@ export async function executeModelInference(
 
 			if (!res.ok) {
 				const errBody = await res.text();
-				await releaseActiveInferenceInD1(env.DB, todayUtc, 0);
 				throw new Error(`Workers AI REST call failed (${res.status}): ${errBody}`);
 			}
 
-			const apiData = (await res.json()) as { success: boolean; result?: { response?: string }; errors?: unknown[] };
+			const apiData = (await res.json()) as {
+				success: boolean;
+				result?: { response?: string };
+				errors?: unknown[];
+				usage?: { prompt_tokens?: number; completion_tokens?: number };
+			};
 			if (!apiData.success || !apiData.result?.response) {
-				await releaseActiveInferenceInD1(env.DB, todayUtc, 0);
 				throw new Error(`Workers AI returned unsuccessful payload: ${JSON.stringify(apiData.errors || apiData)}`);
 			}
 			outputText = apiData.result.response;
-			promptTokens = estimatedPromptTokens;
-			completionTokens = estimateTokensConservatively(outputText);
-			isMeasured = true;
+			const apiUsage = apiData.usage;
+			if (apiUsage && typeof apiUsage.prompt_tokens === 'number' && typeof apiUsage.completion_tokens === 'number') {
+				promptTokens = apiUsage.prompt_tokens;
+				completionTokens = apiUsage.completion_tokens;
+				isMeasured = true;
+			} else {
+				promptTokens = estimatedPromptTokens;
+				completionTokens = estimateTokensConservatively(outputText);
+				isMeasured = false;
+			}
+			successfulReservationId = restReservationId;
 		} catch (restErr) {
-			await releaseActiveInferenceInD1(env.DB, todayUtc, 0);
+			// Exactly once concurrency slot release in catch block
+			await releaseActiveInferenceInD1(env.DB, todayUtc, 0, restReservationId);
 			throw restErr;
 		}
 	}
 	// C. Local Test AI Instruction-Following Runner (Restricted strictly to automated test environments)
 	else {
-		const isExplicitTestEnv = env.ENVIRONMENT === 'local_test' || env.ALLOW_LOCAL_TEST_RUNNER === 'true';
+		const isExplicitTestEnv = env.ENVIRONMENT === 'local_test';
 		if (!isExplicitTestEnv) {
 			throw new Error(
 				`AI_PROVIDER_UNAVAILABLE: Real Cloudflare Workers AI provider is unavailable in environment "${env.ENVIRONMENT || 'unspecified'}". In staging and production, the server fails closed to preserve authentic execution and RM0 invariants.`
@@ -494,11 +508,12 @@ export async function executeModelInference(
 		}
 		provider = 'local_test_ai_runner';
 		const testWorstCaseNeurons = estimateWorstCaseNeurons(actualModelId, estimatedPromptTokens, maxTokens);
-		const reservation = await reserveDailyAiQuotaInD1(env.DB, todayUtc, testWorstCaseNeurons);
+		const reservation = await reserveDailyAiQuotaInD1(env.DB, todayUtc, testWorstCaseNeurons, undefined, actualModelId);
 		if (!reservation.allowed) {
 			throw new Error(reservation.error || 'FREE_QUOTA_EXHAUSTED: Daily 10,000 Neurons free quota exceeded.');
 		}
 		reservedNeuronsForSuccess = testWorstCaseNeurons;
+		successfulReservationId = reservation.reservationId;
 
 		isMeasured = false;
 		outputText = executeLocalInstructionRunner(messages);
@@ -510,7 +525,7 @@ export async function executeModelInference(
 	const actualNeurons = calculateNeuronsConsumed(actualModelId, promptTokens, completionTokens);
 	const latencyMs = Date.now() - startTime;
 
-	// Atomically & Idempotently Reconcile Quota in D1
+	// Atomically & Idempotently Reconcile Quota in D1 with durable reservation ID
 	await reconcileDailyAiUsageInD1(
 		env.DB,
 		todayUtc,
@@ -520,7 +535,7 @@ export async function executeModelInference(
 			promptTokens,
 			completionTokens
 		},
-		inferenceId
+		successfulReservationId
 	);
 
 	return {

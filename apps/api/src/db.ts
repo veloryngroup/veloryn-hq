@@ -1755,18 +1755,33 @@ export async function getDailyAiQuotaFromD1(db: D1Database, dateUtc?: string): P
  * Atomically reserves daily AI quota in D1 using a single conditional UPDATE.
  * Eliminates separate read-then-update race conditions across concurrent requests.
  * Enforces both the 10,000 daily neuron ceiling and the maximum 3 concurrent inferences limit.
+ * Creates a durable D1 reservation record for exactly-once reconciliation tracking.
  */
 export async function reserveDailyAiQuotaInD1(
   db: D1Database,
   dateUtc: string,
-  estimatedNeurons = 1
-): Promise<{ allowed: boolean; remainingNeurons: number; error?: string }> {
+  estimatedNeurons = 1,
+  reservationId?: string,
+  modelId = 'unknown'
+): Promise<{ allowed: boolean; remainingNeurons: number; error?: string; reservationId: string }> {
   const now = new Date().toISOString();
-  // Initialize row if not present
+  // Initialize quota row if not present
   await db.prepare(
     `INSERT OR IGNORE INTO daily_ai_quotas (date_utc, neurons_consumed, requests_count, prompt_tokens, completion_tokens, neuron_ceiling, active_inferences, updated_at_utc)
 		 VALUES (?, 0, 0, 0, 0, 10000, 0, ?)`
   ).bind(dateUtc, now).run();
+
+  const actualResId = reservationId || `RES-INF-${Date.now()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+
+  // Insert durable reservation in 'reserved' state
+  try {
+    await db.prepare(
+      `INSERT INTO ai_inference_reservations (id, date_utc, model_id, reserved_neurons, status, created_at_utc, updated_at_utc)
+       VALUES (?, ?, ?, ?, 'reserved', ?, ?)`
+    ).bind(actualResId, dateUtc, modelId, estimatedNeurons, now, now).run();
+  } catch {
+    // If migration 0009 not yet executed in environment, continue gracefully
+  }
 
   // Atomic conditional reservation: checks ceiling and concurrency in a single atomic SQL statement
   const updateRes = await db.prepare(
@@ -1781,7 +1796,13 @@ export async function reserveDailyAiQuotaInD1(
 
   const changes = updateRes?.meta?.changes ?? (updateRes?.success ? 1 : 0);
   if (changes === 0) {
-    // Reservation failed: inspect row atomically to determine exact failure cause
+    // Reservation failed: update durable record if created
+    try {
+      await db.prepare(
+        `UPDATE ai_inference_reservations SET status = 'failed', updated_at_utc = ? WHERE id = ? AND status = 'reserved'`
+      ).bind(now, actualResId).run();
+    } catch {}
+
     const row = await db.prepare(
       'SELECT neurons_consumed, neuron_ceiling, active_inferences FROM daily_ai_quotas WHERE date_utc = ?'
     ).bind(dateUtc).first<{ neurons_consumed: number; neuron_ceiling: number; active_inferences: number }>();
@@ -1794,14 +1815,16 @@ export async function reserveDailyAiQuotaInD1(
       return {
         allowed: false,
         remainingNeurons: Math.max(0, ceiling - consumed),
-        error: 'CONCURRENCY_LIMIT_REACHED: Maximum 3 concurrent free-tier inferences allowed.'
+        error: 'CONCURRENCY_LIMIT_REACHED: Maximum 3 concurrent free-tier inferences allowed.',
+        reservationId: actualResId
       };
     }
 
     return {
       allowed: false,
       remainingNeurons: Math.max(0, ceiling - consumed),
-      error: `FREE_QUOTA_EXHAUSTED: Daily free allocation of ${ceiling} Neurons exhausted (${consumed} consumed). Reserving ${estimatedNeurons} Neurons would exceed ceiling. Paid overflow strictly prohibited by RM0 invariant.`
+      error: `FREE_QUOTA_EXHAUSTED: Daily free allocation of ${ceiling} Neurons exhausted (${consumed} consumed). Reserving ${estimatedNeurons} Neurons would exceed ceiling. Paid overflow strictly prohibited by RM0 invariant.`,
+      reservationId: actualResId
     };
   }
 
@@ -1815,7 +1838,8 @@ export async function reserveDailyAiQuotaInD1(
 
   return {
     allowed: true,
-    remainingNeurons: Math.max(0, currentCeiling - currentConsumed)
+    remainingNeurons: Math.max(0, currentCeiling - currentConsumed),
+    reservationId: actualResId
   };
 }
 
@@ -1823,13 +1847,32 @@ export async function reserveDailyAiQuotaInD1(
  * Decrements active inferences after an in-flight inference attempt terminates,
  * with optional neuron refund. When refundNeurons = 0, uncertain provider consumption is
  * retained in consumed totals to prevent quota overruns on failed/timed-out provider calls.
+ * If reservationId is supplied, updates the durable reservation record and prevents duplicate slot releases.
  */
 export async function releaseActiveInferenceInD1(
 	db: D1Database,
 	dateUtc: string,
-	refundNeurons = 0
+	refundNeurons = 0,
+	reservationId?: string
 ): Promise<void> {
   const now = new Date().toISOString();
+
+  if (reservationId) {
+    try {
+      const markRes = await db.prepare(
+        `UPDATE ai_inference_reservations
+         SET status = 'released', updated_at_utc = ?
+         WHERE id = ? AND status = 'reserved'`
+      ).bind(now, reservationId).run();
+
+      const changes = markRes?.meta?.changes ?? (markRes?.success ? 1 : 0);
+      if (changes === 0) {
+        // Already released or reconciled; avoid duplicate slot release!
+        return;
+      }
+    } catch {}
+  }
+
   await db.prepare(
     `UPDATE daily_ai_quotas
 		 SET active_inferences = MAX(0, active_inferences - 1),
@@ -1846,19 +1889,17 @@ export async function releaseActiveInferenceInD1(
 export async function releaseDailyAiQuotaInD1(
 	db: D1Database,
 	dateUtc: string,
-	reservedNeurons: number
+	reservedNeurons: number,
+	reservationId?: string
 ): Promise<void> {
-	return releaseActiveInferenceInD1(db, dateUtc, reservedNeurons);
+	return releaseActiveInferenceInD1(db, dateUtc, reservedNeurons, reservationId);
 }
-
-// In-memory idempotency guard for inference reservation reconciliations
-const reconciledInferenceReservations = new Set<string>();
 
 /**
  * Reconciles pre-reserved quota with actual measured/calculated consumption upon successful inference.
  * Reconciles neurons_consumed = neurons_consumed - reservedNeurons + actualNeurons,
  * records tokens and request count, and decrements active_inferences.
- * If reservationId is supplied, idempotency prevents duplicate adjustments.
+ * Uses durable D1 ai_inference_reservations records to guarantee atomic, exactly-once reconciliation.
  */
 export async function reconcileDailyAiUsageInD1(
 	db: D1Database,
@@ -1867,15 +1908,41 @@ export async function reconcileDailyAiUsageInD1(
 	actualUsage: { neuronsConsumed: number; promptTokens: number; completionTokens: number },
 	reservationId?: string
 ): Promise<void> {
-	if (reservationId) {
-		if (reconciledInferenceReservations.has(reservationId)) {
-			console.warn(`[QUOTA_IDEMPOTENCY] Reservation ${reservationId} already reconciled. Skipping duplicate reconciliation.`);
-			return;
-		}
-		reconciledInferenceReservations.add(reservationId);
-	}
-
   const now = new Date().toISOString();
+
+  if (reservationId) {
+    try {
+      await db.prepare(
+        `INSERT OR IGNORE INTO ai_inference_reservations (id, date_utc, model_id, reserved_neurons, status, created_at_utc, updated_at_utc)
+         VALUES (?, ?, 'direct', ?, 'reserved', ?, ?)`
+      ).bind(reservationId, dateUtc, reservedNeurons, now, now).run().catch(() => {});
+
+      const updateRes = await db.prepare(
+        `UPDATE ai_inference_reservations
+         SET status = 'reconciled',
+             actual_neurons = ?,
+             prompt_tokens = ?,
+             completion_tokens = ?,
+             updated_at_utc = ?
+         WHERE id = ? AND status = 'reserved'`
+      ).bind(
+        actualUsage.neuronsConsumed,
+        actualUsage.promptTokens,
+        actualUsage.completionTokens,
+        now,
+        reservationId
+      ).run();
+
+      const changes = updateRes?.meta?.changes ?? (updateRes?.success ? 1 : 0);
+      if (changes === 0) {
+        console.warn(`[QUOTA_IDEMPOTENCY] Reservation ${reservationId} already reconciled or not in reserved state. Skipping duplicate reconciliation.`);
+        return;
+      }
+    } catch {
+      // If table not yet applied, continue gracefully
+    }
+  }
+
   await db.prepare(
     `UPDATE daily_ai_quotas
 		 SET active_inferences = MAX(0, active_inferences - 1),
@@ -1893,6 +1960,50 @@ export async function reconcileDailyAiUsageInD1(
     now,
     dateUtc
   ).run();
+}
+
+/**
+ * Recovers abandoned inference reservations where an unexpected worker crash or network timeout
+ * left active_inferences incremented (> 5 minutes old). Atomically releases the concurrency slot.
+ */
+export async function recoverAbandonedInferenceReservationsInD1(
+	db: D1Database,
+	timeoutSeconds = 300
+): Promise<{ recoveredCount: number }> {
+	const cutoff = new Date(Date.now() - timeoutSeconds * 1000).toISOString();
+	const now = new Date().toISOString();
+
+	try {
+		const abandonedRows = await db.prepare(
+			`SELECT id, date_utc, reserved_neurons
+			 FROM ai_inference_reservations
+			 WHERE status = 'reserved' AND created_at_utc < ?`
+		).bind(cutoff).all<{ id: string; date_utc: string; reserved_neurons: number }>();
+
+		let recoveredCount = 0;
+		for (const row of abandonedRows.results || []) {
+			const updateRes = await db.prepare(
+				`UPDATE ai_inference_reservations
+				 SET status = 'abandoned', updated_at_utc = ?
+				 WHERE id = ? AND status = 'reserved'`
+			).bind(now, row.id).run();
+
+			const changes = updateRes?.meta?.changes ?? (updateRes?.success ? 1 : 0);
+			if (changes > 0) {
+				await db.prepare(
+					`UPDATE daily_ai_quotas
+					 SET active_inferences = MAX(0, active_inferences - 1),
+					     updated_at_utc = ?
+					 WHERE date_utc = ?`
+				).bind(now, row.date_utc).run().catch(() => {});
+				recoveredCount++;
+			}
+		}
+
+		return { recoveredCount };
+	} catch {
+		return { recoveredCount: 0 };
+	}
 }
 
 /**

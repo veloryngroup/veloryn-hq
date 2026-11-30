@@ -43,6 +43,7 @@ import {
 	prepareAuditEventStatement,
 	getTaskDeliverablesFromD1,
 	getTasksFromD1,
+	recoverAbandonedInferenceReservationsInD1,
 	recoverStalledJobsInD1,
 	reserveBudgetInD1,
 	updateAgentLifecycleInD1,
@@ -267,6 +268,7 @@ export default {
 					engagedBy: auth.actorId || "founder",
 					reason: "Reset Emergency Controls",
 				});
+				await recoverAbandonedInferenceReservationsInD1(env.DB as D1Database, 0).catch(() => {});
 			}
 			killSwitchActive = false;
 			pausePaidActive = false;
@@ -860,6 +862,7 @@ export default {
 		if (path === "/api/v1/workforce/quotas" && method === "GET") {
 			if (env.DB) {
 				try {
+					await recoverAbandonedInferenceReservationsInD1(env.DB as D1Database).catch(() => {});
 					const quotas = await getDailyAiQuotaFromD1(env.DB as D1Database);
 					return new Response(JSON.stringify({ quotas }), { headers });
 				} catch (err) {
@@ -1524,6 +1527,11 @@ export default {
 							jobId: `RETRY-${key}`,
 						});
 					}
+				}
+				// Recover abandoned AI inference reservations
+				const infRecovery = await recoverAbandonedInferenceReservationsInD1(env.DB as D1Database);
+				if (infRecovery.recoveredCount > 0) {
+					console.log(`[CRON_RECOVERY] Recovered ${infRecovery.recoveredCount} abandoned inference reservations`);
 				}
 			} catch (err) {
 				console.warn("[CRON_DB_WARN]", err);

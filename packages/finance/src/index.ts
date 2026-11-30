@@ -95,7 +95,7 @@ export class FinanceManager {
 		}
 
 		// 2. Compute worst-case buffered cost with safe integer ceiling
-		const fxMultiplier = request.fxBufferMultiplier ?? 1.1;
+		const fxMultiplier = request.fxBufferMultiplier ?? 1.10;
 		if (
 			typeof fxMultiplier !== "number" ||
 			fxMultiplier < 1.0 ||

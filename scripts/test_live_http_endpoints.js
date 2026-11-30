@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { generateKeyPair, exportSPKI, SignJWT } from 'jose';
 import worker from '../dist/apps/api/src/index.js';
-import { reserveDailyAiQuotaInD1, releaseDailyAiQuotaInD1, releaseActiveInferenceInD1, reconcileDailyAiUsageInD1, getDailyAiQuotaFromD1 } from '../dist/apps/api/src/db.js';
+import { reserveDailyAiQuotaInD1, releaseDailyAiQuotaInD1, releaseActiveInferenceInD1, reconcileDailyAiUsageInD1, recoverAbandonedInferenceReservationsInD1, getDailyAiQuotaFromD1 } from '../dist/apps/api/src/db.js';
 import { executeModelInference, calculateNeuronsConsumed, estimateWorstCaseNeurons, MODEL_NEURON_RATES } from '../dist/apps/api/src/models.js';
 import { executeAgentTask, validateDeliverableQuality } from '../dist/apps/api/src/workforce.js';
 
@@ -2047,6 +2047,123 @@ async function runTestSuite() {
 
     if (row1.neurons_consumed !== row2.neurons_consumed || row1.requests_count !== row2.requests_count) {
       throw new Error(`Idempotency failure: row1=${JSON.stringify(row1)}, row2=${JSON.stringify(row2)}`);
+    }
+  });
+
+  // T-G3-DUR-01: Durable D1 inference reservation record transitions correctly and enforces exactly-once reconciliation
+  await assertCase('T-G3-DUR-01: Durable D1 inference reservation record transitions correctly and enforces exactly-once reconciliation', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    const reservationKey = `RES-DUR-TEST-${Date.now()}`;
+
+    // 1. Reserve quota with durable record
+    const res = await reserveDailyAiQuotaInD1(d1Adapter, today, 150, reservationKey, '@cf/meta/llama-3.2-3b-instruct');
+    if (!res.allowed) throw new Error('Expected reservation to be allowed');
+
+    const initialDbRes = sqliteDb.prepare('SELECT status, reserved_neurons, actual_neurons FROM ai_inference_reservations WHERE id = ?').get(reservationKey);
+    if (!initialDbRes || initialDbRes.status !== 'reserved' || initialDbRes.reserved_neurons !== 150) {
+      throw new Error(`Expected durable reservation in reserved state, got: ${JSON.stringify(initialDbRes)}`);
+    }
+
+    // 2. Reconcile once
+    await reconcileDailyAiUsageInD1(
+      d1Adapter,
+      today,
+      150,
+      { neuronsConsumed: 75, promptTokens: 120, completionTokens: 60 },
+      reservationKey
+    );
+
+    const reconciledDbRes = sqliteDb.prepare('SELECT status, actual_neurons, prompt_tokens FROM ai_inference_reservations WHERE id = ?').get(reservationKey);
+    if (!reconciledDbRes || reconciledDbRes.status !== 'reconciled' || reconciledDbRes.actual_neurons !== 75) {
+      throw new Error(`Expected durable reservation in reconciled state, got: ${JSON.stringify(reconciledDbRes)}`);
+    }
+
+    // 3. Duplicate reconciliation attempt must be a no-op
+    await reconcileDailyAiUsageInD1(
+      d1Adapter,
+      today,
+      150,
+      { neuronsConsumed: 999, promptTokens: 999, completionTokens: 999 },
+      reservationKey
+    );
+
+    const afterDupDbRes = sqliteDb.prepare('SELECT status, actual_neurons FROM ai_inference_reservations WHERE id = ?').get(reservationKey);
+    if (afterDupDbRes.actual_neurons !== 75) {
+      throw new Error(`Duplicate reconciliation mutated row! Expected 75, got ${afterDupDbRes.actual_neurons}`);
+    }
+  });
+
+  // T-G3-DUR-02: Duplicate concurrency slot release is suppressed via reservationId tracking
+  await assertCase('T-G3-DUR-02: Duplicate concurrency slot release is suppressed via reservationId tracking', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    const reservationKey = `RES-REL-TEST-${Date.now()}`;
+
+    // Reserve 1 slot
+    await reserveDailyAiQuotaInD1(d1Adapter, today, 50, reservationKey, '@cf/meta/llama-3.2-3b-instruct');
+    const rowReserved = sqliteDb.prepare('SELECT active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    const activeBefore = rowReserved.active_inferences;
+
+    // First release
+    await releaseActiveInferenceInD1(d1Adapter, today, 0, reservationKey);
+    const rowReleased1 = sqliteDb.prepare('SELECT active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (rowReleased1.active_inferences !== activeBefore - 1) {
+      throw new Error(`Expected active_inferences to decrement to ${activeBefore - 1}, got ${rowReleased1.active_inferences}`);
+    }
+
+    const resRecord = sqliteDb.prepare('SELECT status FROM ai_inference_reservations WHERE id = ?').get(reservationKey);
+    if (resRecord.status !== 'released') throw new Error(`Expected status 'released', got ${resRecord.status}`);
+
+    // Second release with same reservationId must NOT decrement again
+    await releaseActiveInferenceInD1(d1Adapter, today, 0, reservationKey);
+    const rowReleased2 = sqliteDb.prepare('SELECT active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (rowReleased2.active_inferences !== rowReleased1.active_inferences) {
+      throw new Error(`Duplicate release decremented concurrency again! Before: ${rowReleased1.active_inferences}, After: ${rowReleased2.active_inferences}`);
+    }
+  });
+
+  // T-G3-DUR-03: Abandoned inference reservations (> 300s) are recovered and restore active_inferences
+  await assertCase('T-G3-DUR-03: Abandoned inference reservations (> 300s) are recovered and restore active_inferences', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    const reservationKey = `RES-ABANDONED-TEST-${Date.now()}`;
+    const pastTime = new Date(Date.now() - 600 * 1000).toISOString(); // 10 minutes ago
+
+    // Insert an abandoned reservation simulating a crashed worker
+    sqliteDb.prepare(
+      `INSERT INTO ai_inference_reservations (id, date_utc, model_id, reserved_neurons, status, created_at_utc, updated_at_utc)
+       VALUES (?, ?, '@cf/meta/llama-3.2-3b-instruct', 100, 'reserved', ?, ?)`
+    ).run(reservationKey, today, pastTime, pastTime);
+
+    sqliteDb.prepare(`UPDATE daily_ai_quotas SET active_inferences = active_inferences + 1 WHERE date_utc = ?`).run(today);
+    const activeBefore = sqliteDb.prepare('SELECT active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today).active_inferences;
+
+    // Run recovery
+    const recoveryRes = await recoverAbandonedInferenceReservationsInD1(d1Adapter, 300);
+    if (recoveryRes.recoveredCount < 1) {
+      throw new Error(`Expected at least 1 recovered reservation, got ${recoveryRes.recoveredCount}`);
+    }
+
+    const resRecord = sqliteDb.prepare('SELECT status FROM ai_inference_reservations WHERE id = ?').get(reservationKey);
+    if (resRecord.status !== 'abandoned') {
+      throw new Error(`Expected status 'abandoned', got ${resRecord.status}`);
+    }
+
+    const activeAfter = sqliteDb.prepare('SELECT active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today).active_inferences;
+    if (activeAfter !== activeBefore - 1) {
+      throw new Error(`Expected active_inferences decremented by 1, before=${activeBefore}, after=${activeAfter}`);
+    }
+  });
+
+  // T-G3-TEL-01: Usage telemetry correctly distinguishes measured provider tokens from estimated tokens
+  await assertCase('T-G3-TEL-01: Usage telemetry correctly distinguishes measured provider tokens from estimated tokens', async () => {
+    const inferenceResult = await executeModelInference(
+      { DB: d1Adapter, ENVIRONMENT: 'local_test' },
+      [{ role: 'user', content: 'Telemetry validation test message' }]
+    );
+    if (inferenceResult.usage.isMeasured !== false) {
+      throw new Error(`Expected local runner usage.isMeasured to be false (estimated), got: ${inferenceResult.usage.isMeasured}`);
+    }
+    if (typeof inferenceResult.usage.promptTokens !== 'number' || typeof inferenceResult.usage.completionTokens !== 'number') {
+      throw new Error('Expected promptTokens and completionTokens to be numbers');
     }
   });
 
