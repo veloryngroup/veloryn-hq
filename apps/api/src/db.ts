@@ -1711,96 +1711,7 @@ export interface DailyAiQuotaRecord {
   updatedAtUtc: string;
 }
 
-let g3SchemaEnsured = false;
-export async function ensureG3SchemaInD1(db: D1Database): Promise<void> {
-	if (g3SchemaEnsured) return;
-	try {
-		await db.prepare(`
-			CREATE TABLE IF NOT EXISTS daily_ai_quotas (
-				date_utc TEXT PRIMARY KEY,
-				neurons_consumed INTEGER NOT NULL DEFAULT 0,
-				requests_count INTEGER NOT NULL DEFAULT 0,
-				prompt_tokens INTEGER NOT NULL DEFAULT 0,
-				completion_tokens INTEGER NOT NULL DEFAULT 0,
-				neuron_ceiling INTEGER NOT NULL DEFAULT 10000,
-				active_inferences INTEGER NOT NULL DEFAULT 0,
-				updated_at_utc TEXT NOT NULL
-			)
-		`).run();
-
-		await db.prepare(`
-			CREATE TABLE IF NOT EXISTS agent_memories (
-				id TEXT PRIMARY KEY,
-				agent_id TEXT NOT NULL REFERENCES agents(id),
-				memory_type TEXT NOT NULL CHECK(memory_type IN ('episodic', 'semantic', 'fact', 'sop')),
-				task_id TEXT REFERENCES tasks(id),
-				context_topic TEXT NOT NULL,
-				content TEXT NOT NULL,
-				confidence REAL NOT NULL DEFAULT 1.0,
-				evidence_refs_json TEXT NOT NULL DEFAULT '[]',
-				created_at_utc TEXT NOT NULL
-			)
-		`).run();
-
-		await db.prepare(`
-			CREATE TABLE IF NOT EXISTS agent_metrics (
-				id TEXT PRIMARY KEY,
-				agent_id TEXT NOT NULL UNIQUE REFERENCES agents(id),
-				total_tasks_completed INTEGER NOT NULL DEFAULT 0,
-				total_turns_taken INTEGER NOT NULL DEFAULT 0,
-				total_prompt_tokens INTEGER NOT NULL DEFAULT 0,
-				total_completion_tokens INTEGER NOT NULL DEFAULT 0,
-				total_neurons_consumed INTEGER NOT NULL DEFAULT 0,
-				total_cost_myr_sen INTEGER NOT NULL DEFAULT 0,
-				is_measured INTEGER NOT NULL DEFAULT 0,
-				last_active_at_utc TEXT,
-				error_count INTEGER NOT NULL DEFAULT 0,
-				updated_at_utc TEXT NOT NULL
-			)
-		`).run();
-
-		await db.prepare(`
-			CREATE TABLE IF NOT EXISTS task_deliverables (
-				id TEXT PRIMARY KEY,
-				task_id TEXT NOT NULL REFERENCES tasks(id),
-				agent_id TEXT NOT NULL REFERENCES agents(id),
-				deliverable_type TEXT NOT NULL CHECK(deliverable_type IN ('report', 'story_script', 'fact_sheet', 'shot_manifest', 'product_dossier', 'financial_forecast', 'audit_memo', 'decision_proposal')),
-				title TEXT NOT NULL,
-				summary TEXT NOT NULL,
-				data_json TEXT NOT NULL,
-				evidence_sources_json TEXT NOT NULL DEFAULT '[]',
-				sha256_digest TEXT NOT NULL,
-				model_used TEXT NOT NULL DEFAULT '@cf/meta/llama-3.1-8b-instruct',
-				provider_used TEXT NOT NULL DEFAULT 'cloudflare_workers_ai',
-				neurons_consumed INTEGER NOT NULL DEFAULT 0,
-				is_measured INTEGER NOT NULL DEFAULT 0,
-				created_at_utc TEXT NOT NULL
-			)
-		`).run();
-
-		await db.prepare(`
-			CREATE TABLE IF NOT EXISTS meeting_transcripts (
-				id TEXT PRIMARY KEY,
-				meeting_id TEXT NOT NULL REFERENCES meetings(id),
-				turn_number INTEGER NOT NULL,
-				agent_id TEXT NOT NULL REFERENCES agents(id),
-				speech TEXT NOT NULL,
-				structured_action_json TEXT,
-				token_count INTEGER NOT NULL DEFAULT 0,
-				model_used TEXT NOT NULL DEFAULT '@cf/meta/llama-3.1-8b-instruct',
-				is_measured INTEGER NOT NULL DEFAULT 0,
-				created_at_utc TEXT NOT NULL
-			)
-		`).run();
-
-		g3SchemaEnsured = true;
-	} catch (err) {
-		console.error('[ENSURE_G3_SCHEMA_ERROR]', err);
-	}
-}
-
 export async function getDailyAiQuotaFromD1(db: D1Database, dateUtc?: string): Promise<DailyAiQuotaRecord> {
-	await ensureG3SchemaInD1(db);
   const targetDate = dateUtc || new Date().toISOString().split('T')[0] || '2026-11-30';
   const row = await db.prepare(
     'SELECT date_utc, neurons_consumed, requests_count, prompt_tokens, completion_tokens, neuron_ceiling, active_inferences, updated_at_utc FROM daily_ai_quotas WHERE date_utc = ?'
@@ -1850,7 +1761,6 @@ export async function reserveDailyAiQuotaInD1(
   dateUtc: string,
   estimatedNeurons = 1
 ): Promise<{ allowed: boolean; remainingNeurons: number; error?: string }> {
-	await ensureG3SchemaInD1(db);
   const now = new Date().toISOString();
   // Initialize row if not present
   await db.prepare(

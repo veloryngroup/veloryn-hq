@@ -27,7 +27,6 @@ import {
 	createTaskInD1,
 	type D1Database,
 	decideApprovalInD1,
-	ensureG3SchemaInD1,
 	failJobInD1,
 	getAgentMemoriesFromD1,
 	getAgentMetricsFromD1,
@@ -1023,7 +1022,6 @@ export default {
 			}
 
 			try {
-				await ensureG3SchemaInD1(env.DB as D1Database);
 				const nowUtc = new Date().toISOString();
 				// 1. Task 1: Mayurix Worlds Folklore Pilot Episode Script
 				const taskId1 = "TASK-G3-DEMO-MAYURIX-01";
