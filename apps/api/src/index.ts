@@ -1022,9 +1022,10 @@ export default {
 			}
 
 			try {
-				const nowUtc = new Date().toISOString();
+				const runTs = Date.now();
+				const nowUtc = new Date(runTs).toISOString();
 				// 1. Task 1: Mayurix Worlds Folklore Pilot Episode Script
-				const taskId1 = "TASK-G3-DEMO-MAYURIX-01";
+				const taskId1 = `TASK-G3-DEMO-MAYURIX-${runTs}`;
 				await (env.DB as D1Database).prepare(
 					`INSERT INTO tasks (id, business_unit_id, title, priority, status, owner_agent_id, created_at_utc, updated_at_utc)
 					 VALUES (?, 'MAYURIX', 'Pilot Episode Script: The Keris of the Sang Nila Utama', 1, 'in_progress', 'AG-CREAT-001', ?, ?)
@@ -1040,7 +1041,7 @@ export default {
 				);
 
 				// 2. Task 2: Skandora Picks Commercial Curation & Affiliate Dossier
-				const taskId2 = "TASK-G3-DEMO-SKANDORA-01";
+				const taskId2 = `TASK-G3-DEMO-SKANDORA-${runTs}`;
 				await (env.DB as D1Database).prepare(
 					`INSERT INTO tasks (id, business_unit_id, title, priority, status, owner_agent_id, created_at_utc, updated_at_utc)
 					 VALUES (?, 'SKANDORA', 'Commercial Analysis & Curation: Premium Multi-Clad Stainless Steel Cookware', 1, 'in_progress', 'AG-AFF-001', ?, ?)
@@ -1059,7 +1060,7 @@ export default {
 				const meeting1Res = await executeCollaborativeMeeting(
 					env.DB as D1Database,
 					{
-						meetingId: "MTG-G3-DEMO-MAYURIX-01",
+						meetingId: `MTG-G3-DEMO-MAYURIX-${runTs}`,
 						title: "Mayurix Worlds: Pilot Drama Script Review & Cultural Grounding",
 						businessUnitId: "MAYURIX",
 						agenda: [
@@ -1076,7 +1077,7 @@ export default {
 				const meeting2Res = await executeCollaborativeMeeting(
 					env.DB as D1Database,
 					{
-						meetingId: "MTG-G3-DEMO-SKANDORA-01",
+						meetingId: `MTG-G3-DEMO-SKANDORA-${runTs}`,
 						title: "Skandora Picks: Q1 Commercial Curation & High-Yield Affiliate Strategy",
 						businessUnitId: "SKANDORA",
 						agenda: [

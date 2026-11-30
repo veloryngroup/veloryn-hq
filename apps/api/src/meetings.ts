@@ -217,7 +217,14 @@ COLLABORATION MANDATES:
 			`INSERT INTO meeting_transcripts (
 				id, meeting_id, turn_number, agent_id, speech, structured_action_json,
 				token_count, model_used, is_measured, created_at_utc
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				speech = excluded.speech,
+				structured_action_json = excluded.structured_action_json,
+				token_count = excluded.token_count,
+				model_used = excluded.model_used,
+				is_measured = excluded.is_measured,
+				created_at_utc = excluded.created_at_utc`
 		).bind(
 			transcriptId,
 			meetingId,
