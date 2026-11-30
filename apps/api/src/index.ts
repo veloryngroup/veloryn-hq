@@ -113,7 +113,7 @@ export default {
 
 		const isOriginAllowed = Boolean(
 			origin &&
-				(allowedOrigins.includes(origin) || env?.ENVIRONMENT === "local_test"),
+			(allowedOrigins.includes(origin) || env?.ENVIRONMENT === "local_test"),
 		);
 		const matchedOrigin =
 			isOriginAllowed && origin
@@ -882,7 +882,7 @@ export default {
 						taskId,
 						auth.actorId || "founder",
 						body?.instruction ? String(body.instruction) : undefined,
-						env as unknown as { AI?: WorkerAiBinding; [key: string]: unknown }
+						env as unknown as { AI?: WorkerAiBinding;[key: string]: unknown }
 					);
 					if (!result.success) {
 						return new Response(JSON.stringify(result), { status: 400, headers });
@@ -916,7 +916,7 @@ export default {
 							agenda: body.agenda as string[],
 							participants: Array.isArray(body.participants) ? (body.participants as string[]) : undefined
 						},
-						env as unknown as { AI?: WorkerAiBinding; [key: string]: unknown }
+						env as unknown as { AI?: WorkerAiBinding;[key: string]: unknown }
 					);
 					return new Response(JSON.stringify(result), { status: 200, headers });
 				} catch (err) {
@@ -969,7 +969,7 @@ export default {
 			if (agent) {
 				try {
 					const chatInf = await executeModelInference(
-						env as unknown as { AI?: WorkerAiBinding; [key: string]: unknown },
+						env as unknown as { AI?: WorkerAiBinding;[key: string]: unknown },
 						[
 							{ role: "system", content: `${UNIVERSAL_SYSTEM_POLICY}\nYou are ${agent.roleName} (${agent.id}). Respond concisely and professionally in persona to an internal staff inquiry.` },
 							{ role: "user", content: securityCheck.sanitizedText }
@@ -1029,7 +1029,7 @@ export default {
 					taskId1,
 					auth.actorId || "founder",
 					"Draft a comprehensive 3-act pilot episode script integrating Malay folklore, historical grounding, and narrative dramatic tension.",
-					env as unknown as { AI?: WorkerAiBinding; [key: string]: unknown }
+					env as unknown as { AI?: WorkerAiBinding;[key: string]: unknown }
 				);
 
 				// 2. Task 2: Skandora Picks Commercial Curation & Affiliate Dossier
@@ -1045,7 +1045,7 @@ export default {
 					taskId2,
 					auth.actorId || "founder",
 					"Conduct a deep commercial and affiliate analysis of multi-clad stainless cookware with affiliate conversion projections.",
-					env as unknown as { AI?: WorkerAiBinding; [key: string]: unknown }
+					env as unknown as { AI?: WorkerAiBinding;[key: string]: unknown }
 				);
 
 				// 3. Meeting 1: Mayurix Pilot Production Meeting
@@ -1062,7 +1062,7 @@ export default {
 						],
 						participants: ["AG-COO-001", "AG-STRAT-001", "AG-CREAT-001", "AG-HIST-001", "AG-FIN-001", "AG-QA-001"]
 					},
-					env as unknown as { AI?: WorkerAiBinding; [key: string]: unknown }
+					env as unknown as { AI?: WorkerAiBinding;[key: string]: unknown }
 				);
 
 				// 4. Meeting 2: Skandora Commercial Curation Meeting
@@ -1079,7 +1079,7 @@ export default {
 						],
 						participants: ["AG-COO-001", "AG-STRAT-001", "AG-AFF-001", "AG-BD-001", "AG-FIN-001", "AG-QA-001"]
 					},
-					env as unknown as { AI?: WorkerAiBinding; [key: string]: unknown }
+					env as unknown as { AI?: WorkerAiBinding;[key: string]: unknown }
 				);
 
 				// 5. Fetch updated daily quota
@@ -1213,13 +1213,13 @@ export default {
 					env.DB as D1Database,
 					taskId,
 					body.status as
-						| "draft"
-						| "queued"
-						| "running"
-						| "awaiting_review"
-						| "blocked"
-						| "failed"
-						| "done",
+					| "draft"
+					| "queued"
+					| "running"
+					| "awaiting_review"
+					| "blocked"
+					| "failed"
+					| "done",
 					auth.actorId || "founder",
 				);
 				if (!res.success)
@@ -1432,7 +1432,7 @@ export default {
 						body.idempotencyKey,
 						body.type || "background_job",
 						(body.payload?.businessUnitId as "HQ" | "MAYURIX" | "SKANDORA") ||
-							"HQ",
+						"HQ",
 					);
 
 					if (!claim.claimed) {

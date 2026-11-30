@@ -615,19 +615,19 @@ function executeLocalInstructionRunner(messages: InferenceMessage[]): string {
 						]
 					}
 					: deliverableType === 'product_dossier'
-					? {
-						category: 'High-Ticket Curated Commerce',
-						focusItem: taskTitle,
-						evaluationCriteria: ['Quality Score', 'Supplier Reputation', 'Customer Feedback Ratio'],
-						estimatedEpcMyrSen: 320,
-						merchantAgreementStatus: 'Unverified - Requires Direct Merchant Confirmation',
-						organicSyndicationStrategy: 'Educational video comparison with transparent affiliate disclosure'
-					}
-					: {
-						topic: taskTitle,
-						evaluationScope: 'Governance, risk, and technical feasibility',
-						recommendation: 'Proceed within standard operating procedures and free-tier compute limits.'
-					}
+						? {
+							category: 'High-Ticket Curated Commerce',
+							focusItem: taskTitle,
+							evaluationCriteria: ['Quality Score', 'Supplier Reputation', 'Customer Feedback Ratio'],
+							estimatedEpcMyrSen: 320,
+							merchantAgreementStatus: 'Unverified - Requires Direct Merchant Confirmation',
+							organicSyndicationStrategy: 'Educational video comparison with transparent affiliate disclosure'
+						}
+						: {
+							topic: taskTitle,
+							evaluationScope: 'Governance, risk, and technical feasibility',
+							recommendation: 'Proceed within standard operating procedures and free-tier compute limits.'
+						}
 			},
 			sourcesAndGrounding: {
 				status: 'grounded_in_sop_and_input',

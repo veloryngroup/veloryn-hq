@@ -1768,55 +1768,55 @@ export async function reserveDailyAiQuotaInD1(
 		 VALUES (?, 0, 0, 0, 0, 10000, 0, ?)`
   ).bind(dateUtc, now).run();
 
-	// Atomic conditional reservation: checks ceiling and concurrency in a single atomic SQL statement
-	const updateRes = await db.prepare(
-		`UPDATE daily_ai_quotas
+  // Atomic conditional reservation: checks ceiling and concurrency in a single atomic SQL statement
+  const updateRes = await db.prepare(
+    `UPDATE daily_ai_quotas
 		 SET active_inferences = active_inferences + 1,
 		     neurons_consumed = neurons_consumed + ?,
 		     updated_at_utc = ?
 		 WHERE date_utc = ?
 		   AND (neurons_consumed + ?) <= neuron_ceiling
 		   AND active_inferences < 3`
-	).bind(estimatedNeurons, now, dateUtc, estimatedNeurons).run();
+  ).bind(estimatedNeurons, now, dateUtc, estimatedNeurons).run();
 
-	const changes = updateRes?.meta?.changes ?? (updateRes?.success ? 1 : 0);
-	if (changes === 0) {
-		// Reservation failed: inspect row atomically to determine exact failure cause
-		const row = await db.prepare(
-			'SELECT neurons_consumed, neuron_ceiling, active_inferences FROM daily_ai_quotas WHERE date_utc = ?'
-		).bind(dateUtc).first<{ neurons_consumed: number; neuron_ceiling: number; active_inferences: number }>();
+  const changes = updateRes?.meta?.changes ?? (updateRes?.success ? 1 : 0);
+  if (changes === 0) {
+    // Reservation failed: inspect row atomically to determine exact failure cause
+    const row = await db.prepare(
+      'SELECT neurons_consumed, neuron_ceiling, active_inferences FROM daily_ai_quotas WHERE date_utc = ?'
+    ).bind(dateUtc).first<{ neurons_consumed: number; neuron_ceiling: number; active_inferences: number }>();
 
-		const consumed = row?.neurons_consumed ?? 0;
-		const ceiling = row?.neuron_ceiling ?? 10000;
-		const active = row?.active_inferences ?? 0;
+    const consumed = row?.neurons_consumed ?? 0;
+    const ceiling = row?.neuron_ceiling ?? 10000;
+    const active = row?.active_inferences ?? 0;
 
-		if (active >= 3) {
-			return {
-				allowed: false,
-				remainingNeurons: Math.max(0, ceiling - consumed),
-				error: 'CONCURRENCY_LIMIT_REACHED: Maximum 3 concurrent free-tier inferences allowed.'
-			};
-		}
+    if (active >= 3) {
+      return {
+        allowed: false,
+        remainingNeurons: Math.max(0, ceiling - consumed),
+        error: 'CONCURRENCY_LIMIT_REACHED: Maximum 3 concurrent free-tier inferences allowed.'
+      };
+    }
 
-		return {
-			allowed: false,
-			remainingNeurons: Math.max(0, ceiling - consumed),
-			error: `FREE_QUOTA_EXHAUSTED: Daily free allocation of ${ceiling} Neurons exhausted (${consumed} consumed). Reserving ${estimatedNeurons} Neurons would exceed ceiling. Paid overflow strictly prohibited by RM0 invariant.`
-		};
-	}
+    return {
+      allowed: false,
+      remainingNeurons: Math.max(0, ceiling - consumed),
+      error: `FREE_QUOTA_EXHAUSTED: Daily free allocation of ${ceiling} Neurons exhausted (${consumed} consumed). Reserving ${estimatedNeurons} Neurons would exceed ceiling. Paid overflow strictly prohibited by RM0 invariant.`
+    };
+  }
 
-	// Succeeded: fetch updated remaining
-	const afterRow = await db.prepare(
-		'SELECT neurons_consumed, neuron_ceiling FROM daily_ai_quotas WHERE date_utc = ?'
-	).bind(dateUtc).first<{ neurons_consumed: number; neuron_ceiling: number }>();
+  // Succeeded: fetch updated remaining
+  const afterRow = await db.prepare(
+    'SELECT neurons_consumed, neuron_ceiling FROM daily_ai_quotas WHERE date_utc = ?'
+  ).bind(dateUtc).first<{ neurons_consumed: number; neuron_ceiling: number }>();
 
-	const currentConsumed = afterRow?.neurons_consumed ?? 0;
-	const currentCeiling = afterRow?.neuron_ceiling ?? 10000;
+  const currentConsumed = afterRow?.neurons_consumed ?? 0;
+  const currentCeiling = afterRow?.neuron_ceiling ?? 10000;
 
-	return {
-		allowed: true,
-		remainingNeurons: Math.max(0, currentCeiling - currentConsumed)
-	};
+  return {
+    allowed: true,
+    remainingNeurons: Math.max(0, currentCeiling - currentConsumed)
+  };
 }
 
 /**
@@ -1829,9 +1829,9 @@ export async function releaseActiveInferenceInD1(
 	dateUtc: string,
 	refundNeurons = 0
 ): Promise<void> {
-	const now = new Date().toISOString();
-	await db.prepare(
-		`UPDATE daily_ai_quotas
+  const now = new Date().toISOString();
+  await db.prepare(
+    `UPDATE daily_ai_quotas
 		 SET active_inferences = MAX(0, active_inferences - 1),
 		     neurons_consumed = MAX(0, neurons_consumed - ?),
 		     updated_at_utc = ?
@@ -1875,9 +1875,9 @@ export async function reconcileDailyAiUsageInD1(
 		reconciledInferenceReservations.add(reservationId);
 	}
 
-	const now = new Date().toISOString();
-	await db.prepare(
-		`UPDATE daily_ai_quotas
+  const now = new Date().toISOString();
+  await db.prepare(
+    `UPDATE daily_ai_quotas
 		 SET active_inferences = MAX(0, active_inferences - 1),
 		     neurons_consumed = MAX(0, neurons_consumed - ? + ?),
 		     requests_count = requests_count + 1,
@@ -1885,23 +1885,23 @@ export async function reconcileDailyAiUsageInD1(
 		     completion_tokens = completion_tokens + ?,
 		     updated_at_utc = ?
 		 WHERE date_utc = ?`
-	).bind(
-		reservedNeurons,
-		actualUsage.neuronsConsumed,
-		actualUsage.promptTokens,
-		actualUsage.completionTokens,
-		now,
-		dateUtc
-	).run();
+  ).bind(
+    reservedNeurons,
+    actualUsage.neuronsConsumed,
+    actualUsage.promptTokens,
+    actualUsage.completionTokens,
+    now,
+    dateUtc
+  ).run();
 }
 
 /**
  * Backwards-compatible legacy helper recording usage directly.
  */
 export async function recordDailyAiUsageInD1(
-	db: D1Database,
-	dateUtc: string,
-	usage: { neuronsConsumed: number; promptTokens: number; completionTokens: number }
+  db: D1Database,
+  dateUtc: string,
+  usage: { neuronsConsumed: number; promptTokens: number; completionTokens: number }
 ): Promise<void> {
-	return reconcileDailyAiUsageInD1(db, dateUtc, 0, usage);
+  return reconcileDailyAiUsageInD1(db, dateUtc, 0, usage);
 }
