@@ -48,6 +48,10 @@ export const MODEL_NEURON_RATES: Record<string, ModelNeuronRates> = {
 		inputNeuronsPerMillion: 7500,
 		outputNeuronsPerMillion: 22000
 	},
+	'@cf/mistral/mistral-7b-instruct-v0.1': {
+		inputNeuronsPerMillion: 22000,
+		outputNeuronsPerMillion: 66000
+	},
 	'@cf/mistral/mistral-7b-instruct-v0.2': {
 		inputNeuronsPerMillion: 22000,
 		outputNeuronsPerMillion: 66000
@@ -154,7 +158,7 @@ export const FREE_TIER_MODELS: Record<string, ModelPolicy> = {
 	'cf-mistral-7b': {
 		id: 'cf-mistral-7b',
 		providerId: 'cloudflare_workers_ai',
-		exactApiModel: '@cf/mistral/mistral-7b-instruct-v0.2',
+		exactApiModel: '@cf/mistral/mistral-7b-instruct-v0.1',
 		tier: 'free',
 		contextWindowTokens: 32768,
 		maxTokens: 2048,
@@ -162,7 +166,7 @@ export const FREE_TIER_MODELS: Record<string, ModelPolicy> = {
 		inputNeuronsPerMillion: 22000,
 		outputNeuronsPerMillion: 66000,
 		bestFor: 'creative',
-		description: 'Mistral 7B Instruct v0.2 on Cloudflare Workers AI. Rich creative drama, storytelling, and audience communications.'
+		description: 'Mistral 7B Instruct v0.1 on Cloudflare Workers AI. Rich creative drama, storytelling, and audience communications.'
 	},
 	'cf-qwen-1.5-7b': {
 		id: 'cf-qwen-1.5-7b',
@@ -337,11 +341,25 @@ export async function executeModelInference(
 		// A. Native Cloudflare Workers AI Binding (Production & Cloudflare Edge Runtime)
 		if (env.AI && typeof env.AI.run === 'function') {
 			provider = 'cloudflare_workers_ai_binding';
-			const aiRes = await env.AI.run(modelId, {
-				messages,
-				max_tokens: maxTokens,
-				temperature: options?.temperature ?? 0.3
-			}) as Record<string, unknown> | string;
+			let aiRes: Record<string, unknown> | string;
+			try {
+				aiRes = await env.AI.run(modelId, {
+					messages,
+					max_tokens: maxTokens,
+					temperature: options?.temperature ?? 0.3
+				}) as Record<string, unknown> | string;
+			} catch (primaryModelErr) {
+				if (modelId !== '@cf/meta/llama-3.1-8b-instruct') {
+					console.warn(`[WORKERS_AI_FALLBACK] Primary model ${modelId} failed, falling back to @cf/meta/llama-3.1-8b-instruct:`, primaryModelErr);
+					aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct', {
+						messages,
+						max_tokens: maxTokens,
+						temperature: options?.temperature ?? 0.3
+					}) as Record<string, unknown> | string;
+				} else {
+					throw primaryModelErr;
+				}
+			}
 
 			if (typeof aiRes === 'string') {
 				outputText = aiRes;
