@@ -115,7 +115,7 @@ cursor.executemany("INSERT OR REPLACE INTO agents (id, department, role_name, re
 
 # 3d. Approvals & Allowances (Golden Scenario A Baseline)
 cursor.execute("INSERT OR REPLACE INTO approvals (id, kind, business_unit_id, subject_id, subject_digest, scope_json, status, founder_actor_id, created_at_utc) VALUES ('APP-001', 'spend_allowance', 'HQ', 'ALW-TEST-001', 'DIGEST-A', '{}', 'approved', 'founder', '2026-11-28T00:00:00Z');")
-cursor.execute("INSERT OR REPLACE INTO allowances (id, approval_id, business_unit_id, provider_id, model_set_json, purpose, period_start_utc, period_end_utc, total_ceiling_myr_sen, per_call_ceiling_myr_sen, reserved_myr_sen, actual_myr_sen, auto_renew, status) VALUES ('ALW-TEST-001', 'APP-001', 'HQ', 'gateway_mock', '[\"mock-text\"]', 'G1 Local Test Allowance', '2026-11-28T00:00:00Z', '2026-12-05T00:00:00Z', 1000, 250, 275, 0, 0, 'active');")
+cursor.execute("INSERT OR REPLACE INTO allowances (id, approval_id, business_unit_id, provider_id, model_set_json, purpose, period_start_utc, period_end_utc, total_ceiling_myr_sen, per_call_ceiling_myr_sen, reserved_myr_sen, actual_myr_sen, auto_renew, status) VALUES ('ALW-TEST-001', 'APP-001', 'HQ', 'gateway_mock', '[\"mock-text\"]', 'G1 Local Test Allowance', '2026-11-28T00:00:00Z', '2026-12-05T00:00:00Z', 1000, 250, 0, 0, 0, 'active');")
 
 # 3e. Tasks with Dependency
 cursor.execute("INSERT OR REPLACE INTO tasks (id, business_unit_id, owner_agent_id, title, priority, status, dependencies_json, created_at_utc, updated_at_utc) VALUES ('TASK-001', 'MAYURIX', 'AG-CREAT-001', 'Draft Pilot Story Bible', 1, 'done', '[]', '2026-11-28T00:00:00Z', '2026-11-28T01:00:00Z');")
@@ -191,7 +191,7 @@ for t in tables:
 
 assert len(mismatched_tables) == 0, f"FAILED: Row count mismatch in tables: {mismatched_tables}"
 assert primary_capital == restored_capital == 20000, f"FAILED: Capital balance mismatch! Expected 20000 sen, got {restored_capital}"
-assert primary_reserved == restored_reserved == 275, f"FAILED: Reserved balance mismatch! Expected 275 sen, got {restored_reserved}"
+assert primary_reserved == restored_reserved == 0, f"FAILED: Reserved balance mismatch! Expected 0 sen, got {restored_reserved}"
 
 # Verify Event Digest Chain in Restored Database
 events = restored_cursor.execute("SELECT id, previous_digest, event_digest FROM event_log ORDER BY occurred_at_utc ASC;").fetchall()

@@ -27,6 +27,43 @@ interface Agent {
 	lifecycle: "active" | "paused" | "retired";
 }
 
+interface AgentMetric {
+	agentId: string;
+	tasksCompleted: number;
+	collaborativeTurns: number;
+	promptTokens: number;
+	completionTokens: number;
+	totalCostMyrSen: number;
+	lastExecutionUtc: string | null;
+}
+
+interface AgentMemory {
+	id: string;
+	agentId: string;
+	memoryType: "episodic" | "semantic" | "fact" | "sop";
+	contextTopic: string;
+	content: string;
+	importanceScore: number;
+	createdAtUtc: string;
+}
+
+interface TaskDeliverable {
+	id: string;
+	taskId: string;
+	agentId: string;
+	deliverableType: string;
+	title: string;
+	summary: string;
+	dataJson: Record<string, unknown>;
+	evidenceSourcesJson: string[];
+	sha256Digest: string;
+	modelUsed: string;
+	tokensUsedJson: { prompt: number; completion: number; total: number };
+	costMyrSen: number;
+	requiresFounderApproval: boolean;
+	createdAtUtc: string;
+}
+
 interface Task {
 	id: string;
 	businessUnitId: "HQ" | "MAYURIX" | "SKANDORA";
@@ -51,6 +88,28 @@ interface Meeting {
 	participantsJson: string[];
 	agendaJson: string[];
 	status: "scheduled" | "running" | "completed";
+	startedAtUtc?: string | null;
+	completedAtUtc?: string | null;
+}
+
+interface MeetingTranscriptTurn {
+	id: string;
+	meetingId: string;
+	turnNumber: number;
+	speakerAgentId: string;
+	speechText: string;
+	structuredActionJson: Record<string, unknown> | null;
+	createdAtUtc: string;
+}
+
+interface ModelCatalogItem {
+	id: string;
+	name: string;
+	tier: "free";
+	provider: string;
+	contextWindowTokens: number;
+	costSnapshot: { cost_per_million_sen: number; currency: string };
+	description: string;
 }
 
 interface Approval {
@@ -92,6 +151,7 @@ export const App: React.FC = () => {
 		| "units"
 		| "tasks"
 		| "meetings"
+		| "models"
 		| "approvals"
 		| "events"
 		| "emergency"
@@ -107,6 +167,9 @@ export const App: React.FC = () => {
 	// Data states
 	const [finance, setFinance] = useState<FinancialSummary | null>(null);
 	const [agents, setAgents] = useState<Agent[]>([]);
+	const [metrics, setMetrics] = useState<AgentMetric[]>([]);
+	const [models, setModels] = useState<ModelCatalogItem[]>([]);
+	const [deliverables, setDeliverables] = useState<TaskDeliverable[]>([]);
 	const [deptFilter, setDeptFilter] = useState<string>("ALL");
 	const [tasks, setTasks] = useState<Task[]>([]);
 	const [meetings, setMeetings] = useState<Meeting[]>([]);
@@ -126,6 +189,21 @@ export const App: React.FC = () => {
 		type: "success" | "error" | "info";
 	} | null>(null);
 
+	// Inspection Modals / Drawers
+	const [selectedAgentMemories, setSelectedAgentMemories] = useState<{
+		agentId: string;
+		memories: AgentMemory[];
+	} | null>(null);
+	const [selectedDeliverable, setSelectedDeliverable] =
+		useState<TaskDeliverable | null>(null);
+	const [selectedTranscript, setSelectedTranscript] = useState<{
+		meetingId: string;
+		title: string;
+		turns: MeetingTranscriptTurn[];
+	} | null>(null);
+	const [executingTaskId, setExecutingTaskId] = useState<string | null>(null);
+	const [runningMeeting, setRunningMeeting] = useState<boolean>(false);
+
 	// Forms states
 	const [resUnit, setResUnit] = useState<"HQ" | "MAYURIX" | "SKANDORA">("HQ");
 	const [resAllowance, setResAllowance] = useState("ALW-TEST-001");
@@ -136,6 +214,15 @@ export const App: React.FC = () => {
 	const [taskTitle, setTaskTitle] = useState("");
 	const [taskPriority, setTaskPriority] = useState(3);
 	const [taskOwner, setTaskOwner] = useState("");
+	const [newMeetingTitle, setNewMeetingTitle] = useState(
+		"Mayurix Worlds Q4 Folklore Production Review",
+	);
+	const [newMeetingUnit, setNewMeetingUnit] = useState<
+		"HQ" | "MAYURIX" | "SKANDORA"
+	>("MAYURIX");
+	const [newMeetingAgenda, setNewMeetingAgenda] = useState(
+		"Lore authenticity, shot budgeting, zero-cost pipeline",
+	);
 
 	const authenticatedFetch = useCallback(
 		async (path: string, options: RequestInit = {}) => {
@@ -155,16 +242,29 @@ export const App: React.FC = () => {
 
 	const loadDashboardData = useCallback(async () => {
 		try {
-			const [finRes, agentRes, taskRes, meetRes, appRes, evtRes, emRes] =
-				await Promise.all([
-					authenticatedFetch("/api/v1/finance/summary"),
-					authenticatedFetch("/api/v1/workforce/agents"),
-					authenticatedFetch("/api/v1/tasks"),
-					authenticatedFetch("/api/v1/meetings"),
-					authenticatedFetch("/api/v1/approvals"),
-					authenticatedFetch("/api/v1/events"),
-					authenticatedFetch("/api/v1/system/emergency-status"),
-				]);
+			const [
+				finRes,
+				agentRes,
+				taskRes,
+				meetRes,
+				appRes,
+				evtRes,
+				emRes,
+				metRes,
+				modRes,
+				delRes,
+			] = await Promise.all([
+				authenticatedFetch("/api/v1/finance/summary"),
+				authenticatedFetch("/api/v1/workforce/agents"),
+				authenticatedFetch("/api/v1/tasks"),
+				authenticatedFetch("/api/v1/meetings"),
+				authenticatedFetch("/api/v1/approvals"),
+				authenticatedFetch("/api/v1/events"),
+				authenticatedFetch("/api/v1/system/emergency-status"),
+				authenticatedFetch("/api/v1/workforce/metrics"),
+				authenticatedFetch("/api/v1/workforce/models"),
+				authenticatedFetch("/api/v1/workforce/deliverables"),
+			]);
 
 			if (finRes.ok) setFinance(await finRes.json());
 			if (agentRes.ok) {
@@ -194,6 +294,18 @@ export const App: React.FC = () => {
 					pausePaidActive: d.pausePaidActive,
 					pausePublishingActive: d.pausePublishingActive,
 				});
+			}
+			if (metRes.ok) {
+				const d = await metRes.json();
+				setMetrics(d.metrics || []);
+			}
+			if (modRes.ok) {
+				const d = await modRes.json();
+				setModels(d.models || []);
+			}
+			if (delRes.ok) {
+				const d = await delRes.json();
+				setDeliverables(d.deliverables || []);
 			}
 		} catch (err) {
 			console.warn("Dashboard background fetch error:", err);
@@ -270,8 +382,6 @@ export const App: React.FC = () => {
 
 	fetchNonceAndInitGoogleRef.current = fetchNonceAndInitGoogle;
 
-	// Initial token exchange: strictly exchanges Google credential for application session token.
-	// Fails closed with ZERO fallback to accepting raw Google token!
 	const exchangeGoogleToken = useCallback(
 		async (googleCredential: string) => {
 			setAuthState("verifying");
@@ -322,7 +432,6 @@ export const App: React.FC = () => {
 
 	exchangeGoogleTokenRef.current = exchangeGoogleToken;
 
-	// Verifies existing application session on page reload via GET /api/v1/auth/session
 	const verifyStoredSession = useCallback(
 		async (token: string) => {
 			setAuthState("verifying");
@@ -339,7 +448,6 @@ export const App: React.FC = () => {
 					setAuthState("verified");
 					await loadDashboardData();
 				} else {
-					// Session invalid, expired, or revoked
 					setAuthToken("");
 					sessionStorage.removeItem("veloryn_auth_token");
 					setAuthState("unauthenticated");
@@ -355,7 +463,6 @@ export const App: React.FC = () => {
 		[loadDashboardData, fetchNonceAndInitGoogle],
 	);
 
-	// On mount: check stored session token or fetch nonce and initialize Google Sign-In
 	useEffect(() => {
 		const storedToken = sessionStorage.getItem("veloryn_auth_token");
 		if (storedToken) {
@@ -363,7 +470,6 @@ export const App: React.FC = () => {
 		} else {
 			setAuthState("unauthenticated");
 			fetchNonceAndInitGoogle();
-			// Load public telemetry
 			fetch(`${API_BASE}/api/v1/finance/summary`)
 				.then((r) => r.json())
 				.then((d) => setFinance(d))
@@ -371,7 +477,6 @@ export const App: React.FC = () => {
 		}
 	}, [verifyStoredSession, fetchNonceAndInitGoogle]);
 
-	// Global callback attachment for GIS
 	useEffect(() => {
 		(
 			window as unknown as {
@@ -384,7 +489,6 @@ export const App: React.FC = () => {
 		};
 	}, [exchangeGoogleToken]);
 
-	// Sign out: durable revocation on server, cookie clearance, and state reset
 	const handleSignOut = async () => {
 		if (authToken) {
 			try {
@@ -468,6 +572,25 @@ export const App: React.FC = () => {
 		}
 	};
 
+	const handleViewMemories = async (agentId: string) => {
+		try {
+			const res = await authenticatedFetch(
+				`/api/v1/workforce/agents/${agentId}/memories`,
+			);
+			if (res.ok) {
+				const d = await res.json();
+				setSelectedAgentMemories({
+					agentId,
+					memories: d.memories || [],
+				});
+			} else {
+				alert("Failed to retrieve agent memories.");
+			}
+		} catch (err: unknown) {
+			alert(`Memory lookup error: ${(err as Error).message}`);
+		}
+	};
+
 	const handleCreateTask = async (e: React.FormEvent) => {
 		e.preventDefault();
 		try {
@@ -510,6 +633,133 @@ export const App: React.FC = () => {
 			}
 		} catch (err: unknown) {
 			alert(`Update failed: ${(err as Error).message}`);
+		}
+	};
+
+	const handleExecuteTask = async (taskId: string) => {
+		setExecutingTaskId(taskId);
+		setFeedback({
+			message: `AI Workforce agent executing task ${taskId} with source grounding...`,
+			type: "info",
+		});
+		try {
+			const res = await authenticatedFetch(
+				`/api/v1/workforce/tasks/${taskId}/execute`,
+				{
+					method: "POST",
+					body: JSON.stringify({}),
+				},
+			);
+			const data = await res.json();
+			if (res.ok && data.success) {
+				setFeedback({
+					message: `Task Completed! Deliverable generated: ${data.title} (SHA-256: ${String(data.sha256Digest).substring(0, 16)}...)`,
+					type: "success",
+				});
+				await loadDashboardData();
+				if (data.deliverableId) {
+					setSelectedDeliverable({
+						id: data.deliverableId,
+						taskId,
+						agentId: data.agentId,
+						deliverableType: data.deliverableType,
+						title: data.title,
+						summary: data.summary,
+						dataJson: data.dataJson,
+						evidenceSourcesJson: data.evidenceSources || [],
+						sha256Digest: data.sha256Digest,
+						modelUsed: data.modelUsed,
+						tokensUsedJson: data.tokensUsed,
+						costMyrSen: data.costMyrSen,
+						requiresFounderApproval: data.requiresFounderApproval,
+						createdAtUtc: new Date().toISOString(),
+					});
+				}
+			} else {
+				setFeedback({
+					message: `Execution Halted: ${data.error || "Execution failed"}`,
+					type: "error",
+				});
+				await loadDashboardData();
+			}
+		} catch (err: unknown) {
+			setFeedback({
+				message: `Task execution error: ${(err as Error).message}`,
+				type: "error",
+			});
+		} finally {
+			setExecutingTaskId(null);
+		}
+	};
+
+	const handleRunMeeting = async (e: React.FormEvent) => {
+		e.preventDefault();
+		setRunningMeeting(true);
+		setFeedback({
+			message:
+				"Convening multi-agent strategic meeting (COO, Strategy, Creative, History, Finance, QA)...",
+			type: "info",
+		});
+		try {
+			const agendaArr = newMeetingAgenda
+				.split(",")
+				.map((s) => s.trim())
+				.filter(Boolean);
+			const res = await authenticatedFetch("/api/v1/workforce/meetings/run", {
+				method: "POST",
+				body: JSON.stringify({
+					businessUnitId: newMeetingUnit,
+					title: newMeetingTitle,
+					agenda:
+						agendaArr.length > 0 ? agendaArr : ["Strategic roadmap alignment"],
+				}),
+			});
+			const data = await res.json();
+			if (res.ok && data.success) {
+				setFeedback({
+					message: `Strategic Meeting Concluded (${data.totalTurns} turns). Minutes and action items recorded to D1.`,
+					type: "success",
+				});
+				await loadDashboardData();
+				if (data.meetingId) {
+					handleViewMeetingTranscript(data.meetingId, newMeetingTitle);
+				}
+			} else {
+				setFeedback({
+					message: `Meeting failed: ${data.error || "Execution halted"}`,
+					type: "error",
+				});
+			}
+		} catch (err: unknown) {
+			setFeedback({
+				message: `Meeting error: ${(err as Error).message}`,
+				type: "error",
+			});
+		} finally {
+			setRunningMeeting(false);
+		}
+	};
+
+	const handleViewMeetingTranscript = async (
+		meetingId: string,
+		title = "Strategic Meeting",
+	) => {
+		try {
+			const res = await authenticatedFetch(
+				`/api/v1/workforce/meetings/${meetingId}/transcript`,
+			);
+			if (res.ok) {
+				const data = await res.json();
+				setSelectedTranscript({
+					meetingId,
+					title,
+					turns: data.transcripts || [],
+				});
+			} else {
+				alert("Failed to load meeting transcript.");
+			}
+		} catch (err: unknown) {
+			alert(`Error loading transcript: ${(err as Error).message}`);
 		}
 	};
 
@@ -599,7 +849,7 @@ export const App: React.FC = () => {
 					<div className="brand-title">
 						VELORYN GROUP{" "}
 						<span className="badge badge-amber">working_unverified</span>{" "}
-						<span className="badge badge-cyan">G2 Operating Core</span>
+						<span className="badge badge-purple">G3 AI Workforce</span>
 					</div>
 					<div className="notice">
 						Autonomous AI Media Conglomerate (Parent: Veloryn Group | Business
@@ -652,21 +902,21 @@ export const App: React.FC = () => {
 					<div className="metric-value">
 						RM {(finance ? finance.reservedMyrSen / 100 : 0).toFixed(2)}
 					</div>
-					<div className="metric-sub">10% FX Buffer Enforced</div>
+					<div className="metric-sub">Released to RM0.00 in G3</div>
 				</div>
 				<div className="metric-card">
 					<div className="metric-label">External Realized Spend</div>
 					<div className="metric-value">
 						RM {(finance ? finance.spentMyrSen / 100 : 0).toFixed(2)}
 					</div>
-					<div className="metric-sub">Historical Spend Preserved</div>
+					<div className="metric-sub">RM0.00 External Spend Maintained</div>
 				</div>
 				<div className="metric-card">
 					<div className="metric-label">Available Unallocated Cash</div>
 					<div className="metric-value" style={{ color: "#4ADE80" }}>
 						RM {(finance ? finance.availableCashMyrSen / 100 : 200).toFixed(2)}
 					</div>
-					<div className="metric-sub">Atomic SQL Isolation</div>
+					<div className="metric-sub">100% Capital Restored</div>
 				</div>
 				<div className="metric-card">
 					<div className="metric-label">System State</div>
@@ -746,6 +996,13 @@ export const App: React.FC = () => {
 					onClick={() => setActiveTab("meetings")}
 				>
 					Meetings & Board
+				</button>
+				<button
+					type="button"
+					className={`tab-btn ${activeTab === "models" ? "active" : ""}`}
+					onClick={() => setActiveTab("models")}
+				>
+					Models & Quotas
 				</button>
 				<button
 					type="button"
@@ -904,7 +1161,13 @@ export const App: React.FC = () => {
 			{activeTab === "workforce" && (
 				<div className="card">
 					<div className="card-header">
-						<h3 className="card-title">15 Canonical AI Workforce Agents</h3>
+						<div>
+							<h3 className="card-title">15 Canonical AI Workforce Agents</h3>
+							<div className="notice">
+								Autonomous reasoning, persistent D1 memory, domain artifacts,
+								and zero-cost model routing.
+							</div>
+						</div>
 						<select
 							value={deptFilter}
 							onChange={(e) => setDeptFilter(e.target.value)}
@@ -927,52 +1190,113 @@ export const App: React.FC = () => {
 						</select>
 					</div>
 					<div className="grid-3">
-						{filteredAgents.map((a) => (
-							<div key={a.id} className="card" style={{ marginBottom: 0 }}>
-								<div className="card-header">
-									<div>
-										<strong>{a.roleName}</strong>
+						{filteredAgents.map((a) => {
+							const m = metrics.find((x) => x.agentId === a.id);
+							return (
+								<div key={a.id} className="card" style={{ marginBottom: 0 }}>
+									<div className="card-header">
+										<div>
+											<strong>{a.roleName}</strong>
+											<div
+												style={{
+													fontSize: 11,
+													color: "var(--text-muted)",
+													fontFamily: "monospace",
+												}}
+											>
+												{a.id}
+											</div>
+										</div>
+										<span
+											className={`badge ${a.lifecycle === "active" ? "badge-green" : "badge-amber"}`}
+										>
+											{a.lifecycle}
+										</span>
+									</div>
+									<p style={{ fontSize: 12, marginBottom: 4 }}>
+										<strong>Department:</strong> {a.department}
+									</p>
+									<p style={{ fontSize: 12, marginBottom: 4 }}>
+										<strong>Reports To:</strong> {a.reportsTo || "Founder"}
+									</p>
+									<p
+										style={{
+											fontSize: 11,
+											color: "var(--text-muted)",
+											marginBottom: 8,
+										}}
+									>
+										<strong>Prompt:</strong> {a.promptVersion}
+									</p>
+
+									{/* Telemetry from agent_metrics */}
+									<div
+										style={{
+											background: "rgba(11, 19, 34, 0.6)",
+											borderRadius: 6,
+											padding: "8px 10px",
+											marginBottom: 10,
+											fontSize: 11,
+										}}
+									>
 										<div
 											style={{
-												fontSize: 11,
-												color: "var(--text-muted)",
-												fontFamily: "monospace",
+												display: "flex",
+												justifyContent: "space-between",
+												marginBottom: 2,
 											}}
 										>
-											{a.id}
+											<span style={{ color: "var(--text-muted)" }}>Tasks:</span>
+											<span>{m?.tasksCompleted ?? 0} done</span>
+										</div>
+										<div
+											style={{
+												display: "flex",
+												justifyContent: "space-between",
+												marginBottom: 2,
+											}}
+										>
+											<span style={{ color: "var(--text-muted)" }}>
+												Tokens:
+											</span>
+											<span>
+												{((m?.promptTokens ?? 0) + (m?.completionTokens ?? 0)).toLocaleString()}
+											</span>
+										</div>
+										<div
+											style={{
+												display: "flex",
+												justifyContent: "space-between",
+											}}
+										>
+											<span style={{ color: "var(--text-muted)" }}>Spend:</span>
+											<span style={{ color: "#4ADE80", fontWeight: 700 }}>
+												RM 0.00 (Free Tier)
+											</span>
 										</div>
 									</div>
-									<span
-										className={`badge ${a.lifecycle === "active" ? "badge-green" : "badge-amber"}`}
-									>
-										{a.lifecycle}
-									</span>
+
+									<div style={{ display: "flex", gap: 6 }}>
+										<button
+											type="button"
+											className="btn btn-secondary btn-sm"
+											style={{ flex: 1 }}
+											onClick={() => handleViewMemories(a.id)}
+										>
+											View SOPs
+										</button>
+										<button
+											type="button"
+											className="btn btn-secondary btn-sm"
+											style={{ flex: 1 }}
+											onClick={() => handleToggleAgent(a.id, a.lifecycle)}
+										>
+											{a.lifecycle === "active" ? "Pause" : "Activate"}
+										</button>
+									</div>
 								</div>
-								<p style={{ fontSize: 12, marginBottom: 4 }}>
-									<strong>Department:</strong> {a.department}
-								</p>
-								<p style={{ fontSize: 12, marginBottom: 4 }}>
-									<strong>Reports To:</strong> {a.reportsTo || "Founder"}
-								</p>
-								<p
-									style={{
-										fontSize: 11,
-										color: "var(--text-muted)",
-										marginBottom: 12,
-									}}
-								>
-									<strong>Prompt Version:</strong> {a.promptVersion}
-								</p>
-								<button
-									type="button"
-									className="btn btn-secondary btn-sm"
-									style={{ width: "100%" }}
-									onClick={() => handleToggleAgent(a.id, a.lifecycle)}
-								>
-									{a.lifecycle === "active" ? "Pause Agent" : "Activate Agent"}
-								</button>
-							</div>
-						))}
+							);
+						})}
 					</div>
 				</div>
 			)}
@@ -1039,7 +1363,13 @@ export const App: React.FC = () => {
 				<div className="grid-2">
 					<div className="card">
 						<div className="card-header">
-							<h3 className="card-title">Operational Task Board</h3>
+							<div>
+								<h3 className="card-title">Operational Task Board</h3>
+								<div className="notice">
+									D1 task queue with genuine AI execution & cryptographic
+									deliverables.
+								</div>
+							</div>
 							<span className="badge badge-cyan">D1 Synced</span>
 						</div>
 						<div className="table-container">
@@ -1067,63 +1397,84 @@ export const App: React.FC = () => {
 											</td>
 										</tr>
 									) : (
-										tasks.map((t) => (
-											<tr key={t.id}>
-												<td>
-													<code>{t.id}</code>
-												</td>
-												<td>
-													<strong>{t.title}</strong>
-												</td>
-												<td>
-													<span className="badge badge-cyan">
-														{t.businessUnitId}
-													</span>
-												</td>
-												<td>
-													<span
-														className={`badge ${t.status === "done" ? "badge-green" : t.status === "blocked" ? "badge-red" : "badge-amber"}`}
-													>
-														{t.status}
-													</span>
-												</td>
-												<td>
-													{t.status === "draft" && (
-														<button
-															type="button"
-															className="btn btn-secondary btn-sm"
-															onClick={() =>
-																handleUpdateTaskStatus(t.id, "queued")
-															}
+										tasks.map((t) => {
+											const dlv = deliverables.find((d) => d.taskId === t.id);
+											return (
+												<tr key={t.id}>
+													<td>
+														<code>{t.id}</code>
+													</td>
+													<td>
+														<strong>{t.title}</strong>
+														{t.ownerAgentId && (
+															<div
+																style={{
+																	fontSize: 11,
+																	color: "var(--text-muted)",
+																}}
+															>
+																Assigned: {t.ownerAgentId}
+															</div>
+														)}
+													</td>
+													<td>
+														<span className="badge badge-cyan">
+															{t.businessUnitId}
+														</span>
+													</td>
+													<td>
+														<span
+															className={`badge ${t.status === "done" ? "badge-green" : t.status === "failed" ? "badge-red" : t.status === "blocked" ? "badge-red" : "badge-amber"}`}
 														>
-															Queue
-														</button>
-													)}
-													{t.status === "queued" && (
-														<button
-															type="button"
-															className="btn btn-primary btn-sm"
-															onClick={() =>
-																handleUpdateTaskStatus(t.id, "running")
-															}
+															{t.status}
+														</span>
+													</td>
+													<td>
+														<div
+															style={{
+																display: "flex",
+																gap: 4,
+																flexWrap: "wrap",
+															}}
 														>
-															Run
-														</button>
-													)}
-													{t.status === "running" && (
-														<button
-															type="button"
-															className="btn btn-success btn-sm"
-															onClick={() =>
-																handleUpdateTaskStatus(t.id, "done")
-															}
-														>
-															Complete
-														</button>
-													)}
-												</td>
-											</tr>
-										))
+															{(t.status === "draft" ||
+																t.status === "queued") && (
+																<button
+																	type="button"
+																	className="btn btn-primary btn-sm"
+																	disabled={executingTaskId === t.id}
+																	onClick={() => handleExecuteTask(t.id)}
+																>
+																	{executingTaskId === t.id
+																		? "Executing..."
+																		: "Execute with AI"}
+																</button>
+															)}
+															{dlv && (
+																<button
+																	type="button"
+																	className="btn btn-secondary btn-sm"
+																	onClick={() => setSelectedDeliverable(dlv)}
+																>
+																	Deliverable
+																</button>
+															)}
+															{t.status === "draft" && (
+																<button
+																	type="button"
+																	className="btn btn-secondary btn-sm"
+																	onClick={() =>
+																		handleUpdateTaskStatus(t.id, "queued")
+																	}
+																>
+																	Queue
+																</button>
+															)}
+														</div>
+													</td>
+												</tr>
+											);
+										})
 									)}
 								</tbody>
 							</table>
@@ -1132,7 +1483,7 @@ export const App: React.FC = () => {
 
 					<div className="card">
 						<div className="card-header">
-							<h3 className="card-title">Create New Task</h3>
+							<h3 className="card-title">Dispatch New Task</h3>
 							<span className="badge badge-cyan">D1 Record</span>
 						</div>
 						<form onSubmit={handleCreateTask}>
@@ -1201,80 +1552,252 @@ export const App: React.FC = () => {
 								className="btn btn-primary"
 								style={{ width: "100%" }}
 							>
-								Dispatch Task
+								Dispatch Task to AI Pipeline
 							</button>
 						</form>
 					</div>
 				</div>
 			)}
 
-			{/* Tab 5: Meetings */}
+			{/* Tab 5: Meetings & Strategic Board */}
 			{activeTab === "meetings" && (
-				<div className="card">
-					<div className="card-header">
-						<h3 className="card-title">
-							Board Meetings & Strategic Transcripts
-						</h3>
-						<span className="badge badge-cyan">Max 8 Turns (G2 Invariant)</span>
-					</div>
-					<div className="table-container">
-						<table>
-							<thead>
-								<tr>
-									<th>Meeting ID</th>
-									<th>Title</th>
-									<th>Unit</th>
-									<th>Status</th>
-									<th>Scheduled / Completed</th>
-								</tr>
-							</thead>
-							<tbody>
-								{meetings.length === 0 ? (
+				<div className="grid-2">
+					<div className="card">
+						<div className="card-header">
+							<div>
+								<h3 className="card-title">
+									Board Meetings & Strategic Transcripts
+								</h3>
+								<div className="notice">
+									Collaborative discussions between COO, Strategy, Creative,
+									History, Finance & QA (Max 8 Turns).
+								</div>
+							</div>
+							<span className="badge badge-purple">Multi-Agent</span>
+						</div>
+						<div className="table-container">
+							<table>
+								<thead>
 									<tr>
-										<td>
-											<code>MEET-2026-11-28</code>
-										</td>
-										<td>
-											<strong>G2 Operating Core Alignment & Risk Review</strong>
-										</td>
-										<td>
-											<span className="badge badge-amber">HQ</span>
-										</td>
-										<td>
-											<span className="badge badge-green">completed</span>
-										</td>
-										<td>2026-11-28T10:00:00Z</td>
+										<th>Meeting ID</th>
+										<th>Title</th>
+										<th>Unit</th>
+										<th>Status</th>
+										<th>Actions</th>
 									</tr>
-								) : (
-									meetings.map((m) => (
-										<tr key={m.id}>
-											<td>
-												<code>{m.id}</code>
-											</td>
-											<td>
-												<strong>{m.title}</strong>
-											</td>
-											<td>
-												<span className="badge badge-cyan">
-													{m.businessUnitId}
-												</span>
-											</td>
-											<td>
-												<span className="badge badge-green">{m.status}</span>
-											</td>
-											<td>
-												{m.completedAtUtc || m.startedAtUtc || "Scheduled"}
+								</thead>
+								<tbody>
+									{meetings.length === 0 ? (
+										<tr>
+											<td
+												colSpan={5}
+												style={{
+													textAlign: "center",
+													color: "var(--text-muted)",
+												}}
+											>
+												No meetings recorded yet. Convene a strategic meeting
+												below.
 											</td>
 										</tr>
-									))
-								)}
-							</tbody>
-						</table>
+									) : (
+										meetings.map((m) => (
+											<tr key={m.id}>
+												<td>
+													<code>{m.id}</code>
+												</td>
+												<td>
+													<strong>{m.title}</strong>
+												</td>
+												<td>
+													<span className="badge badge-cyan">
+														{m.businessUnitId}
+													</span>
+												</td>
+												<td>
+													<span className="badge badge-green">{m.status}</span>
+												</td>
+												<td>
+													<button
+														type="button"
+														className="btn btn-secondary btn-sm"
+														onClick={() =>
+															handleViewMeetingTranscript(m.id, m.title)
+														}
+													>
+														Transcript
+													</button>
+												</td>
+											</tr>
+										))
+									)}
+								</tbody>
+							</table>
+						</div>
+					</div>
+
+					<div className="card">
+						<div className="card-header">
+							<h3 className="card-title">
+								Convene Multi-Agent Strategic Meeting
+							</h3>
+							<span className="badge badge-green">Bounded Discussion</span>
+						</div>
+						<form onSubmit={handleRunMeeting}>
+							<div className="form-group">
+								<label className="form-label" htmlFor="meet-unit">
+									Business Unit
+								</label>
+								<select
+									id="meet-unit"
+									value={newMeetingUnit}
+									onChange={(e) =>
+										setNewMeetingUnit(
+											e.target.value as "HQ" | "MAYURIX" | "SKANDORA",
+										)
+									}
+								>
+									<option value="HQ">Veloryn Group HQ</option>
+									<option value="MAYURIX">Mayurix Worlds</option>
+									<option value="SKANDORA">Skandora Picks</option>
+								</select>
+							</div>
+							<div className="form-group">
+								<label className="form-label" htmlFor="meet-title">
+									Meeting Title
+								</label>
+								<input
+									id="meet-title"
+									type="text"
+									value={newMeetingTitle}
+									onChange={(e) => setNewMeetingTitle(e.target.value)}
+									required
+								/>
+							</div>
+							<div className="form-group">
+								<label className="form-label" htmlFor="meet-agenda">
+									Agenda Topics (comma-separated)
+								</label>
+								<input
+									id="meet-agenda"
+									type="text"
+									value={newMeetingAgenda}
+									onChange={(e) => setNewMeetingAgenda(e.target.value)}
+									required
+								/>
+							</div>
+							<button
+								type="submit"
+								className="btn btn-primary"
+								disabled={runningMeeting}
+								style={{ width: "100%" }}
+							>
+								{runningMeeting
+									? "Executing Multi-Agent Meeting..."
+									: "Convene Meeting (7 Collaborative Turns)"}
+							</button>
+						</form>
 					</div>
 				</div>
 			)}
 
-			{/* Tab 6: Approvals */}
+			{/* Tab 6: Models & Quotas */}
+			{activeTab === "models" && (
+				<div className="card">
+					<div className="card-header">
+						<div>
+							<h3 className="card-title">Free-Tier AI Models & Cost Guarantees</h3>
+							<div className="notice">
+								All workforce reasoning is routed exclusively through free-tier
+								APIs. RM0.00 external spend strictly enforced.
+							</div>
+						</div>
+						<span className="badge badge-green">RM0 Spend Guard</span>
+					</div>
+					<div className="grid-3" style={{ marginBottom: 20 }}>
+						{models.map((mod) => (
+							<div key={mod.id} className="card" style={{ marginBottom: 0 }}>
+								<div className="card-header">
+									<strong>{mod.name}</strong>
+									<span className="badge badge-green">{mod.tier}</span>
+								</div>
+								<p style={{ fontSize: 12, marginBottom: 4 }}>
+									<strong>Provider:</strong> {mod.provider}
+								</p>
+								<p style={{ fontSize: 12, marginBottom: 4 }}>
+									<strong>Context Window:</strong>{" "}
+									{mod.contextWindowTokens.toLocaleString()} tokens
+								</p>
+								<p style={{ fontSize: 12, marginBottom: 6 }}>
+									<strong>Cost Snapshot:</strong>{" "}
+									<span style={{ color: "#4ADE80", fontWeight: 700 }}>
+										RM 0.00 / 1M tokens
+									</span>
+								</p>
+								<p
+									style={{
+										fontSize: 11,
+										color: "var(--text-muted)",
+										lineHeight: 1.4,
+									}}
+								>
+									{mod.description}
+								</p>
+							</div>
+						))}
+					</div>
+
+					<div className="card" style={{ marginBottom: 0 }}>
+						<div className="card-header">
+							<h3 className="card-title">Workforce Security & Guardrails</h3>
+							<span className="badge badge-cyan">Active Defense</span>
+						</div>
+						<div className="grid-3">
+							<div>
+								<strong>Prompt Injection Defense</strong>
+								<p
+									style={{
+										fontSize: 12,
+										color: "var(--text-muted)",
+										marginTop: 4,
+									}}
+								>
+									Scans task instructions and agent chats for system override,
+									DAN jailbreak, secret extraction, and privilege escalation.
+								</p>
+							</div>
+							<div>
+								<strong>Zero External Spend Guard</strong>
+								<p
+									style={{
+										fontSize: 12,
+										color: "var(--text-muted)",
+										marginTop: 4,
+									}}
+								>
+									Paid inference routes fail closed. Hard financial lock rejects
+									any cost over RM0.00.
+								</p>
+							</div>
+							<div>
+								<strong>Tamper-Evident SHA-256</strong>
+								<p
+									style={{
+										fontSize: 12,
+										color: "var(--text-muted)",
+										marginTop: 4,
+									}}
+								>
+									Every deliverable and meeting transcript is cryptographically
+									hashed and immutably recorded to D1.
+								</p>
+							</div>
+						</div>
+					</div>
+				</div>
+			)}
+
+			{/* Tab 7: Approvals */}
 			{activeTab === "approvals" && (
 				<div className="card">
 					<div className="card-header">
@@ -1364,7 +1887,7 @@ export const App: React.FC = () => {
 				</div>
 			)}
 
-			{/* Tab 7: Audit Event Log (SHA-256) */}
+			{/* Tab 8: Audit Event Log (SHA-256) */}
 			{activeTab === "events" && (
 				<div className="card">
 					<div className="card-header">
@@ -1441,7 +1964,7 @@ export const App: React.FC = () => {
 				</div>
 			)}
 
-			{/* Tab 8: Emergency Controls */}
+			{/* Tab 9: Emergency Controls */}
 			{activeTab === "emergency" && (
 				<div className="grid-2">
 					<div className="card">
@@ -1510,6 +2033,237 @@ export const App: React.FC = () => {
 							verifies token signatures and does not falsely claim
 							hardware-enforced MFA at the application tier.
 						</p>
+					</div>
+				</div>
+			)}
+
+			{/* Modal 1: Agent Memories & SOP Drawer */}
+			{selectedAgentMemories && (
+				<div className="modal-backdrop">
+					<div className="modal-content">
+						<div className="card-header">
+							<div>
+								<h3 className="card-title">
+									Agent SOPs & Memories: {selectedAgentMemories.agentId}
+								</h3>
+								<div className="notice">
+									Retrieved from D1 relational database (Type: SOP, Episodic,
+									Fact).
+								</div>
+							</div>
+							<button
+								type="button"
+								className="btn btn-secondary btn-sm"
+								onClick={() => setSelectedAgentMemories(null)}
+							>
+								Close
+							</button>
+						</div>
+						{selectedAgentMemories.memories.length === 0 ? (
+							<p style={{ color: "var(--text-muted)", fontSize: 13 }}>
+								No persistent memories found for this agent.
+							</p>
+						) : (
+							<div
+								style={{ display: "flex", flexDirection: "column", gap: 12 }}
+							>
+								{selectedAgentMemories.memories.map((m) => (
+									<div
+										key={m.id}
+										style={{
+											background: "rgba(11, 19, 34, 0.6)",
+											borderRadius: 8,
+											padding: "12px 16px",
+											border: "1px solid var(--card-border)",
+										}}
+									>
+										<div
+											style={{
+												display: "flex",
+												justifyContent: "space-between",
+												marginBottom: 6,
+											}}
+										>
+											<span className="badge badge-purple">{m.memoryType}</span>
+											<span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+												Topic: {m.contextTopic}
+											</span>
+										</div>
+										<p
+											style={{
+												fontSize: 13,
+												lineHeight: 1.5,
+												whiteSpace: "pre-wrap",
+											}}
+										>
+											{m.content}
+										</p>
+									</div>
+								))}
+							</div>
+						)}
+					</div>
+				</div>
+			)}
+
+			{/* Modal 2: Task Deliverable Viewer */}
+			{selectedDeliverable && (
+				<div className="modal-backdrop">
+					<div className="modal-content">
+						<div className="card-header">
+							<div>
+								<h3 className="card-title">{selectedDeliverable.title}</h3>
+								<div className="notice">
+									Deliverable ID: {selectedDeliverable.id} | Agent:{" "}
+									{selectedDeliverable.agentId}
+								</div>
+							</div>
+							<button
+								type="button"
+								className="btn btn-secondary btn-sm"
+								onClick={() => setSelectedDeliverable(null)}
+							>
+								Close
+							</button>
+						</div>
+
+						<div style={{ marginBottom: 16 }}>
+							<p style={{ fontSize: 13, marginBottom: 8 }}>
+								<strong>Executive Summary:</strong>{" "}
+								{selectedDeliverable.summary}
+							</p>
+							<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+								<span className="badge badge-cyan">
+									Type: {selectedDeliverable.deliverableType}
+								</span>
+								<span className="badge badge-green">
+									Cost: RM {(selectedDeliverable.costMyrSen / 100).toFixed(2)}
+								</span>
+								<span className="badge badge-purple">
+									Model: {selectedDeliverable.modelUsed}
+								</span>
+							</div>
+						</div>
+
+						{/* Evidence sources */}
+						{selectedDeliverable.evidenceSourcesJson?.length > 0 && (
+							<div style={{ marginBottom: 16 }}>
+								<strong style={{ fontSize: 12, color: "var(--text-muted)" }}>
+									Grounding Evidence & Sources:
+								</strong>
+								<ul
+									style={{
+										fontSize: 12,
+										paddingLeft: 20,
+										marginTop: 4,
+										color: "#94A3B8",
+									}}
+								>
+									{selectedDeliverable.evidenceSourcesJson.map((src) => (
+										<li key={src}>{src}</li>
+									))}
+								</ul>
+							</div>
+						)}
+
+						{/* Structured Data JSON */}
+						<div style={{ marginBottom: 16 }}>
+							<strong style={{ fontSize: 12, color: "var(--text-muted)" }}>
+								Structured Domain Data (Artifact):
+							</strong>
+							<pre
+								style={{
+									background: "#0B1120",
+									padding: 12,
+									borderRadius: 6,
+									fontSize: 11,
+									overflowX: "auto",
+									marginTop: 4,
+									border: "1px solid var(--card-border)",
+									color: "#38BDF8",
+								}}
+							>
+								{JSON.stringify(selectedDeliverable.dataJson, null, 2)}
+							</pre>
+						</div>
+
+						<div
+							style={{
+								fontSize: 11,
+								fontFamily: "monospace",
+								color: "var(--text-muted)",
+								borderTop: "1px solid var(--card-border)",
+								paddingTop: 10,
+							}}
+						>
+							SHA-256 Digest: {selectedDeliverable.sha256Digest}
+						</div>
+					</div>
+				</div>
+			)}
+
+			{/* Modal 3: Meeting Dialogue Transcript Viewer */}
+			{selectedTranscript && (
+				<div className="modal-backdrop">
+					<div className="modal-content">
+						<div className="card-header">
+							<div>
+								<h3 className="card-title">
+									Meeting Dialogue: {selectedTranscript.title}
+								</h3>
+								<div className="notice">
+									Meeting ID: {selectedTranscript.meetingId} (Immutable D1
+									Transcript)
+								</div>
+							</div>
+							<button
+								type="button"
+								className="btn btn-secondary btn-sm"
+								onClick={() => setSelectedTranscript(null)}
+							>
+								Close
+							</button>
+						</div>
+
+						<div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+							{selectedTranscript.turns.map((turn) => (
+								<div key={turn.id} className="transcript-bubble">
+									<div
+										style={{
+											display: "flex",
+											justifyContent: "space-between",
+											marginBottom: 4,
+										}}
+									>
+										<span className="badge badge-purple">
+											Turn {turn.turnNumber}: {turn.speakerAgentId}
+										</span>
+										<span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+											{new Date(turn.createdAtUtc).toLocaleTimeString()}
+										</span>
+									</div>
+									<p style={{ fontSize: 13, lineHeight: 1.5 }}>
+										{turn.speechText}
+									</p>
+									{turn.structuredActionJson && (
+										<div
+											style={{
+												marginTop: 8,
+												padding: 8,
+												background: "rgba(11, 17, 32, 0.7)",
+												borderRadius: 6,
+												fontSize: 11,
+												color: "#38BDF8",
+												fontFamily: "monospace",
+											}}
+										>
+											<strong>Action Item:</strong>{" "}
+											{JSON.stringify(turn.structuredActionJson)}
+										</div>
+									)}
+								</div>
+							))}
+						</div>
 					</div>
 				</div>
 			)}

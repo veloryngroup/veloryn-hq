@@ -1645,3 +1645,250 @@ export async function decideApprovalInD1(
 
 	return { success: false, error: "FAILED_DUE_TO_CONCURRENCY" };
 }
+
+// ----------------------------------------------------------------------------
+// 6. STAGE G3: WORKFORCE MEMORIES, METRICS, DELIVERABLES & MODELS
+// ----------------------------------------------------------------------------
+
+export interface AgentMemoryRecord {
+	id: string;
+	agentId: string;
+	memoryType: 'episodic' | 'semantic' | 'fact' | 'sop';
+	taskId: string | null;
+	contextTopic: string;
+	content: string;
+	confidence: number;
+	evidenceRefs: string[];
+	createdAtUtc: string;
+}
+
+export interface AgentMetricRecord {
+	id: string;
+	agentId: string;
+	totalTasksCompleted: number;
+	totalTurnsTaken: number;
+	totalPromptTokens: number;
+	totalCompletionTokens: number;
+	totalCostMyrSen: number;
+	lastActiveAtUtc: string | null;
+	errorCount: number;
+	updatedAtUtc: string;
+}
+
+export interface TaskDeliverableRecord {
+	id: string;
+	taskId: string;
+	agentId: string;
+	deliverableType: string;
+	title: string;
+	summary: string;
+	dataJson: Record<string, unknown>;
+	evidenceSources: string[];
+	sha256Digest: string;
+	createdAtUtc: string;
+}
+
+export interface ModelCatalogRecord {
+	id: string;
+	providerId: string;
+	exactApiModel: string;
+	version: string;
+	modality: string[];
+	features: string[];
+	costSnapshot: Record<string, unknown>;
+	allowedForProduction: boolean;
+	lastCheckedAtUtc: string | null;
+}
+
+export async function getAgentMemoriesFromD1(
+	db: D1Database,
+	agentId?: string
+): Promise<AgentMemoryRecord[]> {
+	if (agentId) {
+		const query = 'SELECT id, agent_id, memory_type, task_id, context_topic, content, confidence, evidence_refs_json, created_at_utc FROM agent_memories WHERE agent_id = ? ORDER BY created_at_utc DESC LIMIT 20';
+		const rows = await db.prepare(query).bind(agentId).all<{
+			id: string;
+			agent_id: string;
+			memory_type: 'episodic' | 'semantic' | 'fact' | 'sop';
+			task_id: string | null;
+			context_topic: string;
+			content: string;
+			confidence: number;
+			evidence_refs_json: string;
+			created_at_utc: string;
+		}>();
+		return (rows.results || []).map(r => ({
+			id: r.id,
+			agentId: r.agent_id,
+			memoryType: r.memory_type,
+			taskId: r.task_id,
+			contextTopic: r.context_topic,
+			content: r.content,
+			confidence: r.confidence,
+			evidenceRefs: JSON.parse(r.evidence_refs_json || '[]'),
+			createdAtUtc: r.created_at_utc
+		}));
+	}
+	const query = 'SELECT id, agent_id, memory_type, task_id, context_topic, content, confidence, evidence_refs_json, created_at_utc FROM agent_memories ORDER BY created_at_utc DESC LIMIT 50';
+	const rows = await db.prepare(query).all<{
+		id: string;
+		agent_id: string;
+		memory_type: 'episodic' | 'semantic' | 'fact' | 'sop';
+		task_id: string | null;
+		context_topic: string;
+		content: string;
+		confidence: number;
+		evidence_refs_json: string;
+		created_at_utc: string;
+	}>();
+	return (rows.results || []).map(r => ({
+		id: r.id,
+		agentId: r.agent_id,
+		memoryType: r.memory_type,
+		taskId: r.task_id,
+		contextTopic: r.context_topic,
+		content: r.content,
+		confidence: r.confidence,
+		evidenceRefs: JSON.parse(r.evidence_refs_json || '[]'),
+		createdAtUtc: r.created_at_utc
+	}));
+}
+
+export async function getAgentMetricsFromD1(db: D1Database): Promise<AgentMetricRecord[]> {
+	const rows = await db.prepare(
+		'SELECT id, agent_id, total_tasks_completed, total_turns_taken, total_prompt_tokens, total_completion_tokens, total_cost_myr_sen, last_active_at_utc, error_count, updated_at_utc FROM agent_metrics ORDER BY total_tasks_completed DESC'
+	).all<{
+		id: string;
+		agent_id: string;
+		total_tasks_completed: number;
+		total_turns_taken: number;
+		total_prompt_tokens: number;
+		total_completion_tokens: number;
+		total_cost_myr_sen: number;
+		last_active_at_utc: string | null;
+		error_count: number;
+		updated_at_utc: string;
+	}>();
+
+	return (rows.results || []).map(r => ({
+		id: r.id,
+		agentId: r.agent_id,
+		totalTasksCompleted: r.total_tasks_completed,
+		totalTurnsTaken: r.total_turns_taken,
+		totalPromptTokens: r.total_prompt_tokens,
+		totalCompletionTokens: r.total_completion_tokens,
+		totalCostMyrSen: r.total_cost_myr_sen,
+		lastActiveAtUtc: r.last_active_at_utc,
+		errorCount: r.error_count,
+		updatedAtUtc: r.updated_at_utc
+	}));
+}
+
+export async function getTaskDeliverablesFromD1(db: D1Database, taskId?: string): Promise<TaskDeliverableRecord[]> {
+	if (taskId) {
+		const query = 'SELECT id, task_id, agent_id, deliverable_type, title, summary, data_json, evidence_sources_json, sha256_digest, created_at_utc FROM task_deliverables WHERE task_id = ? ORDER BY created_at_utc DESC';
+		const rows = await db.prepare(query).bind(taskId).all<{
+			id: string;
+			task_id: string;
+			agent_id: string;
+			deliverable_type: string;
+			title: string;
+			summary: string;
+			data_json: string;
+			evidence_sources_json: string;
+			sha256_digest: string;
+			created_at_utc: string;
+		}>();
+		return (rows.results || []).map(r => ({
+			id: r.id,
+			taskId: r.task_id,
+			agentId: r.agent_id,
+			deliverableType: r.deliverable_type,
+			title: r.title,
+			summary: r.summary,
+			dataJson: JSON.parse(r.data_json || '{}'),
+			evidenceSources: JSON.parse(r.evidence_sources_json || '[]'),
+			sha256Digest: r.sha256_digest,
+			createdAtUtc: r.created_at_utc
+		}));
+	}
+	const query = 'SELECT id, task_id, agent_id, deliverable_type, title, summary, data_json, evidence_sources_json, sha256_digest, created_at_utc FROM task_deliverables ORDER BY created_at_utc DESC LIMIT 30';
+	const rows = await db.prepare(query).all<{
+		id: string;
+		task_id: string;
+		agent_id: string;
+		deliverable_type: string;
+		title: string;
+		summary: string;
+		data_json: string;
+		evidence_sources_json: string;
+		sha256_digest: string;
+		created_at_utc: string;
+	}>();
+	return (rows.results || []).map(r => ({
+		id: r.id,
+		taskId: r.task_id,
+		agentId: r.agent_id,
+		deliverableType: r.deliverable_type,
+		title: r.title,
+		summary: r.summary,
+		dataJson: JSON.parse(r.data_json || '{}'),
+		evidenceSources: JSON.parse(r.evidence_sources_json || '[]'),
+		sha256Digest: r.sha256_digest,
+		createdAtUtc: r.created_at_utc
+	}));
+}
+
+export async function getMeetingTranscriptsFromD1(db: D1Database, meetingId: string) {
+	const rows = await db.prepare(
+		'SELECT id, meeting_id, turn_number, agent_id, speech, structured_action_json, token_count, created_at_utc FROM meeting_transcripts WHERE meeting_id = ? ORDER BY turn_number ASC'
+	).bind(meetingId).all<{
+		id: string;
+		meeting_id: string;
+		turn_number: number;
+		agent_id: string;
+		speech: string;
+		structured_action_json: string;
+		token_count: number;
+		created_at_utc: string;
+	}>();
+
+	return (rows.results || []).map(r => ({
+		id: r.id,
+		meetingId: r.meeting_id,
+		turnNumber: r.turn_number,
+		agentId: r.agent_id,
+		speech: r.speech,
+		structuredAction: JSON.parse(r.structured_action_json || '{}'),
+		tokenCount: r.token_count,
+		createdAtUtc: r.created_at_utc
+	}));
+}
+
+export async function getModelCatalogFromD1(db: D1Database): Promise<ModelCatalogRecord[]> {
+	const rows = await db.prepare(
+		'SELECT id, provider_id, exact_api_model, version, modality_json, feature_json, cost_snapshot_json, allowed_for_production, last_checked_at_utc FROM models ORDER BY id ASC'
+	).all<{
+		id: string;
+		provider_id: string;
+		exact_api_model: string;
+		version: string;
+		modality_json: string;
+		feature_json: string;
+		cost_snapshot_json: string;
+		allowed_for_production: number;
+		last_checked_at_utc: string | null;
+	}>();
+
+	return (rows.results || []).map(r => ({
+		id: r.id,
+		providerId: r.provider_id,
+		exactApiModel: r.exact_api_model,
+		version: r.version,
+		modality: JSON.parse(r.modality_json || '[]'),
+		features: JSON.parse(r.feature_json || '[]'),
+		costSnapshot: JSON.parse(r.cost_snapshot_json || '{}'),
+		allowedForProduction: r.allowed_for_production === 1,
+		lastCheckedAtUtc: r.last_checked_at_utc
+	}));
+}

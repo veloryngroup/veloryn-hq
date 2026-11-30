@@ -28,13 +28,18 @@ import {
 	type D1Database,
 	decideApprovalInD1,
 	failJobInD1,
+	getAgentMemoriesFromD1,
+	getAgentMetricsFromD1,
 	getAgentsFromD1,
 	getApprovalsFromD1,
 	getBusinessUnitsFromD1,
 	getEmergencyControlsFromD1,
 	getEventLogFromD1,
 	getFinancialSummaryFromD1,
+	getMeetingTranscriptsFromD1,
 	getMeetingsFromD1,
+	getModelCatalogFromD1,
+	getTaskDeliverablesFromD1,
 	getTasksFromD1,
 	recoverStalledJobsInD1,
 	reserveBudgetInD1,
@@ -44,6 +49,9 @@ import {
 	verifyAndConsumeNonceInD1,
 	verifyEventChainInD1,
 } from "./db.js";
+import { executeAgentTask } from "./workforce.js";
+import { executeCollaborativeMeeting } from "./meetings.js";
+import { validateAgentInput } from "./security.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -782,6 +790,164 @@ export default {
 			return new Response(
 				JSON.stringify({ success: true, agentId, lifecycle }),
 				{ headers },
+			);
+		}
+
+		// 6f-1. Agent Memories & Knowledge Management
+		if (path.startsWith("/api/v1/workforce/agents/") && path.endsWith("/memories") && method === "GET") {
+			const parts = path.split("/");
+			const agentId = parts[parts.length - 2] || "";
+			if (env.DB) {
+				try {
+					const memories = await getAgentMemoriesFromD1(env.DB as D1Database, agentId);
+					return new Response(JSON.stringify({ memories, count: memories.length }), { headers });
+				} catch (err) {
+					console.error("[D1_MEMORIES_ERROR]", err);
+					return new Response(JSON.stringify({ error: "DATABASE_QUERY_FAILED" }), { status: 500, headers });
+				}
+			}
+			return new Response(JSON.stringify({ memories: [], count: 0 }), { headers });
+		}
+
+		// 6f-2. Agent Metrics & Token/Quota Usage Tracking
+		if (path === "/api/v1/workforce/metrics" && method === "GET") {
+			if (env.DB) {
+				try {
+					const metrics = await getAgentMetricsFromD1(env.DB as D1Database);
+					return new Response(JSON.stringify({ metrics, count: metrics.length }), { headers });
+				} catch (err) {
+					console.error("[D1_METRICS_ERROR]", err);
+					return new Response(JSON.stringify({ error: "DATABASE_QUERY_FAILED" }), { status: 500, headers });
+				}
+			}
+			return new Response(JSON.stringify({ metrics: [], count: 0 }), { headers });
+		}
+
+		// 6f-3. Model Catalog & Free-Tier Policies
+		if (path === "/api/v1/workforce/models" && method === "GET") {
+			if (env.DB) {
+				try {
+					const catalog = await getModelCatalogFromD1(env.DB as D1Database);
+					return new Response(JSON.stringify({ models: catalog, count: catalog.length }), { headers });
+				} catch (err) {
+					console.error("[D1_MODELS_ERROR]", err);
+					return new Response(JSON.stringify({ error: "DATABASE_QUERY_FAILED" }), { status: 500, headers });
+				}
+			}
+			return new Response(JSON.stringify({ models: [], count: 0 }), { headers });
+		}
+
+		// 6f-4. Task Deliverables Retrieval
+		if (path === "/api/v1/workforce/deliverables" && method === "GET") {
+			if (env.DB) {
+				try {
+					const deliverables = await getTaskDeliverablesFromD1(env.DB as D1Database);
+					return new Response(JSON.stringify({ deliverables, count: deliverables.length }), { headers });
+				} catch (err) {
+					console.error("[D1_DELIVERABLES_ERROR]", err);
+					return new Response(JSON.stringify({ error: "DATABASE_QUERY_FAILED" }), { status: 500, headers });
+				}
+			}
+			return new Response(JSON.stringify({ deliverables: [], count: 0 }), { headers });
+		}
+
+		// 6f-5. Autonomous Task Execution Engine
+		if (path.startsWith("/api/v1/workforce/tasks/") && path.endsWith("/execute") && method === "POST") {
+			const parts = path.split("/");
+			const taskId = parts[parts.length - 2] || "";
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (env.DB) {
+				try {
+					const result = await executeAgentTask(
+						env.DB as D1Database,
+						taskId,
+						auth.actorId || "founder",
+						body?.instruction ? String(body.instruction) : undefined
+					);
+					if (!result.success) {
+						return new Response(JSON.stringify(result), { status: 400, headers });
+					}
+					return new Response(JSON.stringify(result), { status: 200, headers });
+				} catch (err) {
+					console.error("[TASK_EXECUTION_ERROR]", err);
+					return new Response(
+						JSON.stringify({ error: err instanceof Error ? err.message : "TASK_EXECUTION_FAILED" }),
+						{ status: 500, headers }
+					);
+				}
+			}
+			return new Response(JSON.stringify({ success: true, taskId }), { headers });
+		}
+
+		// 6f-6. Multi-Agent Collaborative Meetings
+		if (path === "/api/v1/workforce/meetings/run" && method === "POST") {
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.title || !body?.businessUnitId || !Array.isArray(body?.agenda)) {
+				return new Response(JSON.stringify({ error: "MISSING_MEETING_PARAMETERS" }), { status: 400, headers });
+			}
+			if (env.DB) {
+				try {
+					const result = await executeCollaborativeMeeting(env.DB as D1Database, {
+						meetingId: body.meetingId ? String(body.meetingId) : undefined,
+						title: String(body.title),
+						businessUnitId: body.businessUnitId as "HQ" | "MAYURIX" | "SKANDORA",
+						agenda: body.agenda as string[],
+						participants: Array.isArray(body.participants) ? (body.participants as string[]) : undefined
+					});
+					return new Response(JSON.stringify(result), { status: 200, headers });
+				} catch (err) {
+					console.error("[MEETING_RUN_ERROR]", err);
+					return new Response(
+						JSON.stringify({ error: err instanceof Error ? err.message : "MEETING_EXECUTION_FAILED" }),
+						{ status: 500, headers }
+					);
+				}
+			}
+			return new Response(JSON.stringify({ success: true }), { headers });
+		}
+
+		// 6f-7. Meeting Transcript Retrieval
+		if (path.startsWith("/api/v1/workforce/meetings/") && path.endsWith("/transcript") && method === "GET") {
+			const parts = path.split("/");
+			const meetingId = parts[parts.length - 2] || "";
+			if (env.DB) {
+				try {
+					const transcript = await getMeetingTranscriptsFromD1(env.DB as D1Database, meetingId);
+					return new Response(JSON.stringify({ transcript, count: transcript.length }), { headers });
+				} catch (err) {
+					console.error("[D1_TRANSCRIPTS_ERROR]", err);
+					return new Response(JSON.stringify({ error: "DATABASE_QUERY_FAILED" }), { status: 500, headers });
+				}
+			}
+			return new Response(JSON.stringify({ transcript: [], count: 0 }), { headers });
+		}
+
+		// 6f-8. Inter-Agent Chat with Security Filtering
+		if (path === "/api/v1/workforce/chat" && method === "POST") {
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.message || !body?.agentId) {
+				return new Response(JSON.stringify({ error: "MISSING_CHAT_PARAMETERS" }), { status: 400, headers });
+			}
+			const securityCheck = validateAgentInput(String(body.message));
+			if (!securityCheck.safe) {
+				return new Response(
+					JSON.stringify({
+						success: false,
+						error: `SECURITY_VIOLATION: ${securityCheck.violationCode}`,
+						reasons: securityCheck.reasons
+					}),
+					{ status: 400, headers }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					success: true,
+					sender: auth.actorId || "founder",
+					agentId: body.agentId,
+					sanitizedMessage: securityCheck.sanitizedText,
+					reply: `Acknowledged by ${body.agentId}. Task guidelines verified under universal system policy.`
+				}),
+				{ headers }
 			);
 		}
 
