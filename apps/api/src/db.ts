@@ -400,11 +400,11 @@ export async function reserveBudgetInD1(
     if (errStr.includes("APPROVAL_INVALID_OR_EXPIRED")) {
       return { success: false, error: "MISSING_OR_INVALID_APPROVAL" };
     }
-		if (errStr.includes("ALLOWANCE_NOT_FOUND_OR_INACTIVE")) {
-			return { success: false, error: "ALLOWANCE_INACTIVE" };
-		}
+    if (errStr.includes("ALLOWANCE_NOT_FOUND_OR_INACTIVE")) {
+      return { success: false, error: "ALLOWANCE_INACTIVE" };
+    }
 
-		if (
+    if (
       errStr.includes("idempotency_key") ||
       errStr.includes(
         "UNIQUE constraint failed: spend_reservations.idempotency_key",
@@ -1444,35 +1444,35 @@ export interface AgentMemoryRecord {
 }
 
 export interface AgentMetricRecord {
-	id: string;
-	agentId: string;
-	totalTasksCompleted: number;
-	totalTurnsTaken: number;
-	totalPromptTokens: number;
-	totalCompletionTokens: number;
-	totalNeuronsConsumed?: number;
-	totalCostMyrSen: number;
-	isMeasured?: boolean;
-	lastActiveAtUtc: string | null;
-	errorCount: number;
-	updatedAtUtc: string;
+  id: string;
+  agentId: string;
+  totalTasksCompleted: number;
+  totalTurnsTaken: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalNeuronsConsumed?: number;
+  totalCostMyrSen: number;
+  isMeasured?: boolean;
+  lastActiveAtUtc: string | null;
+  errorCount: number;
+  updatedAtUtc: string;
 }
 
 export interface TaskDeliverableRecord {
-	id: string;
-	taskId: string;
-	agentId: string;
-	deliverableType: string;
-	title: string;
-	summary: string;
-	dataJson: Record<string, unknown>;
-	evidenceSources: string[];
-	sha256Digest: string;
-	modelUsed?: string;
-	providerUsed?: string;
-	neuronsConsumed?: number;
-	isMeasured?: boolean;
-	createdAtUtc: string;
+  id: string;
+  taskId: string;
+  agentId: string;
+  deliverableType: string;
+  title: string;
+  summary: string;
+  dataJson: Record<string, unknown>;
+  evidenceSources: string[];
+  sha256Digest: string;
+  modelUsed?: string;
+  providerUsed?: string;
+  neuronsConsumed?: number;
+  isMeasured?: boolean;
+  createdAtUtc: string;
 }
 
 export interface ModelCatalogRecord {
@@ -1542,108 +1542,108 @@ export async function getAgentMemoriesFromD1(
 }
 
 export async function getAgentMetricsFromD1(db: D1Database): Promise<AgentMetricRecord[]> {
-	const rows = await db.prepare(
-		'SELECT id, agent_id, total_tasks_completed, total_turns_taken, total_prompt_tokens, total_completion_tokens, total_neurons_consumed, total_cost_myr_sen, is_measured, last_active_at_utc, error_count, updated_at_utc FROM agent_metrics ORDER BY total_tasks_completed DESC'
-	).all<{
-		id: string;
-		agent_id: string;
-		total_tasks_completed: number;
-		total_turns_taken: number;
-		total_prompt_tokens: number;
-		total_completion_tokens: number;
-		total_neurons_consumed: number;
-		total_cost_myr_sen: number;
-		is_measured: number;
-		last_active_at_utc: string | null;
-		error_count: number;
-		updated_at_utc: string;
-	}>();
+  const rows = await db.prepare(
+    'SELECT id, agent_id, total_tasks_completed, total_turns_taken, total_prompt_tokens, total_completion_tokens, total_neurons_consumed, total_cost_myr_sen, is_measured, last_active_at_utc, error_count, updated_at_utc FROM agent_metrics ORDER BY total_tasks_completed DESC'
+  ).all<{
+    id: string;
+    agent_id: string;
+    total_tasks_completed: number;
+    total_turns_taken: number;
+    total_prompt_tokens: number;
+    total_completion_tokens: number;
+    total_neurons_consumed: number;
+    total_cost_myr_sen: number;
+    is_measured: number;
+    last_active_at_utc: string | null;
+    error_count: number;
+    updated_at_utc: string;
+  }>();
 
-	return (rows.results || []).map(r => ({
-		id: r.id,
-		agentId: r.agent_id,
-		totalTasksCompleted: r.total_tasks_completed,
-		totalTurnsTaken: r.total_turns_taken,
-		totalPromptTokens: r.total_prompt_tokens,
-		totalCompletionTokens: r.total_completion_tokens,
-		totalNeuronsConsumed: r.total_neurons_consumed || 0,
-		totalCostMyrSen: r.total_cost_myr_sen,
-		isMeasured: r.is_measured === 1,
-		lastActiveAtUtc: r.last_active_at_utc,
-		errorCount: r.error_count,
-		updatedAtUtc: r.updated_at_utc
-	}));
+  return (rows.results || []).map(r => ({
+    id: r.id,
+    agentId: r.agent_id,
+    totalTasksCompleted: r.total_tasks_completed,
+    totalTurnsTaken: r.total_turns_taken,
+    totalPromptTokens: r.total_prompt_tokens,
+    totalCompletionTokens: r.total_completion_tokens,
+    totalNeuronsConsumed: r.total_neurons_consumed || 0,
+    totalCostMyrSen: r.total_cost_myr_sen,
+    isMeasured: r.is_measured === 1,
+    lastActiveAtUtc: r.last_active_at_utc,
+    errorCount: r.error_count,
+    updatedAtUtc: r.updated_at_utc
+  }));
 }
 
 export async function getTaskDeliverablesFromD1(db: D1Database, taskId?: string): Promise<TaskDeliverableRecord[]> {
-	if (taskId) {
-		const query = 'SELECT id, task_id, agent_id, deliverable_type, title, summary, data_json, evidence_sources_json, sha256_digest, model_used, provider_used, neurons_consumed, is_measured, created_at_utc FROM task_deliverables WHERE task_id = ? ORDER BY created_at_utc DESC';
-		const rows = await db.prepare(query).bind(taskId).all<{
-			id: string;
-			task_id: string;
-			agent_id: string;
-			deliverable_type: string;
-			title: string;
-			summary: string;
-			data_json: string;
-			evidence_sources_json: string;
-			sha256_digest: string;
-			model_used: string;
-			provider_used: string;
-			neurons_consumed: number;
-			is_measured: number;
-			created_at_utc: string;
-		}>();
-		return (rows.results || []).map(r => ({
-			id: r.id,
-			taskId: r.task_id,
-			agentId: r.agent_id,
-			deliverableType: r.deliverable_type,
-			title: r.title,
-			summary: r.summary,
-			dataJson: JSON.parse(r.data_json || '{}'),
-			evidenceSources: JSON.parse(r.evidence_sources_json || '[]'),
-			sha256Digest: r.sha256_digest,
-			modelUsed: r.model_used || '@cf/meta/llama-3.1-8b-instruct',
-			providerUsed: r.provider_used || 'cloudflare_workers_ai',
-			neuronsConsumed: r.neurons_consumed || 0,
-			isMeasured: r.is_measured === 1,
-			createdAtUtc: r.created_at_utc
-		}));
-	}
-	const query = 'SELECT id, task_id, agent_id, deliverable_type, title, summary, data_json, evidence_sources_json, sha256_digest, model_used, provider_used, neurons_consumed, is_measured, created_at_utc FROM task_deliverables ORDER BY created_at_utc DESC LIMIT 30';
-	const rows = await db.prepare(query).all<{
-		id: string;
-		task_id: string;
-		agent_id: string;
-		deliverable_type: string;
-		title: string;
-		summary: string;
-		data_json: string;
-		evidence_sources_json: string;
-		sha256_digest: string;
-		model_used: string;
-		provider_used: string;
-		neurons_consumed: number;
-		is_measured: number;
-		created_at_utc: string;
-	}>();
-	return (rows.results || []).map(r => ({
-		id: r.id,
-		taskId: r.task_id,
-		agentId: r.agent_id,
-		deliverableType: r.deliverable_type,
-		title: r.title,
-		summary: r.summary,
-		dataJson: JSON.parse(r.data_json || '{}'),
-		evidenceSources: JSON.parse(r.evidence_sources_json || '[]'),
-		sha256Digest: r.sha256_digest,
-		modelUsed: r.model_used || '@cf/meta/llama-3.1-8b-instruct',
-		providerUsed: r.provider_used || 'cloudflare_workers_ai',
-		neuronsConsumed: r.neurons_consumed || 0,
-		isMeasured: r.is_measured === 1,
-		createdAtUtc: r.created_at_utc
-	}));
+  if (taskId) {
+    const query = 'SELECT id, task_id, agent_id, deliverable_type, title, summary, data_json, evidence_sources_json, sha256_digest, model_used, provider_used, neurons_consumed, is_measured, created_at_utc FROM task_deliverables WHERE task_id = ? ORDER BY created_at_utc DESC';
+    const rows = await db.prepare(query).bind(taskId).all<{
+      id: string;
+      task_id: string;
+      agent_id: string;
+      deliverable_type: string;
+      title: string;
+      summary: string;
+      data_json: string;
+      evidence_sources_json: string;
+      sha256_digest: string;
+      model_used: string;
+      provider_used: string;
+      neurons_consumed: number;
+      is_measured: number;
+      created_at_utc: string;
+    }>();
+    return (rows.results || []).map(r => ({
+      id: r.id,
+      taskId: r.task_id,
+      agentId: r.agent_id,
+      deliverableType: r.deliverable_type,
+      title: r.title,
+      summary: r.summary,
+      dataJson: JSON.parse(r.data_json || '{}'),
+      evidenceSources: JSON.parse(r.evidence_sources_json || '[]'),
+      sha256Digest: r.sha256_digest,
+      modelUsed: r.model_used || '@cf/meta/llama-3.1-8b-instruct',
+      providerUsed: r.provider_used || 'cloudflare_workers_ai',
+      neuronsConsumed: r.neurons_consumed || 0,
+      isMeasured: r.is_measured === 1,
+      createdAtUtc: r.created_at_utc
+    }));
+  }
+  const query = 'SELECT id, task_id, agent_id, deliverable_type, title, summary, data_json, evidence_sources_json, sha256_digest, model_used, provider_used, neurons_consumed, is_measured, created_at_utc FROM task_deliverables ORDER BY created_at_utc DESC LIMIT 30';
+  const rows = await db.prepare(query).all<{
+    id: string;
+    task_id: string;
+    agent_id: string;
+    deliverable_type: string;
+    title: string;
+    summary: string;
+    data_json: string;
+    evidence_sources_json: string;
+    sha256_digest: string;
+    model_used: string;
+    provider_used: string;
+    neurons_consumed: number;
+    is_measured: number;
+    created_at_utc: string;
+  }>();
+  return (rows.results || []).map(r => ({
+    id: r.id,
+    taskId: r.task_id,
+    agentId: r.agent_id,
+    deliverableType: r.deliverable_type,
+    title: r.title,
+    summary: r.summary,
+    dataJson: JSON.parse(r.data_json || '{}'),
+    evidenceSources: JSON.parse(r.evidence_sources_json || '[]'),
+    sha256Digest: r.sha256_digest,
+    modelUsed: r.model_used || '@cf/meta/llama-3.1-8b-instruct',
+    providerUsed: r.provider_used || 'cloudflare_workers_ai',
+    neuronsConsumed: r.neurons_consumed || 0,
+    isMeasured: r.is_measured === 1,
+    createdAtUtc: r.created_at_utc
+  }));
 }
 
 export async function getMeetingTranscriptsFromD1(db: D1Database, meetingId: string) {
@@ -1701,140 +1701,143 @@ export async function getModelCatalogFromD1(db: D1Database): Promise<ModelCatalo
 }
 
 export interface DailyAiQuotaRecord {
-	dateUtc: string;
-	neuronsConsumed: number;
-	requestsCount: number;
-	promptTokens: number;
-	completionTokens: number;
-	neuronCeiling: number;
-	activeInferences: number;
-	updatedAtUtc: string;
+  dateUtc: string;
+  neuronsConsumed: number;
+  requestsCount: number;
+  promptTokens: number;
+  completionTokens: number;
+  neuronCeiling: number;
+  activeInferences: number;
+  updatedAtUtc: string;
 }
 
 let g3SchemaEnsured = false;
 export async function ensureG3SchemaInD1(db: D1Database): Promise<void> {
 	if (g3SchemaEnsured) return;
 	try {
-		await db.batch([
-			db.prepare(`
-				CREATE TABLE IF NOT EXISTS daily_ai_quotas (
-					date_utc TEXT PRIMARY KEY,
-					neurons_consumed INTEGER NOT NULL DEFAULT 0,
-					requests_count INTEGER NOT NULL DEFAULT 0,
-					prompt_tokens INTEGER NOT NULL DEFAULT 0,
-					completion_tokens INTEGER NOT NULL DEFAULT 0,
-					neuron_ceiling INTEGER NOT NULL DEFAULT 10000,
-					active_inferences INTEGER NOT NULL DEFAULT 0,
-					updated_at_utc TEXT NOT NULL
-				)
-			`),
-			db.prepare(`
-				CREATE TABLE IF NOT EXISTS agent_memories (
-					id TEXT PRIMARY KEY,
-					agent_id TEXT NOT NULL REFERENCES agents(id),
-					memory_type TEXT NOT NULL CHECK(memory_type IN ('episodic', 'semantic', 'fact', 'sop')),
-					task_id TEXT REFERENCES tasks(id),
-					context_topic TEXT NOT NULL,
-					content TEXT NOT NULL,
-					confidence REAL NOT NULL DEFAULT 1.0,
-					evidence_refs_json TEXT NOT NULL DEFAULT '[]',
-					created_at_utc TEXT NOT NULL
-				)
-			`),
-			db.prepare(`
-				CREATE TABLE IF NOT EXISTS agent_metrics (
-					id TEXT PRIMARY KEY,
-					agent_id TEXT NOT NULL UNIQUE REFERENCES agents(id),
-					total_tasks_completed INTEGER NOT NULL DEFAULT 0,
-					total_turns_taken INTEGER NOT NULL DEFAULT 0,
-					total_prompt_tokens INTEGER NOT NULL DEFAULT 0,
-					total_completion_tokens INTEGER NOT NULL DEFAULT 0,
-					total_neurons_consumed INTEGER NOT NULL DEFAULT 0,
-					total_cost_myr_sen INTEGER NOT NULL DEFAULT 0,
-					is_measured INTEGER NOT NULL DEFAULT 0,
-					last_active_at_utc TEXT,
-					error_count INTEGER NOT NULL DEFAULT 0,
-					updated_at_utc TEXT NOT NULL
-				)
-			`),
-			db.prepare(`
-				CREATE TABLE IF NOT EXISTS task_deliverables (
-					id TEXT PRIMARY KEY,
-					task_id TEXT NOT NULL REFERENCES tasks(id),
-					agent_id TEXT NOT NULL REFERENCES agents(id),
-					deliverable_type TEXT NOT NULL CHECK(deliverable_type IN ('report', 'story_script', 'fact_sheet', 'shot_manifest', 'product_dossier', 'financial_forecast', 'audit_memo', 'decision_proposal')),
-					title TEXT NOT NULL,
-					summary TEXT NOT NULL,
-					data_json TEXT NOT NULL,
-					evidence_sources_json TEXT NOT NULL DEFAULT '[]',
-					sha256_digest TEXT NOT NULL,
-					model_used TEXT NOT NULL DEFAULT '@cf/meta/llama-3.1-8b-instruct',
-					provider_used TEXT NOT NULL DEFAULT 'cloudflare_workers_ai',
-					neurons_consumed INTEGER NOT NULL DEFAULT 0,
-					is_measured INTEGER NOT NULL DEFAULT 0,
-					created_at_utc TEXT NOT NULL
-				)
-			`),
-			db.prepare(`
-				CREATE TABLE IF NOT EXISTS meeting_transcripts (
-					id TEXT PRIMARY KEY,
-					meeting_id TEXT NOT NULL REFERENCES meetings(id),
-					turn_number INTEGER NOT NULL,
-					agent_id TEXT NOT NULL REFERENCES agents(id),
-					speech TEXT NOT NULL,
-					structured_action_json TEXT,
-					token_count INTEGER NOT NULL DEFAULT 0,
-					model_used TEXT NOT NULL DEFAULT '@cf/meta/llama-3.1-8b-instruct',
-					is_measured INTEGER NOT NULL DEFAULT 0,
-					created_at_utc TEXT NOT NULL
-				)
-			`)
-		]);
+		await db.prepare(`
+			CREATE TABLE IF NOT EXISTS daily_ai_quotas (
+				date_utc TEXT PRIMARY KEY,
+				neurons_consumed INTEGER NOT NULL DEFAULT 0,
+				requests_count INTEGER NOT NULL DEFAULT 0,
+				prompt_tokens INTEGER NOT NULL DEFAULT 0,
+				completion_tokens INTEGER NOT NULL DEFAULT 0,
+				neuron_ceiling INTEGER NOT NULL DEFAULT 10000,
+				active_inferences INTEGER NOT NULL DEFAULT 0,
+				updated_at_utc TEXT NOT NULL
+			)
+		`).run();
+
+		await db.prepare(`
+			CREATE TABLE IF NOT EXISTS agent_memories (
+				id TEXT PRIMARY KEY,
+				agent_id TEXT NOT NULL REFERENCES agents(id),
+				memory_type TEXT NOT NULL CHECK(memory_type IN ('episodic', 'semantic', 'fact', 'sop')),
+				task_id TEXT REFERENCES tasks(id),
+				context_topic TEXT NOT NULL,
+				content TEXT NOT NULL,
+				confidence REAL NOT NULL DEFAULT 1.0,
+				evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+				created_at_utc TEXT NOT NULL
+			)
+		`).run();
+
+		await db.prepare(`
+			CREATE TABLE IF NOT EXISTS agent_metrics (
+				id TEXT PRIMARY KEY,
+				agent_id TEXT NOT NULL UNIQUE REFERENCES agents(id),
+				total_tasks_completed INTEGER NOT NULL DEFAULT 0,
+				total_turns_taken INTEGER NOT NULL DEFAULT 0,
+				total_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+				total_completion_tokens INTEGER NOT NULL DEFAULT 0,
+				total_neurons_consumed INTEGER NOT NULL DEFAULT 0,
+				total_cost_myr_sen INTEGER NOT NULL DEFAULT 0,
+				is_measured INTEGER NOT NULL DEFAULT 0,
+				last_active_at_utc TEXT,
+				error_count INTEGER NOT NULL DEFAULT 0,
+				updated_at_utc TEXT NOT NULL
+			)
+		`).run();
+
+		await db.prepare(`
+			CREATE TABLE IF NOT EXISTS task_deliverables (
+				id TEXT PRIMARY KEY,
+				task_id TEXT NOT NULL REFERENCES tasks(id),
+				agent_id TEXT NOT NULL REFERENCES agents(id),
+				deliverable_type TEXT NOT NULL CHECK(deliverable_type IN ('report', 'story_script', 'fact_sheet', 'shot_manifest', 'product_dossier', 'financial_forecast', 'audit_memo', 'decision_proposal')),
+				title TEXT NOT NULL,
+				summary TEXT NOT NULL,
+				data_json TEXT NOT NULL,
+				evidence_sources_json TEXT NOT NULL DEFAULT '[]',
+				sha256_digest TEXT NOT NULL,
+				model_used TEXT NOT NULL DEFAULT '@cf/meta/llama-3.1-8b-instruct',
+				provider_used TEXT NOT NULL DEFAULT 'cloudflare_workers_ai',
+				neurons_consumed INTEGER NOT NULL DEFAULT 0,
+				is_measured INTEGER NOT NULL DEFAULT 0,
+				created_at_utc TEXT NOT NULL
+			)
+		`).run();
+
+		await db.prepare(`
+			CREATE TABLE IF NOT EXISTS meeting_transcripts (
+				id TEXT PRIMARY KEY,
+				meeting_id TEXT NOT NULL REFERENCES meetings(id),
+				turn_number INTEGER NOT NULL,
+				agent_id TEXT NOT NULL REFERENCES agents(id),
+				speech TEXT NOT NULL,
+				structured_action_json TEXT,
+				token_count INTEGER NOT NULL DEFAULT 0,
+				model_used TEXT NOT NULL DEFAULT '@cf/meta/llama-3.1-8b-instruct',
+				is_measured INTEGER NOT NULL DEFAULT 0,
+				created_at_utc TEXT NOT NULL
+			)
+		`).run();
+
 		g3SchemaEnsured = true;
-	} catch {
-		// Ignore if already created or read-only
+	} catch (err) {
+		console.error('[ENSURE_G3_SCHEMA_ERROR]', err);
 	}
 }
 
 export async function getDailyAiQuotaFromD1(db: D1Database, dateUtc?: string): Promise<DailyAiQuotaRecord> {
 	await ensureG3SchemaInD1(db);
-	const targetDate = dateUtc || new Date().toISOString().split('T')[0] || '2026-11-30';
-	const row = await db.prepare(
-		'SELECT date_utc, neurons_consumed, requests_count, prompt_tokens, completion_tokens, neuron_ceiling, active_inferences, updated_at_utc FROM daily_ai_quotas WHERE date_utc = ?'
-	).bind(targetDate).first<{
-		date_utc: string;
-		neurons_consumed: number;
-		requests_count: number;
-		prompt_tokens: number;
-		completion_tokens: number;
-		neuron_ceiling: number;
-		active_inferences: number;
-		updated_at_utc: string;
-	}>();
+  const targetDate = dateUtc || new Date().toISOString().split('T')[0] || '2026-11-30';
+  const row = await db.prepare(
+    'SELECT date_utc, neurons_consumed, requests_count, prompt_tokens, completion_tokens, neuron_ceiling, active_inferences, updated_at_utc FROM daily_ai_quotas WHERE date_utc = ?'
+  ).bind(targetDate).first<{
+    date_utc: string;
+    neurons_consumed: number;
+    requests_count: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    neuron_ceiling: number;
+    active_inferences: number;
+    updated_at_utc: string;
+  }>();
 
-	if (!row) {
-		return {
-			dateUtc: targetDate,
-			neuronsConsumed: 0,
-			requestsCount: 0,
-			promptTokens: 0,
-			completionTokens: 0,
-			neuronCeiling: 10000,
-			activeInferences: 0,
-			updatedAtUtc: new Date().toISOString()
-		};
-	}
+  if (!row) {
+    return {
+      dateUtc: targetDate,
+      neuronsConsumed: 0,
+      requestsCount: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      neuronCeiling: 10000,
+      activeInferences: 0,
+      updatedAtUtc: new Date().toISOString()
+    };
+  }
 
-	return {
-		dateUtc: row.date_utc,
-		neuronsConsumed: row.neurons_consumed,
-		requestsCount: row.requests_count,
-		promptTokens: row.prompt_tokens,
-		completionTokens: row.completion_tokens,
-		neuronCeiling: row.neuron_ceiling,
-		activeInferences: row.active_inferences,
-		updatedAtUtc: row.updated_at_utc
-	};
+  return {
+    dateUtc: row.date_utc,
+    neuronsConsumed: row.neurons_consumed,
+    requestsCount: row.requests_count,
+    promptTokens: row.prompt_tokens,
+    completionTokens: row.completion_tokens,
+    neuronCeiling: row.neuron_ceiling,
+    activeInferences: row.active_inferences,
+    updatedAtUtc: row.updated_at_utc
+  };
 }
 
 /**
@@ -1843,17 +1846,17 @@ export async function getDailyAiQuotaFromD1(db: D1Database, dateUtc?: string): P
  * Enforces both the 10,000 daily neuron ceiling and the maximum 3 concurrent inferences limit.
  */
 export async function reserveDailyAiQuotaInD1(
-	db: D1Database,
-	dateUtc: string,
-	estimatedNeurons = 1
+  db: D1Database,
+  dateUtc: string,
+  estimatedNeurons = 1
 ): Promise<{ allowed: boolean; remainingNeurons: number; error?: string }> {
 	await ensureG3SchemaInD1(db);
-	const now = new Date().toISOString();
-	// Initialize row if not present
-	await db.prepare(
-		`INSERT OR IGNORE INTO daily_ai_quotas (date_utc, neurons_consumed, requests_count, prompt_tokens, completion_tokens, neuron_ceiling, active_inferences, updated_at_utc)
+  const now = new Date().toISOString();
+  // Initialize row if not present
+  await db.prepare(
+    `INSERT OR IGNORE INTO daily_ai_quotas (date_utc, neurons_consumed, requests_count, prompt_tokens, completion_tokens, neuron_ceiling, active_inferences, updated_at_utc)
 		 VALUES (?, 0, 0, 0, 0, 10000, 0, ?)`
-	).bind(dateUtc, now).run();
+  ).bind(dateUtc, now).run();
 
 	// Atomic conditional reservation: checks ceiling and concurrency in a single atomic SQL statement
 	const updateRes = await db.prepare(
