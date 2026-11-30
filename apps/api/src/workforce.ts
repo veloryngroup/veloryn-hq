@@ -273,10 +273,133 @@ export interface TaskExecutionResult {
 	neuronsConsumed: number;
 	costMyrSen: 0;
 	isMeasured: boolean;
+	taskStatus?: 'done' | 'in_review';
+	qualityFlags?: string[];
+	routedToQa?: boolean;
+	qaReason?: string;
 	requiresFounderApproval: boolean;
 	approvalId?: string;
 	delegatedTaskIds?: string[];
 	error?: string;
+}
+
+export interface QualityValidationResult {
+	valid: boolean;
+	flags: string[];
+	requiresQaRouting: boolean;
+	qaReason?: string;
+	sanitizedNextActions: Array<{ assignedAgentId: string; actionTitle: string; priority: number }>;
+}
+
+/**
+ * Validates structured AI deliverables against official schemas, detects unsupported market statistics
+ * or ungrounded historical claims, detects nonexistent employee IDs in delegations, and routes
+ * unverified outputs to the QA Lead (AG-QA-001) rather than treating them as approved.
+ */
+export function validateDeliverableQuality(
+	parsedDeliverable: {
+		deliverableType?: string;
+		title?: string;
+		summary?: string;
+		keyFindings?: string[];
+		structuredContent?: Record<string, unknown>;
+		sourcesAndGrounding?: { status?: string; evidenceUsed?: string[]; disclaimer?: string };
+		recommendedNextActions?: Array<{ assignedAgentId?: string; actionTitle?: string; priority?: number }>;
+	},
+	_taskTitle: string,
+	_businessUnitId: string
+): QualityValidationResult {
+	const flags: string[] = [];
+	const validDeliverableTypes = [
+		'report',
+		'story_script',
+		'fact_sheet',
+		'shot_manifest',
+		'product_dossier',
+		'financial_forecast',
+		'audit_memo',
+		'decision_proposal'
+	];
+
+	// 1. Schema Validation
+	if (!parsedDeliverable.deliverableType || !validDeliverableTypes.includes(parsedDeliverable.deliverableType)) {
+		flags.push(`SCHEMA_INVALID_TYPE: Type "${parsedDeliverable.deliverableType || 'missing'}" not in approved deliverable schema.`);
+	}
+	if (!parsedDeliverable.title || parsedDeliverable.title.trim().length === 0) {
+		flags.push('SCHEMA_MISSING_TITLE: Title field is missing or empty.');
+	}
+	if (!parsedDeliverable.summary || parsedDeliverable.summary.trim().length === 0) {
+		flags.push('SCHEMA_MISSING_SUMMARY: Executive summary field is missing or empty.');
+	}
+	if (!parsedDeliverable.structuredContent || typeof parsedDeliverable.structuredContent !== 'object') {
+		flags.push('SCHEMA_MISSING_STRUCTURED_CONTENT: structuredContent object is missing or invalid.');
+	}
+
+	const contentStr = JSON.stringify(parsedDeliverable);
+	const sources = parsedDeliverable.sourcesAndGrounding;
+	const isUngroundedHypothesis =
+		sources?.status === 'ungrounded_hypothesis' ||
+		!sources?.evidenceUsed ||
+		sources.evidenceUsed.length === 0 ||
+		(typeof sources?.disclaimer === 'string' && sources.disclaimer.toLowerCase().includes('unverified'));
+
+	// 2. Unsupported Market Statistics & Commercial Claims Check
+	const marketStatPatterns = [
+		/\b\d+(\.\d+)?%\s*(increase|decrease|growth|conversion|margin|yield|cagr|share)/i,
+		/\b(conversionRate|growthRate|projectionPeriod|marketShare|cagr|annualRevenue)\b/i,
+		/\b(RM|\$)\s*\d+/i
+	];
+	const hasMarketStats = marketStatPatterns.some(pattern => pattern.test(contentStr));
+	if (hasMarketStats && isUngroundedHypothesis) {
+		flags.push('UNSUPPORTED_MARKET_STATISTICS: Deliverable contains statistical, market, or conversion projections without empirical ground-truth citations.');
+	}
+
+	// 3. Historical & Folklore Claims Verification Check
+	const historicalPatterns = [
+		/\b(Sang Nila Utama|Mahsuri|Hang Tuah|Sejarah Melayu|Melaka Sultanate|historical accuracy|legend of|dynasty|century)\b/i
+	];
+	const hasHistoricalClaims = historicalPatterns.some(pattern => pattern.test(contentStr));
+	if (hasHistoricalClaims && isUngroundedHypothesis) {
+		flags.push('UNVERIFIED_HISTORICAL_CLAIMS: Deliverable contains historical or folklore narrative assertions without validated primary source references.');
+	}
+
+	// 4. Nonexistent Employee IDs Check
+	const validAgentIds = new Set(Object.keys(WORKFORCE_ROSTER));
+	const sanitizedNextActions: Array<{ assignedAgentId: string; actionTitle: string; priority: number }> = [];
+
+	if (Array.isArray(parsedDeliverable.recommendedNextActions)) {
+		for (const action of parsedDeliverable.recommendedNextActions) {
+			const assignedId = action.assignedAgentId?.trim();
+			if (!assignedId || !validAgentIds.has(assignedId)) {
+				flags.push(`NONEXISTENT_EMPLOYEE_ID: Delegation referenced nonexistent employee ID "${assignedId || 'unassigned'}".`);
+				sanitizedNextActions.push({
+					assignedAgentId: 'AG-QA-001',
+					actionTitle: `[QA Triage - Nonexistent Agent Ref "${assignedId || 'None'}"]: ${action.actionTitle || 'Follow-up task'}`,
+					priority: action.priority || 2
+				});
+			} else {
+				sanitizedNextActions.push({
+					assignedAgentId: assignedId,
+					actionTitle: action.actionTitle || 'Follow-up task',
+					priority: action.priority || 2
+				});
+			}
+		}
+	}
+
+	// 5. Determination: Route unverified outputs to QA
+	const requiresQaRouting = flags.length > 0 || isUngroundedHypothesis;
+	const qaReason = requiresQaRouting
+		? `Deliverable routed to QA for verification: ${flags.join('; ')}`
+		: undefined;
+
+	return {
+		valid: flags.length === 0,
+		flags,
+		requiresQaRouting,
+		qaReason,
+		sanitizedNextActions
+	};
 }
 
 /**
@@ -293,7 +416,7 @@ export async function executeAgentTask(
 ): Promise<TaskExecutionResult> {
 	// Normalize environment and D1 database references
 	const db: D1Database = 'DB' in dbOrEnv ? (dbOrEnv.DB as D1Database) : dbOrEnv;
-	const env = 'DB' in dbOrEnv ? dbOrEnv : (optionalEnv || { DB: db });
+	const env = 'DB' in dbOrEnv ? dbOrEnv : { ...(optionalEnv || {}), DB: db };
 
 	// 1. Fetch Task Record from D1
 	const task = await db
@@ -483,12 +606,35 @@ You must analyze the task instruction and produce a complete, structured JSON de
 		};
 	}
 
-	const deliverableType = (parsedDeliverable.deliverableType as 'report') || 'report';
+	const validDeliverableTypes = [
+		'report',
+		'story_script',
+		'fact_sheet',
+		'shot_manifest',
+		'product_dossier',
+		'financial_forecast',
+		'audit_memo',
+		'decision_proposal'
+	];
+	const rawType = parsedDeliverable.deliverableType || 'report';
+	const deliverableType = validDeliverableTypes.includes(rawType)
+		? (rawType as 'report' | 'story_script' | 'fact_sheet' | 'shot_manifest' | 'product_dossier' | 'financial_forecast' | 'audit_memo' | 'decision_proposal')
+		: 'report';
+
+	// Execute Deliverable Quality, Schema, and Grounding Validation
+	const qualityCheck = validateDeliverableQuality(parsedDeliverable, task.title, task.business_unit_id);
+
 	const deliverableTitle = parsedDeliverable.title || task.title;
 	const deliverableSummary = parsedDeliverable.summary || `Analysis completed for ${task.title}`;
-	const dataJson = parsedDeliverable.structuredContent || parsedDeliverable;
+	const baseData = parsedDeliverable.structuredContent || parsedDeliverable;
+	const dataJson = {
+		...baseData,
+		_qualityFlags: qualityCheck.flags,
+		_verificationStatus: qualityCheck.requiresQaRouting ? 'unverified_routed_to_qa' : 'verified_grounded',
+		...(qualityCheck.qaReason ? { _qaRoutingReason: qualityCheck.qaReason } : {})
+	};
 	const evidenceSources = parsedDeliverable.sourcesAndGrounding?.evidenceUsed || ['Veloryn Group Master Package v2 (05_Workforce/01_Org_Roster_and_RACI.md)'];
-	const requiresFounderApproval = Boolean(parsedDeliverable.requiresFounderApproval);
+	const requiresFounderApproval = Boolean(parsedDeliverable.requiresFounderApproval) || qualityCheck.requiresQaRouting;
 
 	// 9. Compute SHA-256 Digest of Genuine Artifact
 	const serializedContent = JSON.stringify({
@@ -530,31 +676,37 @@ You must analyze the task instruction and produce a complete, structured JSON de
 	).run();
 
 	// 11. Write Episodic Memory to D1
-	const memoryId = `MEM-EPISODIC-${Date.now()}`;
+	const memoryId = `MEM-EPISODIC-${Date.now()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+	const memoryContent = qualityCheck.requiresQaRouting
+		? `Drafted "${deliverableTitle}" with unverified flags [${qualityCheck.flags.join('; ')}]. Deliverable routed to Quality & Compliance Lead (AG-QA-001) for verification review.`
+		: `Completed task "${deliverableTitle}". Deliverable digest: ${sha256Digest.substring(0, 16)}... Provider: ${inferenceRes.provider}. Key finding: ${deliverableSummary}`;
+
 	await db.prepare(
 		`INSERT INTO agent_memories (
 			id, agent_id, memory_type, task_id, context_topic, content,
 			confidence, evidence_refs_json, created_at_utc
-		) VALUES (?, ?, 'episodic', ?, ?, ?, 1.0, ?, ?)`
+		) VALUES (?, ?, 'episodic', ?, ?, ?, 1.0, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET content = excluded.content`
 	).bind(
 		memoryId,
 		agentId,
 		taskId,
 		`task_completion_${task.business_unit_id.toLowerCase()}`,
-		`Completed task "${deliverableTitle}". Deliverable digest: ${sha256Digest.substring(0, 16)}... Provider: ${inferenceRes.provider}. Key finding: ${deliverableSummary}`,
+		memoryContent,
 		JSON.stringify(evidenceSources),
 		now
 	).run();
 
-	// 12. Create Approval Request if Triggered
+	// 12. Create Approval Request if Triggered or Routed to QA
 	let approvalId: string | undefined;
-	if (requiresFounderApproval) {
-		approvalId = `APP-${Date.now()}`;
+	if (qualityCheck.requiresQaRouting || requiresFounderApproval) {
+		approvalId = `APP-QA-${Date.now()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
 		await db.prepare(
 			`INSERT INTO approvals (
 				id, kind, business_unit_id, subject_id, subject_digest,
 				requested_by, status, created_at_utc
-			) VALUES (?, 'governance_approval', ?, ?, ?, ?, 'pending', ?)`
+			) VALUES (?, 'qa_verification_review', ?, ?, ?, ?, 'pending', ?)
+			ON CONFLICT(id) DO NOTHING`
 		).bind(
 			approvalId,
 			task.business_unit_id,
@@ -565,10 +717,10 @@ You must analyze the task instruction and produce a complete, structured JSON de
 		).run();
 	}
 
-	// 13. Create Delegated Follow-up Tasks if Model Recommended Any
+	// 13. Create Delegated Follow-up Tasks if Model Recommended Any (Sanitizing invalid employee IDs)
 	const delegatedTaskIds: string[] = [];
-	if (Array.isArray(parsedDeliverable.recommendedNextActions)) {
-		for (const action of parsedDeliverable.recommendedNextActions.slice(0, 2)) {
+	if (Array.isArray(qualityCheck.sanitizedNextActions)) {
+		for (const action of qualityCheck.sanitizedNextActions.slice(0, 2)) {
 			if (action.assignedAgentId && action.actionTitle) {
 				const nextTaskId = `TASK-DELEGATED-${Date.now()}-${Math.random().toString(36).substring(2, 5).toUpperCase()}`;
 				await db.prepare(
@@ -591,10 +743,13 @@ You must analyze the task instruction and produce a complete, structured JSON de
 		}
 	}
 
-	// 14. Update Task Status to 'done'
+	// 14. Update Task Status (Routes unverified deliverables to QA as 'in_review'; only sets 'done' if fully verified)
+	const finalTaskStatus = qualityCheck.requiresQaRouting ? 'in_review' : 'done';
+	const finalOwnerAgent = qualityCheck.requiresQaRouting ? 'AG-QA-001' : (task.owner_agent_id || agentId);
+
 	await db.prepare(
-		"UPDATE tasks SET status = 'done', updated_at_utc = ? WHERE id = ?"
-	).bind(now, taskId).run();
+		"UPDATE tasks SET status = ?, owner_agent_id = ?, updated_at_utc = ? WHERE id = ?"
+	).bind(finalTaskStatus, finalOwnerAgent, now, taskId).run();
 
 	// 15. Update Agent Metrics in D1
 	await db.prepare(
@@ -638,6 +793,10 @@ You must analyze the task instruction and produce a complete, structured JSON de
 		neuronsConsumed: inferenceRes.neuronsConsumed,
 		costMyrSen: 0,
 		isMeasured: inferenceRes.usage.isMeasured,
+		taskStatus: finalTaskStatus,
+		qualityFlags: qualityCheck.flags,
+		routedToQa: qualityCheck.requiresQaRouting,
+		qaReason: qualityCheck.qaReason,
 		requiresFounderApproval,
 		approvalId,
 		delegatedTaskIds

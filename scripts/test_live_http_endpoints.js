@@ -13,8 +13,9 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { generateKeyPair, exportSPKI, SignJWT } from 'jose';
 import worker from '../dist/apps/api/src/index.js';
-import { reserveDailyAiQuotaInD1, releaseDailyAiQuotaInD1, reconcileDailyAiUsageInD1, getDailyAiQuotaFromD1 } from '../dist/apps/api/src/db.js';
+import { reserveDailyAiQuotaInD1, releaseDailyAiQuotaInD1, releaseActiveInferenceInD1, reconcileDailyAiUsageInD1, getDailyAiQuotaFromD1 } from '../dist/apps/api/src/db.js';
 import { executeModelInference, calculateNeuronsConsumed, estimateWorstCaseNeurons, MODEL_NEURON_RATES } from '../dist/apps/api/src/models.js';
+import { executeAgentTask, validateDeliverableQuality } from '../dist/apps/api/src/workforce.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1899,6 +1900,238 @@ async function runTestSuite() {
     if (row && row.active_inferences !== 0) {
       throw new Error(`Expected active_inferences to be 0 after failed inference, got ${row.active_inferences}`);
     }
+  });
+
+  // T-G3-SEC-01: Unauthenticated request to /api/v1/workforce/demonstrate returns 401 without credential bypass
+  await assertCase('T-G3-SEC-01: Unauthenticated request to /api/v1/workforce/demonstrate returns 401 without credential bypass', async () => {
+    // 1. Raw unauthenticated request
+    const res1 = await fetch(`${BASE_URL}/api/v1/workforce/demonstrate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' }
+    });
+    if (res1.status !== 401) {
+      throw new Error(`Expected HTTP 401 on unauthenticated demonstrate, got ${res1.status}`);
+    }
+
+    // 2. Former hardcoded header bypass must be completely rejected with 401
+    const res2 = await fetch(`${BASE_URL}/api/v1/workforce/demonstrate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Demonstration-Key': 'veloryn-g3-inference-verify-2026'
+      }
+    });
+    if (res2.status !== 401) {
+      throw new Error(`Expected HTTP 401 when former X-Demonstration-Key is passed, got ${res2.status}`);
+    }
+  });
+
+  // T-G3-SEC-02: Demonstration request with raw Google token returns 401 (rejection of non-app-session)
+  await assertCase('T-G3-SEC-02: Demonstration request with raw Google token returns 401', async () => {
+    const rawGoogleToken = await createGoogleToken();
+    const res = await fetch(`${BASE_URL}/api/v1/workforce/demonstrate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${rawGoogleToken}`
+      }
+    });
+    if (res.status !== 401) {
+      throw new Error(`Expected HTTP 401 for raw Google token, got ${res.status}`);
+    }
+    const data = await res.json();
+    if (data.error !== 'APPLICATION_SESSION_REQUIRED' && data.error !== 'FOUNDER_SESSION_REQUIRED') {
+      throw new Error(`Expected error APPLICATION_SESSION_REQUIRED or FOUNDER_SESSION_REQUIRED, got: ${data.error}`);
+    }
+  });
+
+  // T-G3-SEC-03: Valid Founder application session executes demonstration and logs audit event in event_log
+  await assertCase('T-G3-SEC-03: Valid Founder application session executes demonstration and logs audit event in event_log', async () => {
+    // Exchange Google token for application session token
+    const nonceRes = await fetch(`${BASE_URL}/api/v1/auth/nonce?client_id=test-google-client-id.apps.googleusercontent.com`);
+    const { nonce } = await nonceRes.json();
+    const tokenWithNonce = await createGoogleToken({ nonce });
+    const loginRes = await fetch(`${BASE_URL}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${tokenWithNonce}` }
+    });
+    const loginData = await loginRes.json();
+    const appSessionToken = loginData.sessionToken;
+
+    const demoRes = await fetch(`${BASE_URL}/api/v1/workforce/demonstrate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${appSessionToken}`
+      }
+    });
+    if (demoRes.status !== 200) {
+      const errText = await demoRes.text();
+      throw new Error(`Expected HTTP 200 via Founder session, got ${demoRes.status}: ${errText}`);
+    }
+    const demoData = await demoRes.json();
+    if (!demoData.success) throw new Error('Expected demoData.success to be true');
+
+    // Verify audit log event was recorded in D1
+    const auditRow = sqliteDb.prepare(
+      "SELECT * FROM event_log WHERE event_type = 'workforce.demonstration.executed' ORDER BY rowid DESC LIMIT 1"
+    ).get();
+    if (!auditRow) throw new Error('Expected workforce.demonstration.executed in event_log table');
+    if (auditRow.actor_type !== 'founder') throw new Error(`Expected actor_type=founder, got ${auditRow.actor_type}`);
+  });
+
+  // T-G3-QUOTA-01: Inference without D1 database binding strictly throws D1_QUOTA_STORAGE_REQUIRED
+  await assertCase('T-G3-QUOTA-01: Inference without D1 database binding strictly throws D1_QUOTA_STORAGE_REQUIRED', async () => {
+    let errCaught = null;
+    try {
+      await executeModelInference(
+        { ENVIRONMENT: 'local_test' },
+        [{ role: 'user', content: 'Inference without DB binding' }]
+      );
+    } catch (err) {
+      errCaught = err;
+    }
+    if (!errCaught) throw new Error('Expected executeModelInference to fail without DB binding');
+    if (!String(errCaught.message).includes('D1_QUOTA_STORAGE_REQUIRED')) {
+      throw new Error(`Expected D1_QUOTA_STORAGE_REQUIRED, got: ${errCaught.message}`);
+    }
+  });
+
+  // T-G3-QUOTA-02: Uncertain provider failure retains reserved neurons without refund and decrements active_inferences
+  await assertCase('T-G3-QUOTA-02: Uncertain provider failure retains reserved neurons without refund', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    sqliteDb.prepare(`
+      INSERT INTO daily_ai_quotas (date_utc, neurons_consumed, requests_count, neuron_ceiling, active_inferences, updated_at_utc)
+      VALUES (?, 1000, 5, 10000, 0, ?)
+      ON CONFLICT(date_utc) DO UPDATE SET neurons_consumed = 1000, active_inferences = 0
+    `).run(today, new Date().toISOString());
+
+    // Reserve 400 neurons
+    await reserveDailyAiQuotaInD1(d1Adapter, today, 400);
+    let row = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (row.neurons_consumed !== 1400) throw new Error(`Expected 1400 neurons, got ${row.neurons_consumed}`);
+    if (row.active_inferences !== 1) throw new Error(`Expected 1 active inference, got ${row.active_inferences}`);
+
+    // Call releaseActiveInferenceInD1 with 0 refund (uncertain failure)
+    await releaseActiveInferenceInD1(d1Adapter, today, 0);
+
+    row = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+    if (row.neurons_consumed !== 1400) throw new Error(`Expected neurons_consumed to remain 1400 (no refund), got ${row.neurons_consumed}`);
+    if (row.active_inferences !== 0) throw new Error(`Expected active_inferences to be decremented to 0, got ${row.active_inferences}`);
+  });
+
+  // T-G3-QUOTA-03: Idempotent quota reconciliation prevents duplicate consumption deductions
+  await assertCase('T-G3-QUOTA-03: Idempotent quota reconciliation prevents duplicate consumption deductions', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    const reservationKey = `RES-IDEMP-TEST-${Date.now()}`;
+
+    // Reconcile once
+    await reconcileDailyAiUsageInD1(
+      d1Adapter,
+      today,
+      100,
+      { neuronsConsumed: 60, promptTokens: 100, completionTokens: 50 },
+      reservationKey
+    );
+    const row1 = sqliteDb.prepare('SELECT neurons_consumed, requests_count FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+
+    // Reconcile duplicate with same key
+    await reconcileDailyAiUsageInD1(
+      d1Adapter,
+      today,
+      100,
+      { neuronsConsumed: 60, promptTokens: 100, completionTokens: 50 },
+      reservationKey
+    );
+    const row2 = sqliteDb.prepare('SELECT neurons_consumed, requests_count FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+
+    if (row1.neurons_consumed !== row2.neurons_consumed || row1.requests_count !== row2.requests_count) {
+      throw new Error(`Idempotency failure: row1=${JSON.stringify(row1)}, row2=${JSON.stringify(row2)}`);
+    }
+  });
+
+  // T-G3-QUAL-01: Deliverable with unsupported market statistics is flagged and routed to QA as in_review
+  await assertCase('T-G3-QUAL-01: Deliverable with unsupported market statistics is flagged and routed to QA as in_review', async () => {
+    const ungroundedDeliverable = {
+      deliverableType: 'product_dossier',
+      title: 'Ungrounded Affiliate Study',
+      summary: 'Expected 28% increase in conversionRate across all channels.',
+      structuredContent: { conversionRate: '28%', projectionPeriod: '2027' },
+      sourcesAndGrounding: {
+        status: 'ungrounded_hypothesis',
+        evidenceUsed: [],
+        disclaimer: 'This output is unverified against live web data.'
+      }
+    };
+    const res = validateDeliverableQuality(ungroundedDeliverable, 'Ungrounded Affiliate Study', 'SKANDORA');
+    if (!res.flags.some(f => f.includes('UNSUPPORTED_MARKET_STATISTICS'))) {
+      throw new Error(`Expected UNSUPPORTED_MARKET_STATISTICS flag, got: ${JSON.stringify(res.flags)}`);
+    }
+    if (!res.requiresQaRouting) throw new Error('Expected requiresQaRouting to be true');
+  });
+
+  // T-G3-QUAL-02: Deliverable with unverified historical claims is flagged and routed to QA
+  await assertCase('T-G3-QUAL-02: Deliverable with unverified historical claims is flagged and routed to QA', async () => {
+    const historicalDeliverable = {
+      deliverableType: 'story_script',
+      title: 'Legend of Sang Nila Utama',
+      summary: 'Historical drama detailing Sang Nila Utama founding the kingdom in the 14th century.',
+      structuredContent: { act1: 'Palace scene with Sang Nila Utama' },
+      sourcesAndGrounding: {
+        status: 'ungrounded_hypothesis',
+        evidenceUsed: [],
+        disclaimer: 'Folklore hypothesis unverified against primary historical records.'
+      }
+    };
+    const res = validateDeliverableQuality(historicalDeliverable, 'Legend of Sang Nila Utama', 'MAYURIX');
+    if (!res.flags.some(f => f.includes('UNVERIFIED_HISTORICAL_CLAIMS'))) {
+      throw new Error(`Expected UNVERIFIED_HISTORICAL_CLAIMS flag, got: ${JSON.stringify(res.flags)}`);
+    }
+    if (!res.requiresQaRouting) throw new Error('Expected requiresQaRouting to be true');
+  });
+
+  // T-G3-QUAL-03: Deliverable with nonexistent employee ID flags error and remaps to AG-QA-001
+  await assertCase('T-G3-QUAL-03: Deliverable with nonexistent employee ID flags error and remaps to AG-QA-001', async () => {
+    const invalidAgentDeliverable = {
+      deliverableType: 'report',
+      title: 'Workflow Delegation Report',
+      summary: 'Delegates next phase tasks to workforce agents.',
+      structuredContent: { report: 'delegation plan' },
+      sourcesAndGrounding: { status: 'verified', evidenceUsed: ['Master Package v2'] },
+      recommendedNextActions: [
+        { assignedAgentId: 'AG-RESEARCH-001', actionTitle: 'Collect primary archives', priority: 1 }
+      ]
+    };
+    const res = validateDeliverableQuality(invalidAgentDeliverable, 'Workflow Delegation Report', 'HQ');
+    if (!res.flags.some(f => f.includes('NONEXISTENT_EMPLOYEE_ID'))) {
+      throw new Error(`Expected NONEXISTENT_EMPLOYEE_ID flag, got: ${JSON.stringify(res.flags)}`);
+    }
+    if (res.sanitizedNextActions[0].assignedAgentId !== 'AG-QA-001') {
+      throw new Error(`Expected remap to AG-QA-001, got: ${res.sanitizedNextActions[0].assignedAgentId}`);
+    }
+  });
+
+  // T-G3-QUAL-04: Fully grounded deliverable without quality flags is approved with status done
+  await assertCase('T-G3-QUAL-04: Fully grounded deliverable without quality flags is approved with status done', async () => {
+    const validDeliverable = {
+      deliverableType: 'report',
+      title: 'Verified Governance Memorandum',
+      summary: 'Internal review of D1 schema constraints and deterministic financial guarantees.',
+      structuredContent: { review: 'All 29 tables verified with zero foreign key violations' },
+      sourcesAndGrounding: {
+        status: 'grounded',
+        evidenceUsed: ['Veloryn Group Master Package v2 (05_Workforce/01_Org_Roster_and_RACI.md)'],
+        disclaimer: 'Verified against canonical repository architecture.'
+      },
+      recommendedNextActions: [
+        { assignedAgentId: 'AG-QA-001', actionTitle: 'Compliance verification', priority: 1 }
+      ]
+    };
+    const res = validateDeliverableQuality(validDeliverable, 'Verified Governance Memorandum', 'HQ');
+    if (res.flags.length !== 0) {
+      throw new Error(`Expected zero flags for valid grounded deliverable, got: ${JSON.stringify(res.flags)}`);
+    }
+    if (res.requiresQaRouting) throw new Error('Expected requiresQaRouting to be false for valid deliverable');
   });
 
   console.log(`\n======================================================================`);

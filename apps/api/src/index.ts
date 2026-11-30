@@ -40,6 +40,7 @@ import {
 	getMeetingTranscriptsFromD1,
 	getMeetingsFromD1,
 	getModelCatalogFromD1,
+	prepareAuditEventStatement,
 	getTaskDeliverablesFromD1,
 	getTasksFromD1,
 	recoverStalledJobsInD1,
@@ -76,7 +77,6 @@ export interface Env extends AuthEnv, MonitoringEnv {
 	DB: unknown;
 	ASSETS: unknown;
 	VELORYN_JOBS: unknown;
-	DEMO_VERIFICATION_TOKEN?: string;
 	AI?: unknown;
 }
 
@@ -388,14 +388,9 @@ export default {
 			);
 		}
 
-		// 6. Protected API Routes (Requires Authenticated Founder Session or Demonstration Key)
-		const isDemonstrationAuth =
-			path === "/api/v1/workforce/demonstrate" &&
-			request.headers.get("X-Demonstration-Key") ===
-				(env.DEMO_VERIFICATION_TOKEN || "veloryn-g3-inference-verify-2026");
-
-		if (!auth.valid && !isDemonstrationAuth) {
-			return new Response(JSON.stringify({ error: auth.errorCode }), {
+		// 6. Protected API Routes (Requires Authenticated Application Session)
+		if (!auth.valid) {
+			return new Response(JSON.stringify({ error: auth.errorCode || "MISSING_CREDENTIALS" }), {
 				status: 401,
 				headers,
 			});
@@ -1000,17 +995,14 @@ export default {
 			);
 		}
 
-		// 6f-9. High-Integrity Autonomous Workforce Demonstration
+		// 6f-9. High-Integrity Autonomous Workforce Demonstration (Strictly Requires Valid Founder Application Session)
 		if (path === "/api/v1/workforce/demonstrate" && method === "POST") {
-			const demoKey = request.headers.get("X-Demonstration-Key");
-			const isAuthorized =
-				auth.valid ||
-				(demoKey &&
-					demoKey ===
-						(env.DEMO_VERIFICATION_TOKEN || "veloryn-g3-inference-verify-2026"));
-			if (!isAuthorized) {
+			if (!auth.valid || auth.role !== "founder" || auth.claims?.type !== "veloryn_app_session") {
 				return new Response(
-					JSON.stringify({ error: "UNAUTHORIZED_DEMONSTRATION_REQUEST" }),
+					JSON.stringify({
+						error: "FOUNDER_SESSION_REQUIRED",
+						message: "Autonomous workforce demonstration strictly requires an authenticated Founder application session.",
+					}),
 					{ status: 401, headers },
 				);
 			}
@@ -1092,6 +1084,39 @@ export default {
 
 				// 5. Fetch updated daily quota
 				const quota = await getDailyAiQuotaFromD1(env.DB as D1Database);
+
+				// 6. Record demonstration execution event in immutable audit log
+				try {
+					const lastEvent = await (env.DB as D1Database)
+						.prepare('SELECT event_digest FROM event_log ORDER BY rowid DESC LIMIT 1')
+						.first<{ event_digest: string }>();
+					const prevDigest = lastEvent?.event_digest || 'GENESIS_DIGEST_VELORYN_G1_ACCEPTED';
+					const auditStmt = await prepareAuditEventStatement(
+						env.DB as D1Database,
+						{
+							eventType: 'workforce.demonstration.executed',
+							actorType: 'founder',
+							actorId: auth.actorId || 'founder',
+							businessUnitId: 'HQ',
+							correlationId: `DEMO-${runTs}`,
+							payload: {
+								runTs,
+								taskId1,
+								taskId2,
+								task1Digest: task1Res.sha256Digest,
+								task2Digest: task2Res.sha256Digest,
+								meeting1Turns: meeting1Res.totalTurns,
+								meeting2Turns: meeting2Res.totalTurns,
+								neuronsConsumed: quota.neuronsConsumed
+							},
+							outcome: 'success'
+						},
+						prevDigest
+					);
+					await auditStmt.statement.run();
+				} catch (auditErr) {
+					console.warn('[DEMO_AUDIT_LOG_WARNING]', auditErr);
+				}
 
 				return new Response(
 					JSON.stringify({

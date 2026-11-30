@@ -58,7 +58,7 @@ export async function executeCollaborativeMeeting(
 	optionalEnv?: { AI?: WorkerAiBinding; [key: string]: unknown }
 ): Promise<MeetingExecutionResult> {
 	const db: D1Database = 'DB' in dbOrEnv ? (dbOrEnv.DB as D1Database) : dbOrEnv;
-	const env = 'DB' in dbOrEnv ? dbOrEnv : (optionalEnv || { DB: db });
+	const env = 'DB' in dbOrEnv ? dbOrEnv : { ...(optionalEnv || {}), DB: db };
 
 	const now = new Date().toISOString();
 	const meetingId = meetingParams.meetingId || `MTG-${Date.now()}`;

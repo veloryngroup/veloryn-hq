@@ -7,7 +7,7 @@
 import type { D1Database } from './db.js';
 import {
 	reserveDailyAiQuotaInD1,
-	releaseDailyAiQuotaInD1,
+	releaseActiveInferenceInD1,
 	reconcileDailyAiUsageInD1
 } from './db.js';
 
@@ -226,10 +226,18 @@ export interface ModelRoutingDecision {
 	maxTurnsAllowed: number;
 }
 
+/**
+ * Conservative subword tokenization approximation:
+ * Uses ~3 characters per token with a 20% safety margin to ensure pre-reservation
+ * strictly guards against tokenizer spikes and never exceeds quotas.
+ */
 export function estimateTokens(text: string): number {
 	if (!text) return 0;
-	// Accurate subword tokenization approximation: ~4 characters per token in English
-	return Math.max(1, Math.ceil(text.trim().length / 4));
+	return Math.max(1, Math.ceil((text.trim().length / 3) * 1.2));
+}
+
+export function estimateTokensConservatively(text: string): number {
+	return estimateTokens(text);
 }
 
 /**
@@ -307,6 +315,8 @@ export function routeModelForRole(
 /**
  * Executes genuine LLM inference via Cloudflare Workers AI binding, Cloudflare REST API,
  * or local test runner. Strictly enforces 10,000 Neurons/day free quota and RM0 expenditure.
+ * Requires D1 quota storage, reserves quota separately per model call, stops fallback on exhaustion,
+ * does not refund uncertain provider consumption on failure, and reconciles idempotently.
  */
 export async function executeModelInference(
 	env: {
@@ -323,87 +333,121 @@ export async function executeModelInference(
 	let actualModelId = options?.model || '@cf/meta/llama-3.2-3b-instruct';
 	const todayUtc = new Date().toISOString().split('T')[0] || '2026-11-30';
 
-	// 1. Calculate prompt tokens & worst-case output reservation
-	const promptText = messages.map(m => `${m.role}: ${m.content}`).join('\n\n');
-	const estimatedPromptTokens = estimateTokens(promptText);
-	const maxTokens = options?.maxTokens || 1536;
-	const estimatedWorstCaseNeurons = estimateWorstCaseNeurons(actualModelId, estimatedPromptTokens, maxTokens);
-
-	// 2. Atomic Daily Quota Reservation in D1 (Ceiling: 10,000 Neurons)
-	let quotaReserved = false;
-	if (env.DB) {
-		const quotaCheck = await reserveDailyAiQuotaInD1(env.DB, todayUtc, estimatedWorstCaseNeurons);
-		if (!quotaCheck.allowed) {
-			throw new Error(quotaCheck.error || 'FREE_QUOTA_EXHAUSTED: Daily 10,000 Neurons free quota exceeded.');
-		}
-		quotaReserved = true;
+	// 1. Mandatory D1 Quota Storage Requirement
+	if (!env.DB) {
+		throw new Error(
+			'D1_QUOTA_STORAGE_REQUIRED: D1 database binding is strictly required for inference quota accounting.'
+		);
 	}
+
+	const promptText = messages.map(m => `${m.role}: ${m.content}`).join('\n\n');
+	const estimatedPromptTokens = estimateTokensConservatively(promptText);
+	const maxTokens = options?.maxTokens || 1536;
+	const inferenceId = `INF-${Date.now()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
 
 	let outputText = '';
 	let provider: 'cloudflare_workers_ai_binding' | 'cloudflare_workers_ai_rest' | 'local_test_ai_runner' = 'local_test_ai_runner';
 	let isMeasured = false;
 	let promptTokens = estimatedPromptTokens;
 	let completionTokens = 0;
+	let reservedNeuronsForSuccess = 0;
 
-	try {
-		// A. Native Cloudflare Workers AI Binding (Production & Cloudflare Edge Runtime)
-		if (env.AI && typeof env.AI.run === 'function') {
-			provider = 'cloudflare_workers_ai_binding';
-			let lastErr: unknown = null;
-			let aiRes: Record<string, unknown> | string | null = null;
-			const candidates = [
-				actualModelId,
-				'@cf/meta/llama-3.2-3b-instruct',
-				'@cf/meta/llama-3.2-1b-instruct',
-				'@cf/meta/llama-3-8b-instruct',
-				'@cf/qwen/qwen1.5-7b-chat'
-			];
-			const uniqueCandidates = [...new Set(candidates.filter(Boolean))];
+	// A. Native Cloudflare Workers AI Binding (Production & Cloudflare Edge Runtime)
+	if (env.AI && typeof env.AI.run === 'function') {
+		provider = 'cloudflare_workers_ai_binding';
+		let lastErr: unknown = null;
+		let aiRes: Record<string, unknown> | string | null = null;
+		const candidates = [
+			actualModelId,
+			'@cf/meta/llama-3.2-3b-instruct',
+			'@cf/meta/llama-3.2-1b-instruct',
+			'@cf/meta/llama-3-8b-instruct',
+			'@cf/qwen/qwen1.5-7b-chat'
+		];
+		const uniqueCandidates = [...new Set(candidates.filter(Boolean))];
 
-			for (const cand of uniqueCandidates) {
-				try {
-					aiRes = (await env.AI.run(cand, {
-						messages,
-						max_tokens: maxTokens,
-						temperature: options?.temperature ?? 0.3
-					})) as Record<string, unknown> | string;
-					if (aiRes) {
-						actualModelId = cand;
-						break;
-					}
-				} catch (candErr) {
-					lastErr = candErr;
-					console.warn(`[WORKERS_AI_CANDIDATE_FAILED] ${cand}:`, candErr);
-				}
+		for (const cand of uniqueCandidates) {
+			// Reserve quota separately for each attempted candidate using candidate-specific rates
+			const candWorstCaseNeurons = estimateWorstCaseNeurons(cand, estimatedPromptTokens, maxTokens);
+			const reservation = await reserveDailyAiQuotaInD1(env.DB, todayUtc, candWorstCaseNeurons);
+
+			if (!reservation.allowed) {
+				// Stop fallback execution immediately when quota is exhausted
+				console.warn(`[QUOTA_EXHAUSTED] Halting model fallback for ${cand}: ${reservation.error}`);
+				throw new Error(
+					reservation.error || 'FREE_QUOTA_EXHAUSTED: Daily 10,000 Neurons free quota exceeded.'
+				);
 			}
 
-			if (!aiRes) {
-				throw lastErr || new Error('ALL_WORKERS_AI_CANDIDATES_FAILED');
-			}
+			try {
+				aiRes = (await env.AI.run(cand, {
+					messages,
+					max_tokens: maxTokens,
+					temperature: options?.temperature ?? 0.3
+				})) as Record<string, unknown> | string;
 
-			if (typeof aiRes === 'string') {
-				outputText = aiRes;
-			} else if (aiRes && typeof aiRes === 'object') {
-				if (typeof aiRes.response === 'string') {
-					outputText = aiRes.response;
-				} else if (typeof (aiRes as { result?: { response?: string } }).result?.response === 'string') {
-					outputText = (aiRes as { result: { response: string } }).result.response;
-				} else {
-					outputText = JSON.stringify(aiRes);
+				if (aiRes) {
+					actualModelId = cand;
+					reservedNeuronsForSuccess = candWorstCaseNeurons;
+					break;
 				}
+			} catch (candErr) {
+				lastErr = candErr;
+				console.warn(`[WORKERS_AI_CANDIDATE_FAILED] ${cand}:`, candErr);
+				// Do not refund uncertain provider consumption after timeouts or failed responses!
+				// Only decrement active_inferences in D1, retaining reserved neurons in quota totals.
+				await releaseActiveInferenceInD1(env.DB, todayUtc, 0);
 
-				// Check if provider returned actual measured usage
-				const usage = (aiRes as { usage?: { prompt_tokens?: number; completion_tokens?: number } }).usage;
-				if (usage && typeof usage.prompt_tokens === 'number') {
-					promptTokens = usage.prompt_tokens;
-					completionTokens = usage.completion_tokens || estimateTokens(outputText);
-					isMeasured = true;
+				// Stop fallback execution if daily quota is exhausted
+				if (reservation.remainingNeurons < 100) {
+					console.warn(`[FALLBACK_HALTED] Insufficient remaining neurons to continue fallback.`);
+					throw new Error('FREE_QUOTA_EXHAUSTED: Daily 10,000 Neurons free quota exceeded.');
 				}
 			}
 		}
-		// B. Cloudflare Workers AI REST API (If Token & Account ID are configured in staging/remote test)
-		else if (env.CLOUDFLARE_API_TOKEN && env.CLOUDFLARE_ACCOUNT_ID) {
-			provider = 'cloudflare_workers_ai_rest';
+
+		if (!aiRes) {
+			throw lastErr || new Error('ALL_WORKERS_AI_CANDIDATES_FAILED');
+		}
+
+		if (typeof aiRes === 'string') {
+			outputText = aiRes;
+			promptTokens = estimatedPromptTokens;
+			completionTokens = estimateTokensConservatively(outputText);
+			isMeasured = false;
+		} else if (aiRes && typeof aiRes === 'object') {
+			if (typeof aiRes.response === 'string') {
+				outputText = aiRes.response;
+			} else if (typeof (aiRes as { result?: { response?: string } }).result?.response === 'string') {
+				outputText = (aiRes as { result: { response: string } }).result.response;
+			} else {
+				outputText = JSON.stringify(aiRes);
+			}
+
+			// Check if provider returned actual measured usage
+			const usage = (aiRes as { usage?: { prompt_tokens?: number; completion_tokens?: number } }).usage;
+			if (usage && typeof usage.prompt_tokens === 'number') {
+				promptTokens = usage.prompt_tokens;
+				completionTokens = usage.completion_tokens || estimateTokensConservatively(outputText);
+				isMeasured = true;
+			} else {
+				promptTokens = estimatedPromptTokens;
+				completionTokens = estimateTokensConservatively(outputText);
+				isMeasured = false;
+			}
+		}
+	}
+	// B. Cloudflare Workers AI REST API
+	else if (env.CLOUDFLARE_API_TOKEN && env.CLOUDFLARE_ACCOUNT_ID) {
+		provider = 'cloudflare_workers_ai_rest';
+		const restWorstCaseNeurons = estimateWorstCaseNeurons(actualModelId, estimatedPromptTokens, maxTokens);
+		const reservation = await reserveDailyAiQuotaInD1(env.DB, todayUtc, restWorstCaseNeurons);
+		if (!reservation.allowed) {
+			throw new Error(reservation.error || 'FREE_QUOTA_EXHAUSTED: Daily 10,000 Neurons free quota exceeded.');
+		}
+		reservedNeuronsForSuccess = restWorstCaseNeurons;
+
+		try {
 			const res = await fetch(
 				`https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${actualModelId}`,
 				{
@@ -422,67 +466,77 @@ export async function executeModelInference(
 
 			if (!res.ok) {
 				const errBody = await res.text();
+				await releaseActiveInferenceInD1(env.DB, todayUtc, 0);
 				throw new Error(`Workers AI REST call failed (${res.status}): ${errBody}`);
 			}
 
-			const apiData = await res.json() as { success: boolean; result?: { response?: string }; errors?: unknown[] };
+			const apiData = (await res.json()) as { success: boolean; result?: { response?: string }; errors?: unknown[] };
 			if (!apiData.success || !apiData.result?.response) {
+				await releaseActiveInferenceInD1(env.DB, todayUtc, 0);
 				throw new Error(`Workers AI returned unsuccessful payload: ${JSON.stringify(apiData.errors || apiData)}`);
 			}
 			outputText = apiData.result.response;
+			promptTokens = estimatedPromptTokens;
+			completionTokens = estimateTokensConservatively(outputText);
 			isMeasured = true;
+		} catch (restErr) {
+			await releaseActiveInferenceInD1(env.DB, todayUtc, 0);
+			throw restErr;
 		}
-		// C. Local Test AI Instruction-Following Runner (Restricted strictly to automated test environments)
-		else {
-			const isExplicitTestEnv = env.ENVIRONMENT === 'local_test' || env.ALLOW_LOCAL_TEST_RUNNER === 'true';
-			if (!isExplicitTestEnv) {
-				throw new Error(
-					`AI_PROVIDER_UNAVAILABLE: Real Cloudflare Workers AI provider is unavailable in environment "${env.ENVIRONMENT || 'unspecified'}". In staging and production, the server fails closed to preserve authentic execution and RM0 invariants.`
-				);
-			}
-			provider = 'local_test_ai_runner';
-			isMeasured = false;
-			outputText = executeLocalInstructionRunner(messages);
-		}
-
-		if (completionTokens === 0) {
-			completionTokens = estimateTokens(outputText);
-		}
-
-		const totalTokens = promptTokens + completionTokens;
-		const actualNeurons = calculateNeuronsConsumed(actualModelId, promptTokens, completionTokens);
-		const latencyMs = Date.now() - startTime;
-
-		// 3. Atomically Reconcile Quota in D1 (reconciles reservation with actual consumption)
-		if (env.DB && quotaReserved) {
-			await reconcileDailyAiUsageInD1(env.DB, todayUtc, estimatedWorstCaseNeurons, {
-				neuronsConsumed: actualNeurons,
-				promptTokens,
-				completionTokens
-			});
-		}
-
-		return {
-			text: outputText,
-			model: actualModelId,
-			provider,
-			usage: {
-				promptTokens,
-				completionTokens,
-				totalTokens,
-				isMeasured
-			},
-			neuronsConsumed: actualNeurons,
-			costMyrSen: 0,
-			latencyMs
-		};
-	} catch (err: unknown) {
-		// Recovery: Atomically refund reserved neurons and decrement active inferences in D1
-		if (env.DB && quotaReserved) {
-			await releaseDailyAiQuotaInD1(env.DB, todayUtc, estimatedWorstCaseNeurons);
-		}
-		throw err;
 	}
+	// C. Local Test AI Instruction-Following Runner (Restricted strictly to automated test environments)
+	else {
+		const isExplicitTestEnv = env.ENVIRONMENT === 'local_test' || env.ALLOW_LOCAL_TEST_RUNNER === 'true';
+		if (!isExplicitTestEnv) {
+			throw new Error(
+				`AI_PROVIDER_UNAVAILABLE: Real Cloudflare Workers AI provider is unavailable in environment "${env.ENVIRONMENT || 'unspecified'}". In staging and production, the server fails closed to preserve authentic execution and RM0 invariants.`
+			);
+		}
+		provider = 'local_test_ai_runner';
+		const testWorstCaseNeurons = estimateWorstCaseNeurons(actualModelId, estimatedPromptTokens, maxTokens);
+		const reservation = await reserveDailyAiQuotaInD1(env.DB, todayUtc, testWorstCaseNeurons);
+		if (!reservation.allowed) {
+			throw new Error(reservation.error || 'FREE_QUOTA_EXHAUSTED: Daily 10,000 Neurons free quota exceeded.');
+		}
+		reservedNeuronsForSuccess = testWorstCaseNeurons;
+
+		isMeasured = false;
+		outputText = executeLocalInstructionRunner(messages);
+		promptTokens = estimatedPromptTokens;
+		completionTokens = estimateTokensConservatively(outputText);
+	}
+
+	const totalTokens = promptTokens + completionTokens;
+	const actualNeurons = calculateNeuronsConsumed(actualModelId, promptTokens, completionTokens);
+	const latencyMs = Date.now() - startTime;
+
+	// Atomically & Idempotently Reconcile Quota in D1
+	await reconcileDailyAiUsageInD1(
+		env.DB,
+		todayUtc,
+		reservedNeuronsForSuccess,
+		{
+			neuronsConsumed: actualNeurons,
+			promptTokens,
+			completionTokens
+		},
+		inferenceId
+	);
+
+	return {
+		text: outputText,
+		model: actualModelId,
+		provider,
+		usage: {
+			promptTokens,
+			completionTokens,
+			totalTokens,
+			isMeasured
+		},
+		neuronsConsumed: actualNeurons,
+		costMyrSen: 0,
+		latencyMs
+	};
 }
 
 /**

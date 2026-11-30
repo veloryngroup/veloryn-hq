@@ -1820,13 +1820,14 @@ export async function reserveDailyAiQuotaInD1(
 }
 
 /**
- * Recovers quota when an inference request fails, errors out, or is aborted.
- * Atomically decrements active_inferences and refunds the pre-reserved neurons.
+ * Decrements active inferences after an in-flight inference attempt terminates,
+ * with optional neuron refund. When refundNeurons = 0, uncertain provider consumption is
+ * retained in consumed totals to prevent quota overruns on failed/timed-out provider calls.
  */
-export async function releaseDailyAiQuotaInD1(
+export async function releaseActiveInferenceInD1(
 	db: D1Database,
 	dateUtc: string,
-	reservedNeurons: number
+	refundNeurons = 0
 ): Promise<void> {
 	const now = new Date().toISOString();
 	await db.prepare(
@@ -1835,20 +1836,45 @@ export async function releaseDailyAiQuotaInD1(
 		     neurons_consumed = MAX(0, neurons_consumed - ?),
 		     updated_at_utc = ?
 		 WHERE date_utc = ?`
-	).bind(reservedNeurons, now, dateUtc).run().catch(() => {});
+	).bind(refundNeurons, now, dateUtc).run().catch(() => {});
 }
+
+/**
+ * Recovers quota when an inference request fails, errors out, or is aborted.
+ * Atomically decrements active_inferences and refunds the pre-reserved neurons.
+ */
+export async function releaseDailyAiQuotaInD1(
+	db: D1Database,
+	dateUtc: string,
+	reservedNeurons: number
+): Promise<void> {
+	return releaseActiveInferenceInD1(db, dateUtc, reservedNeurons);
+}
+
+// In-memory idempotency guard for inference reservation reconciliations
+const reconciledInferenceReservations = new Set<string>();
 
 /**
  * Reconciles pre-reserved quota with actual measured/calculated consumption upon successful inference.
  * Reconciles neurons_consumed = neurons_consumed - reservedNeurons + actualNeurons,
  * records tokens and request count, and decrements active_inferences.
+ * If reservationId is supplied, idempotency prevents duplicate adjustments.
  */
 export async function reconcileDailyAiUsageInD1(
 	db: D1Database,
 	dateUtc: string,
 	reservedNeurons: number,
-	actualUsage: { neuronsConsumed: number; promptTokens: number; completionTokens: number }
+	actualUsage: { neuronsConsumed: number; promptTokens: number; completionTokens: number },
+	reservationId?: string
 ): Promise<void> {
+	if (reservationId) {
+		if (reconciledInferenceReservations.has(reservationId)) {
+			console.warn(`[QUOTA_IDEMPOTENCY] Reservation ${reservationId} already reconciled. Skipping duplicate reconciliation.`);
+			return;
+		}
+		reconciledInferenceReservations.add(reservationId);
+	}
+
 	const now = new Date().toISOString();
 	await db.prepare(
 		`UPDATE daily_ai_quotas
