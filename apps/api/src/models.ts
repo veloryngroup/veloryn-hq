@@ -48,6 +48,14 @@ export const MODEL_NEURON_RATES: Record<string, ModelNeuronRates> = {
 		inputNeuronsPerMillion: 7500,
 		outputNeuronsPerMillion: 22000
 	},
+	'@cf/meta/llama-3.2-1b-instruct': {
+		inputNeuronsPerMillion: 4500,
+		outputNeuronsPerMillion: 14000
+	},
+	'@cf/meta/llama-3-8b-instruct': {
+		inputNeuronsPerMillion: 25608,
+		outputNeuronsPerMillion: 75147
+	},
 	'@cf/mistral/mistral-7b-instruct-v0.1': {
 		inputNeuronsPerMillion: 22000,
 		outputNeuronsPerMillion: 66000
@@ -67,8 +75,8 @@ export const MODEL_NEURON_RATES: Record<string, ModelNeuronRates> = {
 };
 
 const DEFAULT_NEURON_RATES: ModelNeuronRates = {
-	inputNeuronsPerMillion: 25608,
-	outputNeuronsPerMillion: 75147
+	inputNeuronsPerMillion: 7500,
+	outputNeuronsPerMillion: 22000
 };
 
 /**
@@ -312,14 +320,14 @@ export async function executeModelInference(
 	options?: InferenceOptions
 ): Promise<InferenceResult> {
 	const startTime = Date.now();
-	const modelId = options?.model || '@cf/meta/llama-3.1-8b-instruct';
+	let actualModelId = options?.model || '@cf/meta/llama-3.2-3b-instruct';
 	const todayUtc = new Date().toISOString().split('T')[0] || '2026-11-30';
 
 	// 1. Calculate prompt tokens & worst-case output reservation
 	const promptText = messages.map(m => `${m.role}: ${m.content}`).join('\n\n');
 	const estimatedPromptTokens = estimateTokens(promptText);
 	const maxTokens = options?.maxTokens || 1536;
-	const estimatedWorstCaseNeurons = estimateWorstCaseNeurons(modelId, estimatedPromptTokens, maxTokens);
+	const estimatedWorstCaseNeurons = estimateWorstCaseNeurons(actualModelId, estimatedPromptTokens, maxTokens);
 
 	// 2. Atomic Daily Quota Reservation in D1 (Ceiling: 10,000 Neurons)
 	let quotaReserved = false;
@@ -341,24 +349,36 @@ export async function executeModelInference(
 		// A. Native Cloudflare Workers AI Binding (Production & Cloudflare Edge Runtime)
 		if (env.AI && typeof env.AI.run === 'function') {
 			provider = 'cloudflare_workers_ai_binding';
-			let aiRes: Record<string, unknown> | string;
-			try {
-				aiRes = await env.AI.run(modelId, {
-					messages,
-					max_tokens: maxTokens,
-					temperature: options?.temperature ?? 0.3
-				}) as Record<string, unknown> | string;
-			} catch (primaryModelErr) {
-				if (modelId !== '@cf/meta/llama-3.1-8b-instruct') {
-					console.warn(`[WORKERS_AI_FALLBACK] Primary model ${modelId} failed, falling back to @cf/meta/llama-3.1-8b-instruct:`, primaryModelErr);
-					aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct', {
+			let lastErr: unknown = null;
+			let aiRes: Record<string, unknown> | string | null = null;
+			const candidates = [
+				actualModelId,
+				'@cf/meta/llama-3.2-3b-instruct',
+				'@cf/meta/llama-3.2-1b-instruct',
+				'@cf/meta/llama-3-8b-instruct',
+				'@cf/qwen/qwen1.5-7b-chat'
+			];
+			const uniqueCandidates = [...new Set(candidates.filter(Boolean))];
+
+			for (const cand of uniqueCandidates) {
+				try {
+					aiRes = (await env.AI.run(cand, {
 						messages,
 						max_tokens: maxTokens,
 						temperature: options?.temperature ?? 0.3
-					}) as Record<string, unknown> | string;
-				} else {
-					throw primaryModelErr;
+					})) as Record<string, unknown> | string;
+					if (aiRes) {
+						actualModelId = cand;
+						break;
+					}
+				} catch (candErr) {
+					lastErr = candErr;
+					console.warn(`[WORKERS_AI_CANDIDATE_FAILED] ${cand}:`, candErr);
 				}
+			}
+
+			if (!aiRes) {
+				throw lastErr || new Error('ALL_WORKERS_AI_CANDIDATES_FAILED');
 			}
 
 			if (typeof aiRes === 'string') {
@@ -385,7 +405,7 @@ export async function executeModelInference(
 		else if (env.CLOUDFLARE_API_TOKEN && env.CLOUDFLARE_ACCOUNT_ID) {
 			provider = 'cloudflare_workers_ai_rest';
 			const res = await fetch(
-				`https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${modelId}`,
+				`https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${actualModelId}`,
 				{
 					method: 'POST',
 					headers: {
@@ -430,7 +450,7 @@ export async function executeModelInference(
 		}
 
 		const totalTokens = promptTokens + completionTokens;
-		const actualNeurons = calculateNeuronsConsumed(modelId, promptTokens, completionTokens);
+		const actualNeurons = calculateNeuronsConsumed(actualModelId, promptTokens, completionTokens);
 		const latencyMs = Date.now() - startTime;
 
 		// 3. Atomically Reconcile Quota in D1 (reconciles reservation with actual consumption)
@@ -444,7 +464,7 @@ export async function executeModelInference(
 
 		return {
 			text: outputText,
-			model: modelId,
+			model: actualModelId,
 			provider,
 			usage: {
 				promptTokens,
