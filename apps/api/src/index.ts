@@ -268,7 +268,7 @@ export default {
 					engagedBy: auth.actorId || "founder",
 					reason: "Reset Emergency Controls",
 				});
-				await recoverAbandonedInferenceReservationsInD1(env.DB as D1Database, 0).catch(() => {});
+				await recoverAbandonedInferenceReservationsInD1(env.DB as D1Database, 0);
 			}
 			killSwitchActive = false;
 			pausePaidActive = false;
@@ -862,7 +862,7 @@ export default {
 		if (path === "/api/v1/workforce/quotas" && method === "GET") {
 			if (env.DB) {
 				try {
-					await recoverAbandonedInferenceReservationsInD1(env.DB as D1Database).catch(() => {});
+					await recoverAbandonedInferenceReservationsInD1(env.DB as D1Database);
 					const quotas = await getDailyAiQuotaFromD1(env.DB as D1Database);
 					return new Response(JSON.stringify({ quotas }), { headers });
 				} catch (err) {

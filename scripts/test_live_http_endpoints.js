@@ -969,7 +969,7 @@ async function runTestSuite() {
       headers: { 'Authorization': `Bearer ${token}` }
     });
     const { sessionToken } = await loginRes.json();
-    
+
     // Verify valid session before logout
     const check1 = await fetch(`${BASE_URL}/api/v1/auth/session`, {
       headers: { 'Authorization': `Bearer ${sessionToken}` }
@@ -1261,7 +1261,7 @@ async function runTestSuite() {
   await assertCase('T-AUTH-12: Missing SESSION_SECRET fails closed with SESSION_SECRET_CONFIGURATION_MISSING', async () => {
     const savedSecret = currentEnv.SESSION_SECRET;
     currentEnv.SESSION_SECRET = undefined;
-    
+
     const nonceRes = await fetch(`${BASE_URL}/api/v1/auth/nonce`);
     const { nonce } = await nonceRes.json();
     const token = await createGoogleToken({ nonce });
@@ -1270,7 +1270,7 @@ async function runTestSuite() {
       headers: { 'Authorization': `Bearer ${token}` }
     });
     currentEnv.SESSION_SECRET = savedSecret; // Restore
-    
+
     if (loginRes.status !== 500) throw new Error(`Expected 500 on missing secret, got ${loginRes.status}`);
     const data = await loginRes.json();
     if (data.error !== 'SESSION_SECRET_CONFIGURATION_MISSING') {
@@ -1343,19 +1343,19 @@ async function runTestSuite() {
         id: 'msg-1',
         body: { jobId: 'JOB-001', idempotencyKey: 'IDEMP-001', type: 'system.telemetry' },
         ack: () => { ackCount++; },
-        retry: () => {}
+        retry: () => { }
       },
       {
         id: 'msg-2',
         body: { jobId: 'JOB-001', idempotencyKey: 'IDEMP-001', type: 'system.telemetry' }, // duplicate
         ack: () => { ackCount++; },
-        retry: () => {}
+        retry: () => { }
       },
       {
         id: 'msg-3',
         body: { jobId: 'JOB-002', idempotencyKey: 'IDEMP-002', type: 'paid.inference', isPaidOperation: true }, // forbidden in G1
         ack: () => { ackCount++; },
-        retry: () => {}
+        retry: () => { }
       }
     ];
 
@@ -2249,6 +2249,131 @@ async function runTestSuite() {
       throw new Error(`Expected zero flags for valid grounded deliverable, got: ${JSON.stringify(res.flags)}`);
     }
     if (res.requiresQaRouting) throw new Error('Expected requiresQaRouting to be false for valid deliverable');
+  });
+
+  // T-G3-ROLLBACK-01: Trigger abort on quota ceiling violation rolls back reservation insert leaving tables completely unchanged
+  await assertCase('T-G3-ROLLBACK-01: Trigger abort on quota ceiling violation rolls back reservation insert leaving tables completely unchanged', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    // Set quota near ceiling
+    sqliteDb.prepare(`
+      INSERT INTO daily_ai_quotas (date_utc, neurons_consumed, requests_count, neuron_ceiling, active_inferences, updated_at_utc)
+      VALUES (?, 9950, 1, 10000, 0, ?)
+      ON CONFLICT(date_utc) DO UPDATE SET neurons_consumed = 9950, active_inferences = 0
+    `).run(today, new Date().toISOString());
+
+    const countResBefore = sqliteDb.prepare('SELECT COUNT(*) as c FROM ai_inference_reservations').get().c;
+    const quotaBefore = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+
+    // Attempt reservation of 100 neurons (9950 + 100 = 10050 > 10000 ceiling)
+    const result = await reserveDailyAiQuotaInD1(d1Adapter, today, 100, `RES-ROLLBACK-CEIL-${Date.now()}`, '@cf/meta/llama-3.2-3b-instruct');
+    if (result.allowed) {
+      throw new Error('Expected reservation to be rejected by database trigger');
+    }
+    if (!result.error?.includes('FREE_QUOTA_EXHAUSTED')) {
+      throw new Error(`Expected FREE_QUOTA_EXHAUSTED error, got: ${result.error}`);
+    }
+
+    const countResAfter = sqliteDb.prepare('SELECT COUNT(*) as c FROM ai_inference_reservations').get().c;
+    const quotaAfter = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+
+    if (countResBefore !== countResAfter) {
+      throw new Error(`ai_inference_reservations row count changed on abort! Before: ${countResBefore}, After: ${countResAfter}`);
+    }
+    if (quotaBefore.neurons_consumed !== quotaAfter.neurons_consumed || quotaBefore.active_inferences !== quotaAfter.active_inferences) {
+      throw new Error(`daily_ai_quotas was mutated on trigger abort!`);
+    }
+
+    // Reset quota
+    sqliteDb.prepare(`UPDATE daily_ai_quotas SET neurons_consumed = 0 WHERE date_utc = ?`).run(today);
+  });
+
+  // T-G3-ROLLBACK-02: Injected database failure during reservation fails closed and rolls back with zero partial mutations
+  await assertCase('T-G3-ROLLBACK-02: Injected database failure during reservation fails closed and rolls back with zero partial mutations', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    const countResBefore = sqliteDb.prepare('SELECT COUNT(*) as c FROM ai_inference_reservations').get().c;
+    const quotaBefore = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+
+    const originalPrepare = d1Adapter.prepare;
+    d1Adapter.prepare = (q) => {
+      if (q.includes('INSERT INTO ai_inference_reservations')) {
+        return {
+          bind() { return this; },
+          async run() { throw new Error('INJECTED_AI_RESERVATION_DB_FAILURE'); }
+        };
+      }
+      return originalPrepare(q);
+    };
+
+    let caughtError = null;
+    try {
+      await reserveDailyAiQuotaInD1(d1Adapter, today, 80, `RES-INJECT-FAIL-${Date.now()}`, '@cf/meta/llama-3.2-3b-instruct');
+    } catch (err) {
+      caughtError = err;
+    } finally {
+      d1Adapter.prepare = originalPrepare;
+    }
+
+    if (!caughtError || !String(caughtError).includes('INJECTED_AI_RESERVATION_DB_FAILURE')) {
+      throw new Error(`Expected INJECTED_AI_RESERVATION_DB_FAILURE to be thrown, got: ${caughtError}`);
+    }
+
+    const countResAfter = sqliteDb.prepare('SELECT COUNT(*) as c FROM ai_inference_reservations').get().c;
+    const quotaAfter = sqliteDb.prepare('SELECT neurons_consumed, active_inferences FROM daily_ai_quotas WHERE date_utc = ?').get(today);
+
+    if (countResBefore !== countResAfter) {
+      throw new Error(`ai_inference_reservations mutated on injected failure! Before: ${countResBefore}, After: ${countResAfter}`);
+    }
+    if (quotaBefore.neurons_consumed !== quotaAfter.neurons_consumed || quotaBefore.active_inferences !== quotaAfter.active_inferences) {
+      throw new Error(`daily_ai_quotas mutated on injected failure!`);
+    }
+  });
+
+  // T-G3-ROLLBACK-03: Injected database failure during reconciliation fails closed without silent fail-open exception swallowing
+  await assertCase('T-G3-ROLLBACK-03: Injected database failure during reconciliation fails closed without silent fail-open exception swallowing', async () => {
+    const today = new Date().toISOString().substring(0, 10);
+    const reservationKey = `RES-REC-INJECT-${Date.now()}`;
+
+    // Create a valid reservation
+    const res = await reserveDailyAiQuotaInD1(d1Adapter, today, 50, reservationKey, '@cf/meta/llama-3.2-3b-instruct');
+    if (!res.allowed) throw new Error('Expected reservation to succeed');
+
+    const originalPrepare = d1Adapter.prepare;
+    d1Adapter.prepare = (q) => {
+      if (q.includes('UPDATE ai_inference_reservations') && q.includes('reconciled')) {
+        return {
+          bind() { return this; },
+          async run() { throw new Error('INJECTED_AI_RECONCILE_DB_FAILURE'); }
+        };
+      }
+      return originalPrepare(q);
+    };
+
+    let caughtError = null;
+    try {
+      await reconcileDailyAiUsageInD1(
+        d1Adapter,
+        today,
+        50,
+        { neuronsConsumed: 25, promptTokens: 40, completionTokens: 20 },
+        reservationKey
+      );
+    } catch (err) {
+      caughtError = err;
+    } finally {
+      d1Adapter.prepare = originalPrepare;
+    }
+
+    if (!caughtError || !String(caughtError).includes('INJECTED_AI_RECONCILE_DB_FAILURE')) {
+      throw new Error(`Expected INJECTED_AI_RECONCILE_DB_FAILURE to be thrown, got: ${caughtError}`);
+    }
+
+    const row = sqliteDb.prepare('SELECT status FROM ai_inference_reservations WHERE id = ?').get(reservationKey);
+    if (row.status !== 'reserved') {
+      throw new Error(`Expected reservation status to remain 'reserved', got: ${row.status}`);
+    }
+
+    // Clean up reservation
+    await releaseActiveInferenceInD1(d1Adapter, today, 50, reservationKey);
   });
 
   console.log(`\n======================================================================`);
