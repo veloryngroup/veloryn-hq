@@ -169,6 +169,20 @@ export default {
 			);
 		}
 
+		if (path === "/api/v1/system/triggers" && method === "GET") {
+			if (env.DB) {
+				try {
+					const triggers = await (env.DB as D1Database).prepare(
+						"SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' ORDER BY name ASC"
+					).all<{ name: string; tbl_name: string }>();
+					return new Response(JSON.stringify({ triggers: triggers.results || [] }), { headers });
+				} catch (err) {
+					return new Response(JSON.stringify({ error: "TRIGGER_QUERY_FAILED", details: String(err) }), { status: 500, headers });
+				}
+			}
+			return new Response(JSON.stringify({ triggers: [] }), { headers });
+		}
+
 		if (path === "/api/v1/health") {
 			const report = await generateHealthReport(env);
 			return new Response(JSON.stringify(report), { headers });

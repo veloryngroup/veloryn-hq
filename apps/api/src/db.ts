@@ -1838,10 +1838,10 @@ export async function reserveDailyAiQuotaInD1(
  * Fails closed without silent fail-open exception handling.
  */
 export async function releaseActiveInferenceInD1(
-	db: D1Database,
-	dateUtc: string,
-	refundNeurons = 0,
-	reservationId?: string
+  db: D1Database,
+  dateUtc: string,
+  refundNeurons = 0,
+  reservationId?: string
 ): Promise<void> {
   const now = new Date().toISOString();
 
@@ -1880,12 +1880,12 @@ export async function releaseActiveInferenceInD1(
  * Atomically decrements active_inferences and refunds the pre-reserved neurons.
  */
 export async function releaseDailyAiQuotaInD1(
-	db: D1Database,
-	dateUtc: string,
-	reservedNeurons: number,
-	reservationId?: string
+  db: D1Database,
+  dateUtc: string,
+  reservedNeurons: number,
+  reservationId?: string
 ): Promise<void> {
-	return releaseActiveInferenceInD1(db, dateUtc, reservedNeurons, reservationId);
+  return releaseActiveInferenceInD1(db, dateUtc, reservedNeurons, reservationId);
 }
 
 /**
@@ -1955,11 +1955,11 @@ export async function reconcileDailyAiUsageInD1(
  * Fails closed without silent fail-open exception handling.
  */
 export async function recoverAbandonedInferenceReservationsInD1(
-	db: D1Database,
-	timeoutSeconds = 300
+  db: D1Database,
+  timeoutSeconds = 300
 ): Promise<{ recoveredCount: number }> {
-	const cutoff = new Date(Date.now() - timeoutSeconds * 1000).toISOString();
-	const now = new Date().toISOString();
+  const cutoff = new Date(Date.now() - timeoutSeconds * 1000).toISOString();
+  const now = new Date().toISOString();
 
 	const abandonedRows = await db.prepare(
 		`SELECT id, date_utc, reserved_neurons

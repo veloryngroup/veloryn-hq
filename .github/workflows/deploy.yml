@@ -61,6 +61,13 @@ jobs:
           accountId: '712ecdec2135e14c0b11140a4c82e6bf'
           command: d1 migrations apply veloryn-staging-d1 --remote
 
+      - name: Verify Triggers in Remote D1 Database
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: '712ecdec2135e14c0b11140a4c82e6bf'
+          command: d1 execute veloryn-staging-d1 --remote --command="SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger';"
+
       - name: Ensure Worker SESSION_SECRET Exists
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -83,6 +90,11 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: '712ecdec2135e14c0b11140a4c82e6bf'
           command: deploy
+
+      - name: Verify Live Worker Schema Triggers
+        run: |
+          sleep 5
+          node -e "fetch('https://veloryn-api.veloryn-hq.workers.dev/api/v1/system/triggers').then(r => r.json()).then(d => { console.log('REMOTE D1 TRIGGERS:'); console.log(JSON.stringify(d, null, 2)); const names = (d.triggers || []).map(t => t.name); console.log('Found triggers:', names); const expected = ['trg_ai_inf_res_validate', 'trg_ai_inf_res_after_insert', 'trg_ai_inf_res_after_reconcile', 'trg_ai_inf_res_after_release', 'trg_ai_inf_res_after_abandon']; for (const exp of expected) { if (!names.includes(exp)) { console.error('MISSING TRIGGER:', exp); process.exit(1); } } console.log('ALL 5 QUOTA TRIGGERS VERIFIED ON REMOTE D1!'); })"
 
       - name: Deploy Portal Shell to Cloudflare Pages
         uses: cloudflare/wrangler-action@v3

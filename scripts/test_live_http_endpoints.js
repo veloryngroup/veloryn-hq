@@ -2376,6 +2376,26 @@ async function runTestSuite() {
     await releaseActiveInferenceInD1(d1Adapter, today, 50, reservationKey);
   });
 
+  // T-G3-TRIG-01: GET /api/v1/system/triggers reports all 5 quota triggers from sqlite_master
+  await assertCase('T-G3-TRIG-01: GET /api/v1/system/triggers reports all 5 quota triggers from sqlite_master', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/system/triggers`);
+    if (res.status !== 200) throw new Error(`Expected 200 on /api/v1/system/triggers, got ${res.status}`);
+    const data = await res.json();
+    const names = (data.triggers || []).map(t => t.name);
+    const expected = [
+      'trg_ai_inf_res_validate',
+      'trg_ai_inf_res_after_insert',
+      'trg_ai_inf_res_after_reconcile',
+      'trg_ai_inf_res_after_release',
+      'trg_ai_inf_res_after_abandon'
+    ];
+    for (const exp of expected) {
+      if (!names.includes(exp)) {
+        throw new Error(`Expected trigger ${exp} in sqlite_master, found: ${JSON.stringify(names)}`);
+      }
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);
