@@ -59,7 +59,7 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: '712ecdec2135e14c0b11140a4c82e6bf'
-          command: d1 migrations apply veloryn-staging-d1 --remote
+          command: d1 migrations apply veloryn-staging-d1 --remote --yes
 
       - name: Ensure Worker SESSION_SECRET Exists
         env:
