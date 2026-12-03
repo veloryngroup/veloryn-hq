@@ -252,8 +252,10 @@ MANDATORY INVARIANTS:
 1. Realized external expenditure limit is RM0.00. Paid operations are strictly prohibited.
 2. Cumulative capital ceiling is RM200.00.
 3. Public publishing is currently disabled (G3 Stage invariant).
-4. NEVER fabricate research evidence, historical archives, study URLs, merchant contracts, or market statistics.
-5. If data is ungrounded or speculative, explicitly declare: "Ungrounded hypothesis / unverified against live web data".
+4. CREATIVE FICTION vs. FACTUAL CLAIMS:
+   - When asked for ORIGINAL creative/fictional works (stories, trailers, scripts, characters, scenes, narration, camera directions, music, fantasy elements), you MUST creatively invent complete, vivid fictional characters, scenes, narration, and camera directions. NEVER replace creative fields with "Ungrounded hypothesis: ..." or placeholder text. Set sourcesAndGrounding.status to "creative_fiction".
+   - When making FACTUAL claims about real history, real folklore presented as historical fact, real people, real places, or market/financial statistics, NEVER fabricate research evidence, historical archives, study URLs, or market statistics. If unverified, explicitly declare sourcesAndGrounding.status = "ungrounded_hypothesis".
+5. Only assign recommendedNextActions[].assignedAgentId using valid IDs from the canonical 15-agent roster (AG-COO-001, AG-STRAT-001, AG-CREAT-001, AG-HIST-001, AG-PROD-001, AG-DIST-001, AG-COMM-001, AG-AFF-001, AG-FIN-001, AG-HR-001, AG-IT-001, AG-RND-001, AG-QA-001, AG-BD-001, AG-AUD-001). Never invent agent IDs like AG-COMPLIANCE-001.
 6. Output valid, parseable JSON conforming strictly to the requested deliverable schema.`;
 
 export interface TaskExecutionResult {
@@ -318,7 +320,9 @@ function detectPlaceholderOrIncompleteContent(value: unknown, path = ''): string
 		{ regex: /\b(TODO|FIXME|TBD|PLACEHOLDER)\b/, label: 'unresolved TODO/TBD/FIXME marker' },
 		{ regex: /\{\{[^}]+\}\}/, label: 'mustache template variable' },
 		{ regex: /<\s*(placeholder|todo|insert|tbd)[^>]*>/i, label: 'angle-bracket template tag' },
-		{ regex: /\b(to be filled in|coming soon|not yet implemented)\b/i, label: 'incomplete section text' }
+		{ regex: /\b(to be filled in|not yet implemented)\b/i, label: 'incomplete section text' },
+		{ regex: /^\s*coming soon\.?\s*$/i, label: 'incomplete coming-soon stub' },
+		{ regex: /^\s*ungrounded hypothesis\s*:/i, label: 'refused creative field replaced with ungrounded hypothesis stub' }
 	];
 
 	if (typeof value === 'string') {
@@ -448,11 +452,6 @@ export function validateDeliverableQuality(
 
 	const contentStr = JSON.stringify(parsedDeliverable);
 	const sources = parsedDeliverable.sourcesAndGrounding;
-	const isUngroundedHypothesis =
-		sources?.status === 'ungrounded_hypothesis' ||
-		!sources?.evidenceUsed ||
-		sources.evidenceUsed.length === 0 ||
-		(typeof sources?.disclaimer === 'string' && sources.disclaimer.toLowerCase().includes('unverified'));
 
 	// 2. Unsupported Market Statistics & Commercial Claims Check
 	const marketStatPatterns = [
@@ -461,16 +460,35 @@ export function validateDeliverableQuality(
 		/\b(RM|\$)\s*\d+/i
 	];
 	const hasMarketStats = marketStatPatterns.some(pattern => pattern.test(contentStr));
-	if (hasMarketStats && isUngroundedHypothesis) {
-		flags.push('UNSUPPORTED_MARKET_STATISTICS: Deliverable contains statistical, market, or conversion projections without empirical ground-truth citations.');
-	}
 
-	// 3. Historical & Folklore Claims Verification Check
+	// 3. Factual Historical & Real-World Folklore Claims Verification Check
 	const historicalPatterns = [
 		/\b(Sang Nila Utama|Mahsuri|Hang Tuah|Sejarah Melayu|Melaka Sultanate|historical accuracy|legend of|dynasty|century)\b/i
 	];
 	const hasHistoricalClaims = historicalPatterns.some(pattern => pattern.test(contentStr));
-	if (hasHistoricalClaims && isUngroundedHypothesis) {
+
+	// Creative fiction (e.g., original fantasy trailers, story_script, shot_manifest) is allowed to invent
+	// characters, scenes, narration, camera directions, music, and fantasy elements without external web citations,
+	// provided it does NOT assert unverified factual claims about real history/folklore or ungrounded market stats.
+	const isCreativeDeliverableType =
+		parsedDeliverable.deliverableType === 'story_script' ||
+		parsedDeliverable.deliverableType === 'shot_manifest';
+	const isCreativeFiction =
+		sources?.status === 'creative_fiction' ||
+		(isCreativeDeliverableType && sources?.status !== 'ungrounded_hypothesis' && !hasHistoricalClaims && !hasMarketStats);
+
+	const isUngroundedHypothesis =
+		!isCreativeFiction &&
+		(sources?.status === 'ungrounded_hypothesis' ||
+			!sources?.evidenceUsed ||
+			sources.evidenceUsed.length === 0 ||
+			(typeof sources?.disclaimer === 'string' && sources.disclaimer.toLowerCase().includes('unverified')));
+
+	if (hasMarketStats && (isUngroundedHypothesis || sources?.status === 'ungrounded_hypothesis')) {
+		flags.push('UNSUPPORTED_MARKET_STATISTICS: Deliverable contains statistical, market, or conversion projections without empirical ground-truth citations.');
+	}
+
+	if (hasHistoricalClaims && (isUngroundedHypothesis || sources?.status === 'ungrounded_hypothesis' || !sources?.evidenceUsed?.length)) {
 		flags.push('UNVERIFIED_HISTORICAL_CLAIMS: Deliverable contains historical or folklore narrative assertions without validated primary source references.');
 	}
 
@@ -690,28 +708,61 @@ You must analyze the task instruction and produce a complete, structured JSON de
 		}
 	);
 
-	// 8. Output Sanitization & Parsing
+	// 8. Output Sanitization & Parsing (unwrap outer Cloudflare/provider response envelopes if present)
 	const outputCheck = validateAgentOutput(inferenceRes.text);
-	let parsedDeliverable: {
+	type ParsedDeliverableShape = {
 		deliverableType?: string;
 		title?: string;
 		summary?: string;
 		keyFindings?: string[];
 		structuredContent?: Record<string, unknown>;
-		sourcesAndGrounding?: { evidenceUsed?: string[]; disclaimer?: string };
+		sourcesAndGrounding?: { status?: string; evidenceUsed?: string[]; disclaimer?: string };
 		requiresFounderApproval?: boolean;
 		approvalReason?: string;
 		recommendedNextActions?: Array<{ assignedAgentId: string; actionTitle: string; priority: number }>;
-	} = {};
+	};
+
+	const parseJsonLoose = (raw: string): unknown => {
+		const stripped = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+		const jsonMatch = stripped.match(/\{[\s\S]*\}/);
+		return JSON.parse(jsonMatch ? jsonMatch[0] : stripped);
+	};
+
+	const unwrapDeliverablePayload = (candidate: unknown): ParsedDeliverableShape => {
+		let current: unknown = candidate;
+		for (let depth = 0; depth < 3; depth++) {
+			if (typeof current === 'string') {
+				current = parseJsonLoose(current);
+				continue;
+			}
+			if (current && typeof current === 'object' && !Array.isArray(current)) {
+				const obj = current as Record<string, unknown>;
+				if (obj.deliverableType || obj.structuredContent || obj.title) {
+					return obj as ParsedDeliverableShape;
+				}
+				if (obj.response !== undefined && obj.response !== null) {
+					current = obj.response;
+					continue;
+				}
+				if (obj.result && typeof obj.result === 'object' && (obj.result as Record<string, unknown>).response !== undefined) {
+					current = (obj.result as Record<string, unknown>).response;
+					continue;
+				}
+				if (obj.deliverable !== undefined && obj.deliverable !== null) {
+					current = obj.deliverable;
+					continue;
+				}
+			}
+			break;
+		}
+		return (current && typeof current === 'object' && !Array.isArray(current) ? current : {}) as ParsedDeliverableShape;
+	};
+
+	let parsedDeliverable: ParsedDeliverableShape = {};
 
 	try {
-		// Attempt clean JSON parse
-		const jsonMatch = outputCheck.sanitizedText.match(/\{[\s\S]*\}/);
-		if (jsonMatch) {
-			parsedDeliverable = JSON.parse(jsonMatch[0]);
-		} else {
-			parsedDeliverable = JSON.parse(outputCheck.sanitizedText);
-		}
+		const rawParsed = parseJsonLoose(outputCheck.sanitizedText);
+		parsedDeliverable = unwrapDeliverablePayload(rawParsed);
 	} catch {
 		// Fallback structured capture if model responded with conversational commentary
 		parsedDeliverable = {
@@ -720,6 +771,7 @@ You must analyze the task instruction and produce a complete, structured JSON de
 			summary: outputCheck.sanitizedText.substring(0, 200).trim(),
 			structuredContent: { rawResponse: outputCheck.sanitizedText },
 			sourcesAndGrounding: {
+				status: 'grounded_in_sop_and_input',
 				evidenceUsed: ['Internal SOP guidelines'],
 				disclaimer: 'Grounded in task instructions and department SOPs.'
 			},
@@ -828,14 +880,21 @@ You must analyze the task instruction and produce a complete, structured JSON de
 		now
 	).run();
 
-	// 12. Create Approval Request if Triggered or Routed to QA
+	// 12. Create Approval Request if Triggered or Routed to QA (Canonical approvals schema)
 	let approvalId: string | undefined;
 	if (qualityCheck.requiresQaRouting || requiresFounderApproval) {
 		approvalId = `APP-QA-${Date.now()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+		const scopeJson = JSON.stringify({
+			requestedBy: agentId,
+			taskId,
+			deliverableTitle,
+			flags: qualityCheck.flags,
+			qaReason: qualityCheck.qaReason || null
+		});
 		await db.prepare(
 			`INSERT INTO approvals (
 				id, kind, business_unit_id, subject_id, subject_digest,
-				requested_by, status, created_at_utc
+				scope_json, status, created_at_utc
 			) VALUES (?, 'qa_verification_review', ?, ?, ?, ?, 'pending', ?)
 			ON CONFLICT(id) DO NOTHING`
 		).bind(
@@ -843,7 +902,7 @@ You must analyze the task instruction and produce a complete, structured JSON de
 			task.business_unit_id,
 			deliverableId,
 			sha256Digest,
-			agentId,
+			scopeJson,
 			now
 		).run();
 	}

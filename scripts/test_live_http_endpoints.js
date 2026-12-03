@@ -2495,6 +2495,148 @@ async function runTestSuite() {
     }
   });
 
+  // T-G3-APPROVAL-01: QA-routed deliverable creates canonical approval record in D1 without SQLITE_ERROR
+  await assertCase('T-G3-APPROVAL-01: QA-routed deliverable creates canonical approval record in D1 without SQLITE_ERROR', async () => {
+    const taskId = `TASK-QA-APP-${Date.now()}`;
+    const now = new Date().toISOString();
+    sqliteDb.prepare(
+      `INSERT INTO tasks (id, business_unit_id, owner_agent_id, title, priority, status, dependencies_json, revision, created_at_utc, updated_at_utc)
+       VALUES (?, 'HQ', 'AG-STRAT-001', 'Ungrounded Market Claim Test', 2, 'queued', '[]', 1, ?, ?)`
+    ).run(taskId, now, now);
+
+    const mockQaEnv = {
+      DB: d1Adapter,
+      ENVIRONMENT: 'staging',
+      AI: {
+        async run() {
+          return {
+            response: JSON.stringify({
+              deliverableType: 'report',
+              title: 'Ungrounded Market Claim Test',
+              summary: 'Projected 45% conversion growth across Q1.',
+              structuredContent: { conversionRate: '45% increase' },
+              sourcesAndGrounding: { status: 'ungrounded_hypothesis', evidenceUsed: [], disclaimer: 'Unverified' },
+              recommendedNextActions: [{ assignedAgentId: 'AG-COMPLIANCE-001', actionTitle: 'Verify compliance', priority: 1 }]
+            }),
+            usage: { prompt_tokens: 120, completion_tokens: 90 }
+          };
+        }
+      }
+    };
+
+    const result = await executeAgentTask(mockQaEnv, taskId, 'founder');
+    if (!result.success) throw new Error(`Expected executeAgentTask to succeed with QA routing, got error: ${result.error}`);
+    if (!result.approvalId) throw new Error('Expected approvalId to be created in D1 approvals table');
+
+    const approvalRow = sqliteDb.prepare('SELECT id, kind, status, scope_json FROM approvals WHERE id = ?').get(result.approvalId);
+    if (!approvalRow || approvalRow.kind !== 'qa_verification_review' || approvalRow.status !== 'pending') {
+      throw new Error(`Approval row missing or invalid in D1: ${JSON.stringify(approvalRow)}`);
+    }
+    const scope = JSON.parse(approvalRow.scope_json);
+    if (scope.requestedBy !== 'AG-STRAT-001' || scope.taskId !== taskId) {
+      throw new Error(`Approval scope_json missing requestedBy/taskId: ${approvalRow.scope_json}`);
+    }
+
+    const taskRow = sqliteDb.prepare('SELECT status, owner_agent_id FROM tasks WHERE id = ?').get(taskId);
+    if (taskRow.status !== 'in_review' || taskRow.owner_agent_id !== 'AG-QA-001') {
+      throw new Error(`Expected task in_review owned by AG-QA-001, got: ${JSON.stringify(taskRow)}`);
+    }
+  });
+
+  // T-G3-ENVELOPE-01: Provider object envelope { response: { deliverableType, title, summary, structuredContent } } unwraps cleanly without false missing-schema flags
+  await assertCase('T-G3-ENVELOPE-01: Provider object envelope unwraps cleanly without false missing-schema flags', async () => {
+    const taskId = `TASK-ENV-UNWRAP-${Date.now()}`;
+    const now = new Date().toISOString();
+    sqliteDb.prepare(
+      `INSERT INTO tasks (id, business_unit_id, owner_agent_id, title, priority, status, dependencies_json, revision, created_at_utc, updated_at_utc)
+       VALUES (?, 'HQ', 'AG-IT-001', 'Edge Reliability Audit', 2, 'queued', '[]', 1, ?, ?)`
+    ).run(taskId, now, now);
+
+    const mockObjectEnvelopeEnv = {
+      DB: d1Adapter,
+      ENVIRONMENT: 'staging',
+      AI: {
+        async run() {
+          return {
+            response: {
+              deliverableType: 'report',
+              title: 'Edge Reliability Audit',
+              summary: 'Verified D1 trigger atomicity and Cloudflare Worker liveness.',
+              keyFindings: ['All 5 triggers verified in sqlite_master'],
+              structuredContent: {
+                uptimeStatus: 'healthy',
+                d1Consistency: 'atomic_triggers_active'
+              },
+              sourcesAndGrounding: {
+                status: 'grounded_in_sop_and_input',
+                evidenceUsed: ['Veloryn Group Master Package v2'],
+                disclaimer: 'Verified against internal D1 telemetry.'
+              },
+              requiresFounderApproval: false,
+              recommendedNextActions: [{ assignedAgentId: 'AG-QA-001', actionTitle: 'Archive audit log', priority: 3 }]
+            },
+            usage: { prompt_tokens: 150, completion_tokens: 110 }
+          };
+        }
+      }
+    };
+
+    const result = await executeAgentTask(mockObjectEnvelopeEnv, taskId, 'founder');
+    if (!result.success) throw new Error(`Expected envelope unwrap to succeed, got: ${result.error}`);
+    if (result.deliverableType !== 'report') throw new Error(`Expected report, got ${result.deliverableType}`);
+    if (result.dataJson._verificationStatus !== 'verified_grounded') {
+      throw new Error(`Expected verified_grounded with zero false schema flags, got ${result.dataJson._verificationStatus}, flags=${JSON.stringify(result.dataJson._qualityFlags)}`);
+    }
+  });
+
+  // T-G3-CREATIVE-01: Original 60-second Malaysian folklore fantasy trailer generates 5 scenes cleanly without false ungrounded/placeholder flags
+  await assertCase('T-G3-CREATIVE-01: Original 60-second Malaysian folklore fantasy trailer generates 5 scenes cleanly without false ungrounded/placeholder flags', async () => {
+    const exactPrompt = 'Create an original 60-second Malaysian folklore fantasy trailer with five scenes, character descriptions, narration and camera directions.';
+    const createRes = await fetch(`${BASE_URL}/api/v1/tasks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        title: exactPrompt,
+        priority: 2,
+        ownerAgentId: 'AG-CREAT-001'
+      })
+    });
+    if (createRes.status !== 201) throw new Error(`Expected 201 on creative task create, got ${createRes.status}`);
+    const created = await createRes.json();
+    const taskId = created.task.id;
+
+    const execRes = await fetch(`${BASE_URL}/api/v1/workforce/tasks/${taskId}/execute`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({ instruction: exactPrompt })
+    });
+    if (execRes.status !== 200) {
+      const errText = await execRes.text();
+      throw new Error(`Expected 200 on creative task execute, got ${execRes.status}: ${errText}`);
+    }
+    const execData = await execRes.json();
+    if (execData.deliverableType !== 'story_script') {
+      throw new Error(`Expected story_script deliverableType, got ${execData.deliverableType}`);
+    }
+    if (execData.dataJson._verificationStatus !== 'verified_grounded') {
+      throw new Error(`Expected verified_grounded for original creative fiction, got ${execData.dataJson._verificationStatus} (flags: ${JSON.stringify(execData.dataJson._qualityFlags)})`);
+    }
+    const domainOut = execData.dataJson?.domainSpecificOutput;
+    if (!domainOut || !Array.isArray(domainOut.scenes) || domainOut.scenes.length !== 5) {
+      throw new Error(`Expected 5 scenes in story_script, got: ${JSON.stringify(domainOut?.scenes?.length)}`);
+    }
+    if (execData.costMyrSen !== 0) {
+      throw new Error(`Expected RM0 (0 sen) cost, got ${execData.costMyrSen}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);
