@@ -86,6 +86,9 @@ export interface ContentItemRecord {
 	scriptRef: string | null;
 	rightsManifestRef: string | null;
 	claimsManifestRef: string | null;
+	masterR2Key: string | null;
+	masterSha256: string | null;
+	captionSha256: string | null;
 	qaState: string;
 	approvalId: string | null;
 	createdAtUtc: string;
@@ -591,8 +594,8 @@ export async function getRightsManifestsFromD1(db: D1Database): Promise<RightsMa
 export async function getContentItemsFromD1(db: D1Database): Promise<ContentItemRecord[]> {
 	const res = await db.prepare(
 		`SELECT id, business_unit_id, format, title, status, series_id, script_ref,
-		        rights_manifest_ref, claims_manifest_ref, qa_state, approval_id,
-		        created_at_utc, updated_at_utc
+		        rights_manifest_ref, claims_manifest_ref, master_r2_key, master_sha256, caption_sha256,
+		        qa_state, approval_id, created_at_utc, updated_at_utc
 		 FROM content_items ORDER BY created_at_utc DESC`
 	).all<{
 		id: string;
@@ -604,6 +607,9 @@ export async function getContentItemsFromD1(db: D1Database): Promise<ContentItem
 		script_ref: string | null;
 		rights_manifest_ref: string | null;
 		claims_manifest_ref: string | null;
+		master_r2_key: string | null;
+		master_sha256: string | null;
+		caption_sha256: string | null;
 		qa_state: string;
 		approval_id: string | null;
 		created_at_utc: string;
@@ -620,6 +626,9 @@ export async function getContentItemsFromD1(db: D1Database): Promise<ContentItem
 		scriptRef: r.script_ref,
 		rightsManifestRef: r.rights_manifest_ref,
 		claimsManifestRef: r.claims_manifest_ref,
+		masterR2Key: r.master_r2_key,
+		masterSha256: r.master_sha256,
+		captionSha256: r.caption_sha256,
 		qaState: r.qa_state,
 		approvalId: r.approval_id,
 		createdAtUtc: r.created_at_utc,

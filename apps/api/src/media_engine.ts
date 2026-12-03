@@ -248,7 +248,9 @@ export async function validateBeforeRender(
  * - 1080x1920 vertical resolution
  * - H.264 video codec + AAC audio codec
  * - 24-30 FPS
- * - Non-zero duration & captions verified
+ * - Non-zero duration
+ * - Honest technical QA semantics: distinguishes renderer-generated caption placement,
+ *   structural validation, and human visual QA (never equating renderer placement with visual QA).
  */
 export function validateFfprobeTechnicalMetadata(
 	meta: MediaRenderResult['technicalMetadata'] | undefined
@@ -272,8 +274,14 @@ export function validateFfprobeTechnicalMetadata(
 	if (typeof meta.durationMs !== 'number' || meta.durationMs <= 0) {
 		defects.push(`FFPROBE_INVALID_DURATION: Expected > 0ms, got ${meta.durationMs}.`);
 	}
-	if (!meta.captionsVerified) {
-		defects.push('TECHNICAL_QA_CAPTIONS_NOT_VERIFIED: Subtitles/captions safe-area check failed.');
+	if (meta.structuralValidationPassed === false) {
+		defects.push('STRUCTURAL_VALIDATION_FAILED: ffprobe structural validation reported failure.');
+	}
+	if (meta.captionPlacementMode !== 'renderer_safe_area_generated') {
+		defects.push('CAPTION_PLACEMENT_MISSING: Renderer-generated safe-area caption placement was not applied.');
+	}
+	if (meta.visualQaStatus === 'visual_defect_flagged') {
+		defects.push('VISUAL_QA_DEFECT_FLAGGED: Human/visual inspection flagged visual defects.');
 	}
 	return { valid: defects.length === 0, defects };
 }
@@ -388,6 +396,7 @@ export async function registerRenderedMasterInD1(
 			     caption_sha256 = ?,
 			     status = 'awaiting_founder_approval',
 			     qa_state = 'passed',
+			     approval_id = NULL,
 			     updated_at_utc = ?
 			 WHERE id = ?`
 		)
@@ -498,4 +507,320 @@ export async function getMediaAssetsFromD1(db: D1Database): Promise<
 		costMyrSen: r.cost_myr_sen,
 		createdAtUtc: r.created_at_utc,
 	}));
+}
+
+/**
+ * Computes the canonical immutable package digest bound by Founder release approval.
+ */
+export async function computeContentPackageDigest(params: {
+	contentId: string;
+	masterSha256: string;
+	captionSha256: string;
+	rightsManifestRef: string;
+}): Promise<string> {
+	return computeSha256(
+		`${params.contentId}|${params.masterSha256}|${params.captionSha256}|${params.rightsManifestRef}`
+	);
+}
+
+/**
+ * Founder Hash-Bound Approval / Rejection for a staged G4 content_item.
+ * - APPROVE: Binds (master_sha256 + caption_sha256 + rights_manifest_ref) into approvals,
+ *   transitions content_item ONLY to `ready_to_publish` (never publishes externally).
+ * - REJECT: Records rejection in approvals and routes content_item back to `in_review` (`qa_state = 'failed'`).
+ */
+export async function decideContentItemApprovalInD1(
+	db: D1Database,
+	params: {
+		contentId: string;
+		decision: 'approved' | 'rejected';
+		actorId: string;
+		visualQaConfirmed?: boolean;
+		notes?: string;
+	}
+): Promise<{
+	success: boolean;
+	contentId: string;
+	decision: 'approved' | 'rejected';
+	status: string;
+	approvalId?: string;
+	packageDigest?: string;
+	error?: string;
+}> {
+	const items = await getContentItemsFromD1(db);
+	const item = items.find((c) => c.id === params.contentId);
+	if (!item) {
+		return {
+			success: false,
+			contentId: params.contentId,
+			decision: params.decision,
+			status: 'not_found',
+			error: `CONTENT_ITEM_NOT_FOUND: ${params.contentId}`,
+		};
+	}
+
+	const now = new Date().toISOString();
+	const approvalId = `APP-G4-REL-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+
+	if (params.decision === 'rejected') {
+		const scopeJson = JSON.stringify({
+			contentId: item.id,
+			masterSha256: item.masterSha256,
+			captionSha256: item.captionSha256,
+			rightsManifestRef: item.rightsManifestRef,
+			notes: params.notes || 'Rejected by Founder during Media Studio review',
+		});
+		await db
+			.prepare(
+				`INSERT INTO approvals (
+					id, kind, business_unit_id, subject_id, subject_digest, scope_json,
+					status, founder_actor_id, decided_at_utc, created_at_utc
+				) VALUES (?, 'g4_media_release_approval', ?, ?, ?, ?, 'rejected', ?, ?, ?)`
+			)
+			.bind(
+				approvalId,
+				item.businessUnitId,
+				item.id,
+				item.masterSha256 || `REJECT-${item.id}`,
+				scopeJson,
+				params.actorId,
+				now,
+				now
+			)
+			.run();
+
+		await db
+			.prepare(
+				`UPDATE content_items
+				 SET status = 'in_review', qa_state = 'failed', approval_id = ?, updated_at_utc = ?
+				 WHERE id = ?`
+			)
+			.bind(approvalId, now, item.id)
+			.run();
+
+		const lastEvent = await db
+			.prepare('SELECT event_digest FROM event_log ORDER BY rowid DESC LIMIT 1')
+			.first<{ event_digest: string }>();
+		const { statement: auditStmt } = await prepareAuditEventStatement(
+			db,
+			{
+				eventType: 'media.g4.founder_rejected',
+				actorType: 'founder',
+				actorId: params.actorId,
+				businessUnitId: item.businessUnitId,
+				approvalId,
+				correlationId: `CORR-${item.id}`,
+				payload: { contentId: item.id, approvalId, notes: params.notes || null },
+				outcome: 'blocked',
+			},
+			lastEvent?.event_digest || 'GENESIS_DIGEST_VELORYN_G1_ACCEPTED'
+		);
+		await auditStmt.run();
+
+		return {
+			success: true,
+			contentId: item.id,
+			decision: 'rejected',
+			status: 'in_review',
+			approvalId,
+		};
+	}
+
+	// APPROVE path: require passed QA, valid master_sha256, and verified rights_manifest
+	if (item.qaState !== 'passed' || !item.masterSha256 || !/^[a-f0-9]{64}$/i.test(item.masterSha256)) {
+		return {
+			success: false,
+			contentId: item.id,
+			decision: 'approved',
+			status: item.status,
+			error: 'APPROVAL_PRECONDITION_FAILED: Content item must have passed technical QA and possess a valid 64-char master_sha256.',
+		};
+	}
+
+	const manifests = await getRightsManifestsFromD1(db);
+	const manifest = item.rightsManifestRef
+		? manifests.find((m) => m.id === item.rightsManifestRef)
+		: null;
+	const rightsCheck = validateRightsAndProvenance(manifest, item.businessUnitId);
+	if (!rightsCheck.passed || !item.rightsManifestRef) {
+		return {
+			success: false,
+			contentId: item.id,
+			decision: 'approved',
+			status: item.status,
+			error: `RIGHTS_PRECONDITION_FAILED: ${rightsCheck.defects.join('; ')}`,
+		};
+	}
+
+	const packageDigest = await computeContentPackageDigest({
+		contentId: item.id,
+		masterSha256: item.masterSha256,
+		captionSha256: item.captionSha256 || '',
+		rightsManifestRef: item.rightsManifestRef,
+	});
+
+	const scopeJson = JSON.stringify({
+		contentId: item.id,
+		masterSha256: item.masterSha256,
+		captionSha256: item.captionSha256 || '',
+		rightsManifestRef: item.rightsManifestRef,
+		visualQaConfirmed: Boolean(params.visualQaConfirmed),
+		publishingEnabled: false,
+		notes: params.notes || null,
+	});
+
+	await db
+		.prepare(
+			`INSERT INTO approvals (
+				id, kind, business_unit_id, subject_id, subject_digest, scope_json,
+				status, founder_actor_id, decided_at_utc, created_at_utc
+			) VALUES (?, 'g4_media_release_approval', ?, ?, ?, ?, 'approved', ?, ?, ?)`
+		)
+		.bind(
+			approvalId,
+			item.businessUnitId,
+			item.id,
+			packageDigest,
+			scopeJson,
+			params.actorId,
+			now,
+			now
+		)
+		.run();
+
+	// Transition strictly to ready_to_publish (NEVER publish externally)
+	await db
+		.prepare(
+			`UPDATE content_items
+			 SET status = 'ready_to_publish', approval_id = ?, updated_at_utc = ?
+			 WHERE id = ?`
+		)
+		.bind(approvalId, now, item.id)
+		.run();
+
+	const lastEvent = await db
+		.prepare('SELECT event_digest FROM event_log ORDER BY rowid DESC LIMIT 1')
+		.first<{ event_digest: string }>();
+	const { statement: auditStmt } = await prepareAuditEventStatement(
+		db,
+		{
+			eventType: 'media.g4.founder_approved_ready_to_publish',
+			actorType: 'founder',
+			actorId: params.actorId,
+			businessUnitId: item.businessUnitId,
+			approvalId,
+			correlationId: `CORR-${item.id}`,
+			payload: {
+				contentId: item.id,
+				approvalId,
+				packageDigest,
+				masterSha256: item.masterSha256,
+				visualQaConfirmed: Boolean(params.visualQaConfirmed),
+			},
+			outcome: 'success',
+		},
+		lastEvent?.event_digest || 'GENESIS_DIGEST_VELORYN_G1_ACCEPTED'
+	);
+	await auditStmt.run();
+
+	return {
+		success: true,
+		contentId: item.id,
+		decision: 'approved',
+		status: 'ready_to_publish',
+		approvalId,
+		packageDigest,
+	};
+}
+
+/**
+ * Verifies that an approved content_item has not been modified since Founder approval.
+ * If master_sha256, caption_sha256, or rights_manifest_ref changed, revokes the approval
+ * and transitions content_item back to `in_review`.
+ */
+export async function verifyContentApprovalIntegrityInD1(
+	db: D1Database,
+	contentId: string
+): Promise<{
+	valid: boolean;
+	contentId: string;
+	status: string;
+	reason?: string;
+}> {
+	const items = await getContentItemsFromD1(db);
+	const item = items.find((c) => c.id === contentId);
+	if (!item) {
+		return { valid: false, contentId, status: 'not_found', reason: 'CONTENT_ITEM_NOT_FOUND' };
+	}
+	if (!item.approvalId) {
+		return { valid: false, contentId, status: item.status, reason: 'NO_ACTIVE_APPROVAL' };
+	}
+
+	const approval = await db
+		.prepare('SELECT id, status, subject_digest FROM approvals WHERE id = ?')
+		.bind(item.approvalId)
+		.first<{ id: string; status: string; subject_digest: string }>();
+
+	if (!approval || approval.status !== 'approved') {
+		return {
+			valid: false,
+			contentId,
+			status: item.status,
+			reason: `APPROVAL_NOT_APPROVED: status=${approval?.status || 'missing'}`,
+		};
+	}
+
+	const expectedDigest = await computeContentPackageDigest({
+		contentId: item.id,
+		masterSha256: item.masterSha256 || '',
+		captionSha256: item.captionSha256 || '',
+		rightsManifestRef: item.rightsManifestRef || '',
+	});
+
+	if (approval.subject_digest !== expectedDigest) {
+		const now = new Date().toISOString();
+		await db
+			.prepare("UPDATE approvals SET status = 'revoked', decided_at_utc = ? WHERE id = ?")
+			.bind(now, approval.id)
+			.run();
+		await db
+			.prepare(
+				"UPDATE content_items SET status = 'in_review', qa_state = 'failed', approval_id = NULL, updated_at_utc = ? WHERE id = ?"
+			)
+			.bind(now, item.id)
+			.run();
+
+		const lastEvent = await db
+			.prepare('SELECT event_digest FROM event_log ORDER BY rowid DESC LIMIT 1')
+			.first<{ event_digest: string }>();
+		const { statement: auditStmt } = await prepareAuditEventStatement(
+			db,
+			{
+				eventType: 'media.g4.approval_invalidated_by_mutation',
+				actorType: 'system',
+				actorId: 'AG-AUD-001',
+				businessUnitId: item.businessUnitId,
+				approvalId: approval.id,
+				correlationId: `CORR-${item.id}`,
+				payload: {
+					contentId: item.id,
+					revokedApprovalId: approval.id,
+					storedDigest: approval.subject_digest,
+					computedDigest: expectedDigest,
+				},
+				outcome: 'blocked',
+			},
+			lastEvent?.event_digest || 'GENESIS_DIGEST_VELORYN_G1_ACCEPTED'
+		);
+		await auditStmt.run();
+
+		return {
+			valid: false,
+			contentId,
+			status: 'in_review',
+			reason: 'APPROVAL_HASH_MISMATCH_INVALIDATED',
+		};
+	}
+
+	return { valid: true, contentId, status: item.status };
 }

@@ -157,6 +157,90 @@ interface EmergencyState {
   pausePublishingActive: boolean;
 }
 
+interface G4ContentItem {
+	id: string;
+	businessUnitId: "MAYURIX" | "SKANDORA";
+	format: string;
+	title: string;
+	status: string;
+	seriesId: string | null;
+	scriptRef: string | null;
+	rightsManifestRef: string | null;
+	claimsManifestRef: string | null;
+	masterR2Key: string | null;
+	masterSha256: string | null;
+	captionSha256: string | null;
+	qaState: string;
+	approvalId: string | null;
+	createdAtUtc: string;
+	updatedAtUtc: string;
+}
+
+interface G4SeriesBible {
+	id: string;
+	businessUnitId: "MAYURIX";
+	title: string;
+	category: string;
+	logline: string;
+	worldRules: Record<string, unknown>;
+	characterBible: Array<{ name: string; role: string; visualTraits: string; voiceTone?: string }>;
+	episodeTimeline: Array<{ episodeNumber: number; title: string; summary: string }>;
+	inventedVsFactual: { creativeElements?: string[]; factualReferences?: string[] };
+	status: string;
+}
+
+interface G4ProductDossier {
+	id: string;
+	businessUnitId: "SKANDORA";
+	category: string;
+	productName: string;
+	listingId: string;
+	listingUrl: string;
+	sellerRef: string;
+	priceSnapshotMyrSen: number;
+	commissionRateBps: number;
+	claimsManifest: Array<{ claimText: string; claimType: string; evidenceRef: string }>;
+	rightsStatus: string;
+}
+
+interface G4RightsManifest {
+	id: string;
+	businessUnitId: string;
+	subjectType: string;
+	licenseType: string;
+	sourceUrl: string;
+	authorOrLicensor: string;
+	commercialUseAllowed: boolean;
+	sha256Digest: string;
+	verificationStatus: string;
+}
+
+interface G4MediaAsset {
+	id: string;
+	businessUnitId: string;
+	contentId: string | null;
+	assetType: string;
+	storageBackend: string;
+	storageRef: string;
+	sha256Digest: string;
+	mimeType: string;
+	byteSize: number;
+	durationMs: number;
+	widthPx: number | null;
+	heightPx: number | null;
+	technicalMetadata: {
+		codecVideo?: string;
+		codecAudio?: string;
+		fps?: number;
+		captionPlacementMode?: string;
+		structuralValidationPassed?: boolean;
+		visualQaStatus?: string;
+	};
+	rightsManifestId: string;
+	sourceProvider: string;
+	costMyrSen: number;
+}
+
 export const App: React.FC = () => {
 	const [activeTab, setActiveTab] = useState<
 		| "finance"
@@ -164,6 +248,7 @@ export const App: React.FC = () => {
 		| "units"
 		| "tasks"
 		| "meetings"
+		| "media"
 		| "models"
 		| "approvals"
 		| "events"
@@ -183,6 +268,14 @@ export const App: React.FC = () => {
 	const [metrics, setMetrics] = useState<AgentMetric[]>([]);
 	const [models, setModels] = useState<ModelCatalogItem[]>([]);
 	const [deliverables, setDeliverables] = useState<TaskDeliverable[]>([]);
+	const [g4ContentItems, setG4ContentItems] = useState<G4ContentItem[]>([]);
+	const [g4SeriesBibles, setG4SeriesBibles] = useState<G4SeriesBible[]>([]);
+	const [g4ProductDossiers, setG4ProductDossiers] = useState<G4ProductDossier[]>([]);
+	const [g4RightsManifests, setG4RightsManifests] = useState<G4RightsManifest[]>([]);
+	const [g4MediaAssets, setG4MediaAssets] = useState<G4MediaAsset[]>([]);
+	const [mediaUnitFilter, setMediaUnitFilter] = useState<"ALL" | "MAYURIX" | "SKANDORA">("ALL");
+	const [selectedMediaContentId, setSelectedMediaContentId] = useState<string | null>(null);
+	const [visualQaChecked, setVisualQaChecked] = useState<boolean>(false);
 	const [deptFilter, setDeptFilter] = useState<string>("ALL");
 	const [tasks, setTasks] = useState<Task[]>([]);
 	const [taskFilter, setTaskFilter] = useState<"founder" | "followups" | "all">("founder");
@@ -263,6 +356,11 @@ export const App: React.FC = () => {
 				metRes,
 				modRes,
 				delRes,
+				g4ContentRes,
+				g4BibleRes,
+				g4DossierRes,
+				g4RightsRes,
+				g4AssetRes,
 			] = await Promise.all([
 				authenticatedFetch("/api/v1/finance/summary"),
 				authenticatedFetch("/api/v1/workforce/agents"),
@@ -274,6 +372,11 @@ export const App: React.FC = () => {
 				authenticatedFetch("/api/v1/workforce/metrics"),
 				authenticatedFetch("/api/v1/workforce/models"),
 				authenticatedFetch("/api/v1/workforce/deliverables"),
+				authenticatedFetch("/api/v1/g4/content-items"),
+				authenticatedFetch("/api/v1/g4/series-bibles"),
+				authenticatedFetch("/api/v1/g4/product-dossiers"),
+				authenticatedFetch("/api/v1/g4/rights-manifests"),
+				authenticatedFetch("/api/v1/g4/media-assets"),
 			]);
 
 			if (finRes.ok) setFinance(await finRes.json());
@@ -322,6 +425,26 @@ export const App: React.FC = () => {
 			if (delRes.ok) {
 				const d = await delRes.json();
 				setDeliverables(d.deliverables || []);
+			}
+			if (g4ContentRes.ok) {
+				const d = await g4ContentRes.json();
+				setG4ContentItems(d.contentItems || []);
+			}
+			if (g4BibleRes.ok) {
+				const d = await g4BibleRes.json();
+				setG4SeriesBibles(d.seriesBibles || []);
+			}
+			if (g4DossierRes.ok) {
+				const d = await g4DossierRes.json();
+				setG4ProductDossiers(d.productDossiers || []);
+			}
+			if (g4RightsRes.ok) {
+				const d = await g4RightsRes.json();
+				setG4RightsManifests(d.rightsManifests || []);
+			}
+			if (g4AssetRes.ok) {
+				const d = await g4AssetRes.json();
+				setG4MediaAssets(d.mediaAssets || []);
 			}
 		} catch (err) {
 			console.warn("Dashboard background fetch error:", err);
@@ -961,6 +1084,13 @@ export const App: React.FC = () => {
 					onClick={() => setActiveTab("meetings")}
 				>
 					Meetings & Board
+				</button>
+				<button
+					type="button"
+					className={`tab-btn ${activeTab === "media" ? "active" : ""}`}
+					onClick={() => setActiveTab("media")}
+				>
+					Media Studio (G4)
 				</button>
 				<button
 					type="button"
@@ -1650,6 +1780,425 @@ export const App: React.FC = () => {
 					</div>
 				</div>
 			)}
+
+			{/* Tab 5b: Media Studio (Stage G4.4) */}
+			{activeTab === "media" && (() => {
+				const filteredItems = g4ContentItems.filter((item) =>
+					mediaUnitFilter === "ALL" ? true : item.businessUnitId === mediaUnitFilter
+				);
+				const activeContent =
+					filteredItems.find((c) => c.id === selectedMediaContentId) ||
+					filteredItems[0] ||
+					null;
+				const activeAsset = activeContent
+					? g4MediaAssets.find((a) => a.contentId === activeContent.id) || null
+					: g4MediaAssets[0] || null;
+				const activeRights = activeContent?.rightsManifestRef
+					? g4RightsManifests.find((r) => r.id === activeContent.rightsManifestRef) || null
+					: null;
+				const activeBible = activeContent?.seriesId
+					? g4SeriesBibles.find((b) => b.id === activeContent.seriesId) || null
+					: g4SeriesBibles[0] || null;
+				const activeDossier = activeContent?.claimsManifestRef
+					? g4ProductDossiers.find((d) => d.id === activeContent.claimsManifestRef) || null
+					: g4ProductDossiers[0] || null;
+
+				const stageSteps = [
+					{ key: "script", label: "Script" },
+					{ key: "shot_plan", label: "Shot Plan" },
+					{ key: "rights_qa", label: "Rights/Claims QA" },
+					{ key: "render", label: "Render (1080x1920)" },
+					{ key: "approval", label: "Founder Approval" },
+					{ key: "ready_to_publish", label: "Ready to Publish" },
+				];
+				const stageIndex = !activeContent
+					? 0
+					: activeContent.status === "ready_to_publish"
+					? 5
+					: activeContent.status === "awaiting_founder_approval"
+					? 4
+					: activeContent.status === "shot_plan_ready"
+					? 2
+					: activeContent.status === "in_review"
+					? 2
+					: 1;
+
+				const handleMediaDecision = async (decision: "approved" | "rejected") => {
+					if (!activeContent) return;
+					try {
+						const res = await authenticatedFetch(
+							`/api/v1/g4/content-items/${activeContent.id}/decide`,
+							{
+								method: "POST",
+								body: JSON.stringify({
+									decision,
+									visualQaConfirmed: visualQaChecked,
+								}),
+							}
+						);
+						const data = await res.json();
+						if (res.ok && data.success) {
+							setFeedback({
+								message: `Media ${activeContent.id} -> ${data.status} (Approval: ${data.approvalId})`,
+								type: "success",
+							});
+							await loadDashboardData();
+						} else {
+							setFeedback({
+								message: `Approval blocked: ${data.error || "Precondition failed"}`,
+								type: "error",
+							});
+						}
+					} catch (err: unknown) {
+						setFeedback({
+							message: `Decision failed: ${(err as Error).message}`,
+							type: "error",
+						});
+					}
+				};
+
+				const handleVerifyIntegrity = async () => {
+					if (!activeContent) return;
+					const res = await authenticatedFetch(
+						`/api/v1/g4/content-items/${activeContent.id}/verify-approval`
+					);
+					const data = await res.json();
+					setFeedback({
+						message: data.valid
+							? `Hash integrity VERIFIED for ${activeContent.id}`
+							: `Integrity check: ${data.reason || data.status}`,
+						type: data.valid ? "success" : "error",
+					});
+					await loadDashboardData();
+				};
+
+				const handleEnqueueG4Job = async (jobType: string) => {
+					if (!activeContent) return;
+					const res = await authenticatedFetch("/api/v1/g4/jobs/enqueue", {
+						method: "POST",
+						body: JSON.stringify({
+							type: jobType,
+							contentId: activeContent.id,
+							businessUnitId: activeContent.businessUnitId,
+						}),
+					});
+					const data = await res.json();
+					setFeedback({
+						message: res.ok
+							? `Queued ${jobType} (${data.jobId})`
+							: `Queue rejected: ${data.error}`,
+						type: res.ok ? "success" : "error",
+					});
+				};
+
+				return (
+					<div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+						{/* Media Studio Header Banner */}
+						<div className="card" style={{ background: "linear-gradient(135deg, #0F172A 0%, #111C35 100%)", borderColor: "rgba(56, 189, 248, 0.3)" }}>
+							<div className="card-header" style={{ marginBottom: 8 }}>
+								<div>
+									<h3 className="card-title">Veloryn Media Studio — G4 Production Workspace</h3>
+									<div className="notice">
+										Asset-bound production DAG, series continuity, product claim verification, technical QA, and hash-bound Founder release gate.
+									</div>
+								</div>
+								<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+									<span className="badge badge-green">RM0.00 Zero-Cost Tier-1</span>
+									<span className="badge badge-red">PUBLIC PUBLISHING DISABLED</span>
+								</div>
+							</div>
+							<div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
+								<div style={{ display: "flex", gap: 8 }}>
+									{(["ALL", "MAYURIX", "SKANDORA"] as const).map((unit) => (
+										<button
+											key={unit}
+											type="button"
+											className={`btn btn-sm ${mediaUnitFilter === unit ? "btn-primary" : "btn-secondary"}`}
+											onClick={() => setMediaUnitFilter(unit)}
+										>
+											{unit === "ALL" ? `All Units (${g4ContentItems.length})` : unit === "MAYURIX" ? "Mayurix Worlds" : "Skandora Picks"}
+										</button>
+									))}
+								</div>
+								<div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+									Series Bibles: <strong>{g4SeriesBibles.length}</strong> | Product Dossiers: <strong>{g4ProductDossiers.length}</strong> | Master Assets: <strong>{g4MediaAssets.length}</strong>
+								</div>
+							</div>
+						</div>
+
+						{/* Production Pipeline Board */}
+						<div className="card">
+							<div className="card-header">
+								<h3 className="card-title">Production Pipeline Board</h3>
+								<span className="badge badge-cyan">{filteredItems.length} Content Items</span>
+							</div>
+							<div className="table-container">
+								<table>
+									<thead>
+										<tr>
+											<th>Content ID</th>
+											<th>Title &amp; Format</th>
+											<th>Unit</th>
+											<th>QA State</th>
+											<th>Stage</th>
+											<th>Action</th>
+										</tr>
+									</thead>
+									<tbody>
+										{filteredItems.length === 0 ? (
+											<tr>
+												<td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)" }}>
+													No G4 content items staged yet. Use Mayurix/Skandora pipelines or inspect the staged 1080x1920 sample preview below.
+												</td>
+											</tr>
+										) : (
+											filteredItems.map((item) => (
+												<tr
+													key={item.id}
+													style={
+														activeContent?.id === item.id
+															? { background: "rgba(56, 189, 248, 0.1)" }
+															: undefined
+													}
+												>
+													<td><code>{item.id}</code></td>
+													<td>
+														<strong>{item.title}</strong>
+														<div style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.format}</div>
+													</td>
+													<td>
+														<span className={`badge ${item.businessUnitId === "MAYURIX" ? "badge-purple" : "badge-cyan"}`}>
+															{item.businessUnitId}
+														</span>
+													</td>
+													<td>
+														<span className={`badge ${item.qaState === "passed" ? "badge-green" : item.qaState === "failed" ? "badge-red" : "badge-amber"}`}>
+															{item.qaState}
+														</span>
+													</td>
+													<td>
+														<span className={`badge ${item.status === "ready_to_publish" ? "badge-green" : item.status === "in_review" ? "badge-red" : "badge-amber"}`}>
+															{item.status}
+														</span>
+													</td>
+													<td>
+														<button
+															type="button"
+															className="btn btn-secondary btn-sm"
+															onClick={() => setSelectedMediaContentId(item.id)}
+														>
+															Inspect
+														</button>
+													</td>
+												</tr>
+											))
+										)}
+									</tbody>
+								</table>
+							</div>
+						</div>
+
+						{/* Split Creative Workspace: Left Inspector + Right 9:16 Video Preview */}
+						<div className="grid-2">
+							<div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+								{/* Stage Progression Rail */}
+								<div className="card">
+									<div className="card-header">
+										<h3 className="card-title">Stage Progression</h3>
+										<span className="badge badge-cyan">{activeContent ? activeContent.status : "sample_preview"}</span>
+									</div>
+									<div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+										{stageSteps.map((s, idx) => (
+											<span
+												key={s.key}
+												className={`badge ${
+													activeContent?.status === "in_review" && idx === stageIndex
+														? "badge-red"
+														: idx <= stageIndex
+														? "badge-green"
+														: "badge-gray"
+												}`}
+											>
+												{idx + 1}. {s.label}
+											</span>
+										))}
+									</div>
+								</div>
+
+								{/* Mayurix Studio / Skandora Studio Context */}
+								{(!activeContent || activeContent.businessUnitId === "MAYURIX") && (
+									<div className="card">
+										<div className="card-header">
+											<h3 className="card-title">Mayurix Studio — Series Continuity &amp; Cultural QA</h3>
+											<span className="badge badge-purple">MAYURIX</span>
+										</div>
+										{activeBible ? (
+											<div style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+												<div><strong>Series:</strong> {activeBible.title} ({activeBible.category})</div>
+												<div style={{ color: "var(--text-muted)" }}>{activeBible.logline}</div>
+												<div>
+													<strong>Character Bible:</strong>
+													<ul style={{ paddingLeft: 18, marginTop: 4 }}>
+														{activeBible.characterBible.map((ch) => (
+															<li key={ch.name}><strong>{ch.name}</strong> ({ch.role}) — {ch.visualTraits}</li>
+														))}
+													</ul>
+												</div>
+												<div>
+													<span className="badge badge-cyan">Creative Fiction vs. Factual Check Active</span>
+												</div>
+											</div>
+										) : (
+											<div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+												No series bible selected. Mayurix pipelines enforce series bible character/world continuity and cultural source grounding.
+											</div>
+										)}
+									</div>
+								)}
+
+								{(!activeContent || activeContent.businessUnitId === "SKANDORA") && (
+									<div className="card">
+										<div className="card-header">
+											<h3 className="card-title">Skandora Studio — Product Dossier &amp; Claims Gate</h3>
+											<span className="badge badge-cyan">SKANDORA</span>
+										</div>
+										{activeDossier ? (
+											<div style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+												<div><strong>Product:</strong> {activeDossier.productName} (SKU: <code>{activeDossier.listingId}</code>)</div>
+												<div><strong>Seller:</strong> {activeDossier.sellerRef} | <strong>Price:</strong> {formatMyrFromSen(activeDossier.priceSnapshotMyrSen)}</div>
+												<div>
+													<strong>Traceable Claims Table:</strong>
+													<ul style={{ paddingLeft: 18, marginTop: 4 }}>
+														{activeDossier.claimsManifest.map((cl) => (
+															<li key={cl.claimText}>{cl.claimText} — <code>{cl.evidenceRef}</code></li>
+														))}
+													</ul>
+												</div>
+												<div>
+													<span className={`badge ${activeDossier.rightsStatus === "verified" ? "badge-green" : "badge-amber"}`}>
+														Rights: {activeDossier.rightsStatus} | Affiliate Disclosure Required
+													</span>
+												</div>
+											</div>
+										) : (
+											<div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+												No product dossier selected. Skandora pipelines block fabricated demos and require traceable listing evidence + affiliate disclosure.
+											</div>
+										)}
+									</div>
+								)}
+
+								{/* Founder Hash-Bound Approval & Queue Actions */}
+								<div className="card">
+									<div className="card-header">
+										<h3 className="card-title">Founder Hash-Bound Release Gate</h3>
+										<span className="badge badge-amber">Immutable Digest Lock</span>
+									</div>
+									<div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 10 }}>
+										<div><strong>Master SHA-256:</strong> <code>{activeContent?.masterSha256 || activeAsset?.sha256Digest || "Pending Render"}</code></div>
+										<div><strong>Caption SHA-256:</strong> <code>{activeContent?.captionSha256 || "Pending"}</code></div>
+										<div><strong>Rights Ref:</strong> <code>{activeContent?.rightsManifestRef || activeAsset?.rightsManifestId || "None"}</code></div>
+									</div>
+									<label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, marginBottom: 12, cursor: "pointer" }}>
+										<input
+											type="checkbox"
+											checked={visualQaChecked}
+											onChange={(e) => setVisualQaChecked(e.target.checked)}
+										/>
+										Confirm human visual &amp; caption safe-area inspection passed
+									</label>
+									<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+										<button
+											type="button"
+											className="btn btn-success btn-sm"
+											disabled={!activeContent}
+											onClick={() => handleMediaDecision("approved")}
+										>
+											Approve &rarr; ready_to_publish
+										</button>
+										<button
+											type="button"
+											className="btn btn-danger btn-sm"
+											disabled={!activeContent}
+											onClick={() => handleMediaDecision("rejected")}
+										>
+											Reject &rarr; in_review
+										</button>
+										<button
+											type="button"
+											className="btn btn-secondary btn-sm"
+											disabled={!activeContent}
+											onClick={handleVerifyIntegrity}
+										>
+											Verify Hash Integrity
+										</button>
+										<button
+											type="button"
+											className="btn btn-secondary btn-sm"
+											disabled={!activeContent}
+											onClick={() => handleEnqueueG4Job("G4_APPROVAL_INTEGRITY_CHECK")}
+										>
+											Enqueue QA Job
+										</button>
+									</div>
+								</div>
+							</div>
+
+							{/* Right Column: 9:16 Vertical Video Preview + Honest Technical QA */}
+							<div className="card">
+								<div className="card-header">
+									<h3 className="card-title">Media Preview &amp; Technical QA</h3>
+									<span className="badge badge-purple">1080&times;1920 Vertical</span>
+								</div>
+								<div style={{ display: "flex", justifyContent: "center", background: "#060A14", borderRadius: 10, padding: 12, marginBottom: 14 }}>
+									<video
+										controls
+										playsInline
+										style={{ width: "100%", maxWidth: 270, aspectRatio: "9 / 16", borderRadius: 8, border: "1px solid rgba(56, 189, 248, 0.35)" }}
+										src="/samples/mayurix_sample_1080x1920.mp4"
+									>
+										<track kind="captions" label="English Captions" />
+									</video>
+								</div>
+								<div style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+									<div>
+										<strong>Resolution &amp; Codecs:</strong>{" "}
+										{activeAsset?.widthPx || 1080}&times;{activeAsset?.heightPx || 1920} |{" "}
+										{activeAsset?.technicalMetadata?.codecVideo || "h264"} / {activeAsset?.technicalMetadata?.codecAudio || "aac"} |{" "}
+										{activeAsset?.technicalMetadata?.fps || 24} FPS
+									</div>
+									<div>
+										<strong>Duration &amp; Size:</strong>{" "}
+										{((activeAsset?.durationMs || 4000) / 1000).toFixed(1)}s |{" "}
+										{activeAsset?.byteSize ? `${(activeAsset.byteSize / 1024).toFixed(1)} KB` : "111.8 KB"} |{" "}
+										Cost: <strong>{formatMyrFromSen(activeAsset?.costMyrSen ?? 0)}</strong>
+									</div>
+									<div>
+										<strong>Asset SHA-256:</strong>{" "}
+										<code style={{ wordBreak: "break-all" }}>
+											{activeAsset?.sha256Digest || "46afcd50e05027bf49a3d37c6ef8428a9e676416d37e25a09edd4e65e4269813"}
+										</code>
+									</div>
+									<div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+										<span className={`badge ${activeAsset?.technicalMetadata?.structuralValidationPassed !== false ? "badge-green" : "badge-red"}`}>
+											Structural QA (ffprobe): {activeAsset?.technicalMetadata?.structuralValidationPassed !== false ? "Passed" : "Failed"}
+										</span>
+										<span className="badge badge-cyan">
+											Captions: {activeAsset?.technicalMetadata?.captionPlacementMode || "renderer_safe_area_generated"}
+										</span>
+										<span className={`badge ${activeAsset?.technicalMetadata?.visualQaStatus === "visually_verified" ? "badge-green" : "badge-amber"}`}>
+											Visual QA: {activeAsset?.technicalMetadata?.visualQaStatus || "pending_human_visual_review"}
+										</span>
+										<span className={`badge ${activeRights?.verificationStatus === "verified" ? "badge-green" : "badge-amber"}`}>
+											Rights: {activeRights ? `${activeRights.verificationStatus} (${activeRights.licenseType})` : "Pending Selection"}
+										</span>
+									</div>
+								</div>
+							</div>
+						</div>
+					</div>
+				);
+			})()}
 
 			{/* Tab 6: Models & Quotas */}
 			{activeTab === "models" && (

@@ -57,7 +57,7 @@ import { executeCollaborativeMeeting } from "./meetings.js";
 import { executeModelInference } from "./models.js";
 import type { WorkerAiBinding } from "./models.js";
 import { validateAgentInput } from "./security.js";
-import { listActivePromptsFromD1 } from "./prompts.js";
+import { listActivePromptsFromD1, type MediaRenderResult } from "./prompts.js";
 import {
 	createProductDossierInD1,
 	createRightsManifestInD1,
@@ -70,9 +70,11 @@ import {
 	prepareSkandoraProductionPipeline,
 } from "./media_pipelines.js";
 import {
+	decideContentItemApprovalInD1,
 	getMediaAssetsFromD1,
 	registerRenderedMasterInD1,
 	validateBeforeRender,
+	verifyContentApprovalIntegrityInD1,
 } from "./media_engine.js";
 
 const finance = new FinanceManager();
@@ -1576,19 +1578,79 @@ export default {
 				sha256Digest: String(body.sha256Digest),
 				byteSize: typeof body.byteSize === "number" ? body.byteSize : 0,
 				sourceProvider: String(body.sourceProvider || "ffmpeg_tier1_zero_cost"),
-				technicalMetadata: body.technicalMetadata as {
-					codecVideo: string;
-					codecAudio: string;
-					widthPx: number;
-					heightPx: number;
-					fps: number;
-					durationMs: number;
-					captionsVerified: boolean;
-				} | undefined,
+				technicalMetadata: body.technicalMetadata as MediaRenderResult["technicalMetadata"],
 				captionText: body.captionText ? String(body.captionText) : undefined,
 				actorId: auth.actorId || "founder",
 			});
 			return new Response(JSON.stringify(result), { status: result.success ? 201 : 422, headers });
+		}
+
+		// Stage G4.4: Founder Hash-Bound Approval, Integrity Check & G4 Queue Dispatch
+		if (
+			path.startsWith("/api/v1/g4/content-items/") &&
+			path.endsWith("/decide") &&
+			method === "POST"
+		) {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const parts = path.split("/");
+			const contentId = parts[5] || "";
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			const decision = body?.decision === "approved" ? "approved" : body?.decision === "rejected" ? "rejected" : null;
+			if (!contentId || !decision) {
+				return new Response(JSON.stringify({ error: "INVALID_APPROVAL_DECISION" }), { status: 400, headers });
+			}
+			const result = await decideContentItemApprovalInD1(env.DB as D1Database, {
+				contentId,
+				decision,
+				actorId: auth.actorId || "founder",
+				visualQaConfirmed: Boolean(body?.visualQaConfirmed),
+				notes: body?.notes ? String(body.notes) : undefined,
+			});
+			return new Response(JSON.stringify(result), { status: result.success ? 200 : 422, headers });
+		}
+
+		if (
+			path.startsWith("/api/v1/g4/content-items/") &&
+			path.endsWith("/verify-approval") &&
+			method === "GET"
+		) {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const parts = path.split("/");
+			const contentId = parts[5] || "";
+			const result = await verifyContentApprovalIntegrityInD1(env.DB as D1Database, contentId);
+			return new Response(JSON.stringify(result), { status: result.valid ? 200 : 422, headers });
+		}
+
+		if (path === "/api/v1/g4/jobs/enqueue" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.type || !body?.contentId) {
+				return new Response(JSON.stringify({ error: "MISSING_G4_JOB_FIELDS" }), { status: 400, headers });
+			}
+			if (body.isPaidOperation || body.isPublishing) {
+				return new Response(
+					JSON.stringify({ error: "FORBIDDEN_OPERATION: Paid and publishing jobs are blocked in G4." }),
+					{ status: 403, headers }
+				);
+			}
+			const jobId = `JOB-G4-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+			const idempotencyKey = body.idempotencyKey ? String(body.idempotencyKey) : `IDEMP-${jobId}`;
+			const queueMsg: QueueMessagePayload = {
+				jobId,
+				type: String(body.type),
+				idempotencyKey,
+				isPaidOperation: false,
+				isPublishing: false,
+				payload: {
+					contentId: String(body.contentId),
+					businessUnitId: String(body.businessUnitId || "MAYURIX"),
+				},
+				timestampUtc: new Date().toISOString(),
+			};
+			if (env.VELORYN_JOBS && typeof (env.VELORYN_JOBS as { send?: unknown }).send === "function") {
+				await (env.VELORYN_JOBS as { send: (m: unknown) => Promise<void> }).send(queueMsg);
+			}
+			return new Response(JSON.stringify({ success: true, jobId, idempotencyKey, queued: true }), { status: 202, headers });
 		}
 
 		if (path === "/api/v1/publications" && method === "POST") {
@@ -1684,8 +1746,22 @@ export default {
 						continue;
 					}
 
-					// 4. Safe non-paid background job processing...
+					// 4. Safe non-paid background job processing (including G4 production jobs)
 					try {
+						if (body.type === "G4_APPROVAL_INTEGRITY_CHECK" && body.payload?.contentId) {
+							const integrity = await verifyContentApprovalIntegrityInD1(
+								env.DB as D1Database,
+								String(body.payload.contentId),
+							);
+							if (!integrity.valid) {
+								console.warn(`[QUEUE_G4_INTEGRITY_ALERT] ${body.payload.contentId}: ${integrity.reason}`);
+							}
+						} else if (body.type === "G4_RENDER_PREPARE" && body.payload?.contentId) {
+							await validateBeforeRender(env.DB as D1Database, {
+								contentId: String(body.payload.contentId),
+								businessUnitId: (body.payload.businessUnitId as "MAYURIX" | "SKANDORA") || "MAYURIX",
+							});
+						}
 						const completed = await completeJobInD1(
 							env.DB as D1Database,
 							body.idempotencyKey,

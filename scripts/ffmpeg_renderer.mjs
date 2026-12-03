@@ -89,7 +89,17 @@ export function probeMediaWithFfprobe(filePath, ffprobeBin = resolveMediaBinary(
     heightPx: Number(videoStream.height || 0),
     fps,
     durationMs,
-    captionsVerified: true,
+    captionPlacementMode: 'renderer_safe_area_generated',
+    structuralValidationPassed:
+      String(videoStream.codec_name || '').toLowerCase() === 'h264' &&
+      String(audioStream?.codec_name || '').toLowerCase() === 'aac' &&
+      Number(videoStream.width || 0) === 1080 &&
+      Number(videoStream.height || 0) === 1920 &&
+      fps >= 24 &&
+      fps <= 30 &&
+      durationMs > 0,
+    visualQaStatus: 'pending_human_visual_review',
+    captionsVerified: false,
   };
 }
 

@@ -3305,7 +3305,9 @@ async function runTestSuite() {
           heightPx: 1280,
           fps: 15,
           durationMs: 2000,
-          captionsVerified: false
+          captionPlacementMode: 'none',
+          structuralValidationPassed: false,
+          visualQaStatus: 'visual_defect_flagged'
         }
       })
     });
@@ -3389,6 +3391,139 @@ async function runTestSuite() {
     const paidData = await paidApiRes.json();
     if (!paidData.defects.some(d => d.includes('PAID_MEDIA_PROVIDER_DISABLED'))) {
       throw new Error(`Expected PAID_MEDIA_PROVIDER_DISABLED, got: ${JSON.stringify(paidData.defects)}`);
+    }
+  });
+
+  // T-G4-4-01: Hash-bound Founder approval transitions to ready_to_publish and post-approval mutation invalidates approval
+  await assertCase('T-G4-4-01: Hash-bound Founder approval transitions to ready_to_publish and mutation invalidates it', async () => {
+    // Re-restore g4ReadyContentId to passed awaiting_founder_approval via valid render/complete
+    sqliteDb.prepare("UPDATE content_items SET status = 'shot_plan_ready', qa_state = 'passed', approval_id = NULL WHERE id = ?").run(g4ReadyContentId);
+    const validSha = '46afcd50e05027bf49a3d37c6ef8428a9e676416d37e25a09edd4e65e4269813';
+    const reCompRes = await fetch(`${BASE_URL}/api/v1/g4/render/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: g4ReadyContentId,
+        businessUnitId: 'MAYURIX',
+        storageBackend: 'local_ci_artifact',
+        storageRef: 'ci-artifact://mayurix_sample_1080x1920.mp4',
+        sha256Digest: validSha,
+        byteSize: 114482,
+        technicalMetadata: {
+          codecVideo: 'h264',
+          codecAudio: 'aac',
+          widthPx: 1080,
+          heightPx: 1920,
+          fps: 24,
+          durationMs: 4000,
+          captionPlacementMode: 'renderer_safe_area_generated',
+          structuralValidationPassed: true,
+          visualQaStatus: 'pending_human_visual_review'
+        },
+        captionText: 'Mayurix Worlds'
+      })
+    });
+    if (reCompRes.status !== 201) throw new Error(`Expected 201 on re-render complete, got ${reCompRes.status}`);
+
+    // Founder approves exact immutable package
+    const approveRes = await fetch(`${BASE_URL}/api/v1/g4/content-items/${g4ReadyContentId}/decide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ decision: 'approved', visualQaConfirmed: true, notes: 'Approved for staging' })
+    });
+    if (approveRes.status !== 200) throw new Error(`Expected 200 on Founder approve, got ${approveRes.status}: ${await approveRes.text()}`);
+    const approveData = await approveRes.json();
+    if (!approveData.success || approveData.status !== 'ready_to_publish' || !approveData.packageDigest) {
+      throw new Error(`Expected ready_to_publish + packageDigest, got: ${JSON.stringify(approveData)}`);
+    }
+
+    // Integrity check passes before tampering
+    const verifyOkRes = await fetch(`${BASE_URL}/api/v1/g4/content-items/${g4ReadyContentId}/verify-approval`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (verifyOkRes.status !== 200) throw new Error(`Expected 200 on verify-approval, got ${verifyOkRes.status}`);
+
+    // Simulate post-approval modification of master_sha256 -> must invalidate approval!
+    sqliteDb.prepare("UPDATE content_items SET master_sha256 = 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' WHERE id = ?").run(g4ReadyContentId);
+    const verifyTamperRes = await fetch(`${BASE_URL}/api/v1/g4/content-items/${g4ReadyContentId}/verify-approval`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (verifyTamperRes.status !== 422) throw new Error(`Expected 422 on post-approval tampering, got ${verifyTamperRes.status}`);
+    const tamperData = await verifyTamperRes.json();
+    if (tamperData.valid || tamperData.reason !== 'APPROVAL_HASH_MISMATCH_INVALIDATED' || tamperData.status !== 'in_review') {
+      throw new Error(`Expected APPROVAL_HASH_MISMATCH_INVALIDATED + in_review, got: ${JSON.stringify(tamperData)}`);
+    }
+    const appRow = sqliteDb.prepare('SELECT status FROM approvals WHERE id = ?').get(approveData.approvalId);
+    if (appRow.status !== 'revoked') throw new Error(`Expected approval revoked after tampering, got ${appRow.status}`);
+  });
+
+  // T-G4-4-02: Founder rejection routes content item to in_review and records rejected approval
+  await assertCase('T-G4-4-02: Founder rejection routes content item to in_review', async () => {
+    const rejRes = await fetch(`${BASE_URL}/api/v1/g4/content-items/${g4ReadyContentId}/decide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ decision: 'rejected', notes: 'Caption timing needs adjustment' })
+    });
+    if (rejRes.status !== 200) throw new Error(`Expected 200 on reject, got ${rejRes.status}`);
+    const rejData = await rejRes.json();
+    if (rejData.status !== 'in_review') throw new Error(`Expected in_review after reject, got ${rejData.status}`);
+  });
+
+  // T-G4-4-03: G4 queue integration handles G4 jobs idempotently and blocks paid/publishing jobs
+  await assertCase('T-G4-4-03: G4 queue integration blocks paid/publishing jobs and processes G4 jobs idempotently', async () => {
+    const paidEnqueue = await fetch(`${BASE_URL}/api/v1/g4/jobs/enqueue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ type: 'G4_RENDER_PREPARE', contentId: g4ReadyContentId, isPaidOperation: true })
+    });
+    if (paidEnqueue.status !== 403) throw new Error(`Expected 403 blocking paid queue job, got ${paidEnqueue.status}`);
+
+    const pubEnqueue = await fetch(`${BASE_URL}/api/v1/g4/jobs/enqueue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ type: 'G4_RENDER_PREPARE', contentId: g4ReadyContentId, isPublishing: true })
+    });
+    if (pubEnqueue.status !== 403) throw new Error(`Expected 403 blocking publishing queue job, got ${pubEnqueue.status}`);
+
+    const okEnqueue = await fetch(`${BASE_URL}/api/v1/g4/jobs/enqueue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ type: 'G4_APPROVAL_INTEGRITY_CHECK', contentId: g4ReadyContentId, businessUnitId: 'MAYURIX' })
+    });
+    if (okEnqueue.status !== 202) throw new Error(`Expected 202 on valid G4 enqueue, got ${okEnqueue.status}`);
+    const enqData = await okEnqueue.json();
+
+    // Execute worker.queue with idempotency verification
+    let ackCount = 0;
+    const msg = {
+      id: 'MSG-G4-1',
+      body: {
+        jobId: enqData.jobId,
+        type: 'G4_APPROVAL_INTEGRITY_CHECK',
+        idempotencyKey: enqData.idempotencyKey,
+        isPaidOperation: false,
+        isPublishing: false,
+        payload: { contentId: g4ReadyContentId, businessUnitId: 'MAYURIX' }
+      },
+      ack: () => { ackCount++; },
+      retry: () => { throw new Error('Unexpected retry'); }
+    };
+    await worker.queue({ messages: [msg] }, currentEnv);
+    await worker.queue({ messages: [msg] }, currentEnv); // duplicate delivery
+    if (ackCount !== 2) throw new Error(`Expected 2 acks (initial + idempotent duplicate), got ${ackCount}`);
+  });
+
+  // T-G4-4-04: Honest technical QA semantics distinguish renderer placement from human visual QA
+  await assertCase('T-G4-4-04: Honest technical QA distinguishes renderer placement from human visual QA', async () => {
+    const meta = probeMediaWithFfprobe(g4SampleMp4Path);
+    if (meta.captionPlacementMode !== 'renderer_safe_area_generated') {
+      throw new Error(`Expected captionPlacementMode renderer_safe_area_generated, got ${meta.captionPlacementMode}`);
+    }
+    if (meta.structuralValidationPassed !== true) {
+      throw new Error(`Expected structuralValidationPassed true, got ${meta.structuralValidationPassed}`);
+    }
+    if (meta.visualQaStatus !== 'pending_human_visual_review' || meta.captionsVerified !== false) {
+      throw new Error(`Expected pending_human_visual_review & captionsVerified=false, got ${JSON.stringify(meta)}`);
     }
   });
 

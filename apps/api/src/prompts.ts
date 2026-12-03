@@ -65,7 +65,10 @@ export interface MediaRenderResult {
 		fps: number;
 		durationMs: number;
 		audioPeakDb?: number;
-		captionsVerified: boolean;
+		captionPlacementMode: 'renderer_safe_area_generated' | 'none';
+		structuralValidationPassed: boolean;
+		visualQaStatus: 'pending_human_visual_review' | 'visually_verified' | 'visual_defect_flagged';
+		captionsVerified?: boolean;
 	};
 	error?: string;
 }
