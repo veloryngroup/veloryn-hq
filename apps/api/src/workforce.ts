@@ -394,11 +394,287 @@ function sanitizeNestedAgentIds(
 	return value;
 }
 
+export interface CreativeTaskRequirements {
+	isCreativeTask: boolean;
+	expectedDeliverableType?: 'story_script' | 'shot_manifest';
+	requiredSceneCount?: number;
+	requiresCharacters: boolean;
+	requiresNarration: boolean;
+	requiresCameraDirections: boolean;
+	targetDurationSec?: number;
+	requiredCulturalIdentity?: string;
+}
+
+const NUMBER_WORD_MAP: Record<string, number> = {
+	one: 1,
+	two: 2,
+	three: 3,
+	four: 4,
+	five: 5,
+	six: 6,
+	seven: 7,
+	eight: 8,
+	nine: 9,
+	ten: 10,
+	eleven: 11,
+	twelve: 12
+};
+
 /**
- * Validates structured AI deliverables against official schemas, detects unsupported market statistics
- * or ungrounded historical claims, detects placeholders/TODOs/template comments,
- * detects nonexistent employee IDs in delegations, and routes unverified outputs to QA rather than
- * treating them as verified_grounded.
+ * Derives mandatory creative output requirements from a task instruction.
+ * Reusable across any creative deliverable (trailers, stories, scripts, shot manifests).
+ */
+export function deriveCreativeTaskRequirements(instructionText: string): CreativeTaskRequirements {
+	const text = instructionText || '';
+	const isCreativeTask = /\b(story|script|trailer|drama|episode|screenplay|folklore|fantasy|narrative|scenes?|short\s*film|shot\s*manifest)\b/i.test(text);
+
+	if (!isCreativeTask) {
+		return {
+			isCreativeTask: false,
+			requiresCharacters: false,
+			requiresNarration: false,
+			requiresCameraDirections: false
+		};
+	}
+
+	const isPureShotManifest =
+		/\b(shot\s*manifest|shot\s*list)\b/i.test(text) &&
+		!/\b(story|script|trailer|drama|folklore|fantasy|narration)\b/i.test(text);
+
+	const expectedDeliverableType: 'story_script' | 'shot_manifest' = isPureShotManifest
+		? 'shot_manifest'
+		: 'story_script';
+
+	let requiredSceneCount: number | undefined;
+	const sceneMatch = text.match(/\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*[-\s]?(scenes?|beats?|acts?|chapters?)\b/i);
+	if (sceneMatch?.[1]) {
+		const token = sceneMatch[1].toLowerCase();
+		const parsed = /^\d+$/.test(token) ? parseInt(token, 10) : NUMBER_WORD_MAP[token];
+		if (parsed && parsed > 0) {
+			requiredSceneCount = parsed;
+		}
+	}
+
+	const requiresCharacters = /\b(character|characters|cast|protagonist|antagonist)\b/i.test(text);
+	const requiresNarration = /\b(narration|voice-?over|voiceover|narrator|\bvo\b)\b/i.test(text);
+	const requiresCameraDirections = /\b(camera\s*directions?|camera\s*angles?|cinematography|shot\s*directions?|camera\s*movements?|visual\s*directions?)\b/i.test(text);
+
+	let targetDurationSec: number | undefined;
+	const durMatch = text.match(/\b(\d+)\s*[-\s]?(seconds?|secs?|minutes?|mins?)\b/i);
+	if (durMatch?.[1] && durMatch?.[2]) {
+		const rawNum = parseInt(durMatch[1], 10);
+		if (rawNum > 0) {
+			targetDurationSec = durMatch[2].toLowerCase().startsWith('min') ? rawNum * 60 : rawNum;
+		}
+	}
+
+	let requiredCulturalIdentity: string | undefined;
+	const cultureMatch = text.match(/\b(malaysian|malay|sabah|sarawak|borneo|nusantara|southeast\s*asian|indonesian|singaporean)\b/i);
+	if (cultureMatch?.[1]) {
+		requiredCulturalIdentity = cultureMatch[1].toLowerCase();
+	}
+
+	return {
+		isCreativeTask,
+		expectedDeliverableType,
+		requiredSceneCount,
+		requiresCharacters,
+		requiresNarration,
+		requiresCameraDirections,
+		targetDurationSec,
+		requiredCulturalIdentity
+	};
+}
+
+function findArrayFieldInStructured(obj: Record<string, unknown> | undefined, keys: string[]): unknown[] | undefined {
+	if (!obj || typeof obj !== 'object') return undefined;
+	for (const k of keys) {
+		if (Array.isArray(obj[k])) return obj[k] as unknown[];
+	}
+	for (const val of Object.values(obj)) {
+		if (val && typeof val === 'object' && !Array.isArray(val)) {
+			const nested = findArrayFieldInStructured(val as Record<string, unknown>, keys);
+			if (nested) return nested;
+		}
+	}
+	return undefined;
+}
+
+function hasNonEmptyStringField(obj: Record<string, unknown>, keys: string[]): boolean {
+	for (const k of keys) {
+		const v = obj[k];
+		if (typeof v === 'string' && v.trim().length > 0) return true;
+	}
+	return false;
+}
+
+function parseDurationSeconds(val: unknown): number {
+	if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+	if (typeof val === 'string') {
+		const m = val.match(/(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes)?/i);
+		if (m?.[1]) {
+			const n = parseFloat(m[1]);
+			if (Number.isFinite(n) && n > 0) {
+				return m[2] && m[2].toLowerCase().startsWith('m') ? n * 60 : n;
+			}
+		}
+	}
+	return 0;
+}
+
+/**
+ * Validates that a creative deliverable satisfies all mandatory requirements derived from the task instruction.
+ */
+function validateCreativeRequirements(
+	parsedDeliverable: {
+		deliverableType?: string;
+		title?: string;
+		summary?: string;
+		structuredContent?: Record<string, unknown>;
+	},
+	reqs: CreativeTaskRequirements,
+	flags: string[]
+): void {
+	if (!reqs.isCreativeTask) return;
+
+	if (reqs.expectedDeliverableType && parsedDeliverable.deliverableType !== reqs.expectedDeliverableType) {
+		flags.push(`REQUIREMENT_MISMATCH_DELIVERABLE_TYPE: Task requires deliverableType "${reqs.expectedDeliverableType}", got "${parsedDeliverable.deliverableType || 'missing'}".`);
+	}
+
+	const sc = parsedDeliverable.structuredContent;
+	const scenes = findArrayFieldInStructured(sc, ['scenes', 'beats', 'shots', 'sequence']);
+	const characters = findArrayFieldInStructured(sc, ['characters', 'cast', 'characterDescriptions']);
+
+	if (reqs.requiredSceneCount !== undefined) {
+		if (!scenes || scenes.length !== reqs.requiredSceneCount) {
+			flags.push(`REQUIREMENT_MISSING_SCENE_COUNT: Task requested exactly ${reqs.requiredSceneCount} scenes, found ${scenes ? scenes.length : 0}.`);
+		}
+	}
+
+	if (reqs.requiresCharacters) {
+		if (!characters || characters.length === 0) {
+			flags.push('REQUIREMENT_MISSING_CHARACTERS: Task requested character descriptions, but none were provided.');
+		} else {
+			const genericNameRegex = /^(hero|mentor|villain|evil\s*force|protagonist|antagonist|sidekick|guide|monster|spirit|character\s*\d*|unknown|tbd)$/i;
+			const genericFound: string[] = [];
+			let meaningfulNamedCount = 0;
+
+			for (const ch of characters) {
+				let charName = '';
+				let hasDesc = false;
+				if (typeof ch === 'string') {
+					const parts = ch.split(/[:\-–]/);
+					charName = (parts[0] || ch).trim();
+					hasDesc = ch.trim().length > charName.length + 3;
+				} else if (ch && typeof ch === 'object') {
+					const chObj = ch as Record<string, unknown>;
+					charName = String(chObj.name || chObj.character || chObj.title || '').trim();
+					hasDesc = hasNonEmptyStringField(chObj, ['description', 'role', 'bio', 'background', 'traits']);
+				}
+				const isNarratorRole = /^narrator$/i.test(charName);
+				if (genericNameRegex.test(charName)) {
+					genericFound.push(charName);
+				} else if (charName.length >= 2 && !isNarratorRole) {
+					meaningfulNamedCount++;
+				}
+				if (!hasDesc && !isNarratorRole) {
+					flags.push(`REQUIREMENT_INCOMPLETE_CHARACTER_DESCRIPTION: Character "${charName || 'unnamed'}" is missing a description.`);
+				}
+			}
+
+			if (genericFound.length > 0 || meaningfulNamedCount === 0) {
+				flags.push(`REQUIREMENT_GENERIC_CHARACTERS: Deliverable used generic character names (${genericFound.join(', ') || 'none named'}) instead of meaningful original named characters.`);
+			}
+		}
+	}
+
+	if (reqs.requiresNarration) {
+		if (!scenes || scenes.length === 0) {
+			const topNarration = sc && hasNonEmptyStringField(sc, ['narration', 'voiceover', 'voiceOver', 'vo']);
+			if (!topNarration) {
+				flags.push('REQUIREMENT_MISSING_NARRATION: Task requested narration/voice-over content, but none was provided.');
+			}
+		} else {
+			let missingNarrationCount = 0;
+			for (const scene of scenes) {
+				if (scene && typeof scene === 'object') {
+					if (!hasNonEmptyStringField(scene as Record<string, unknown>, ['narration', 'voiceover', 'voiceOver', 'vo', 'voice_over', 'dialogue'])) {
+						missingNarrationCount++;
+					}
+				} else if (typeof scene !== 'string' || !/narration|voice|vo:/i.test(scene)) {
+					missingNarrationCount++;
+				}
+			}
+			if (missingNarrationCount > 0) {
+				flags.push(`REQUIREMENT_MISSING_NARRATION: Task requested narration/voice-over, but ${missingNarrationCount} scene(s) lack narration.`);
+			}
+		}
+	}
+
+	if (reqs.requiresCameraDirections) {
+		if (!scenes || scenes.length === 0) {
+			const topCam = sc && hasNonEmptyStringField(sc, ['cameraDirection', 'cameraDirections', 'camera', 'cinematography']);
+			if (!topCam) {
+				flags.push('REQUIREMENT_MISSING_CAMERA_DIRECTIONS: Task requested camera directions, but none were provided.');
+			}
+		} else {
+			let missingCamCount = 0;
+			for (const scene of scenes) {
+				if (scene && typeof scene === 'object') {
+					if (!hasNonEmptyStringField(scene as Record<string, unknown>, ['cameraDirection', 'cameraDirections', 'camera_direction', 'camera', 'cameraAngle', 'shotDirection', 'visualDirection', 'cinematography'])) {
+						missingCamCount++;
+					}
+				} else if (typeof scene !== 'string' || !/camera|shot|angle|pan|zoom|close-up|wide/i.test(scene)) {
+					missingCamCount++;
+				}
+			}
+			if (missingCamCount > 0) {
+				flags.push(`REQUIREMENT_MISSING_CAMERA_DIRECTIONS: Task requested camera directions for each scene, but ${missingCamCount} scene(s) lack camera directions.`);
+			}
+		}
+	}
+
+	if (reqs.targetDurationSec) {
+		let totalSec = 0;
+		if (scenes && scenes.length > 0) {
+			for (const scene of scenes) {
+				if (scene && typeof scene === 'object') {
+					const sObj = scene as Record<string, unknown>;
+					totalSec += parseDurationSeconds(sObj.durationSec ?? sObj.durationSeconds ?? sObj.duration ?? sObj.timing);
+				}
+			}
+		}
+		if (totalSec === 0 && sc) {
+			totalSec = parseDurationSeconds(sc.totalDurationSec ?? sc.durationSec ?? sc.runtime ?? sc.duration);
+			if (totalSec === 0 && sc.domainSpecificOutput && typeof sc.domainSpecificOutput === 'object') {
+				const dso = sc.domainSpecificOutput as Record<string, unknown>;
+				totalSec = parseDurationSeconds(dso.totalDurationSec ?? dso.durationSec ?? dso.runtime ?? dso.duration);
+			}
+		}
+		const minAllowed = Math.floor(reqs.targetDurationSec * 0.65);
+		const maxAllowed = Math.ceil(reqs.targetDurationSec * 1.45);
+		if (totalSec === 0 || totalSec < minAllowed || totalSec > maxAllowed) {
+			flags.push(`REQUIREMENT_MISSING_PACING_DURATION: Task requested ~${reqs.targetDurationSec}-second pacing, but scene/runtime duration totaled ${totalSec}s.`);
+		}
+	}
+
+	if (reqs.requiredCulturalIdentity) {
+		const fullText = JSON.stringify(parsedDeliverable);
+		if (reqs.requiredCulturalIdentity === 'malaysian' || reqs.requiredCulturalIdentity === 'malay') {
+			const hasMalaysianIdentity = /\b(malaysia|malaysian|malay|sabah|sarawak|borneo|nusantara|kampung|keris|gamelan|silat|wayang|batik|rimba|harimau|pahlawan|puteri|putri|datuk|tok|sari|bentara|langkawi|melaka|penang|pahang|kelantan|terengganu|perak|johor|orang asli|bomoh|bunian|tioman|kinabalu)\b/i.test(fullText);
+			if (!hasMalaysianIdentity) {
+				flags.push('REQUIREMENT_MISSING_CULTURAL_IDENTITY: Task requested Malaysian-inspired creative identity, but deliverable lacks Malaysian cultural/folklore grounding.');
+			}
+		} else if (!new RegExp(`\\b${reqs.requiredCulturalIdentity}\\b`, 'i').test(fullText)) {
+			flags.push(`REQUIREMENT_MISSING_CULTURAL_IDENTITY: Task requested ${reqs.requiredCulturalIdentity}-inspired creative identity, which is missing from the deliverable.`);
+		}
+	}
+}
+
+/**
+ * Validates structured AI deliverables against official schemas, task requirements,
+ * unsupported market statistics, ungrounded historical claims, placeholders/TODOs/template comments,
+ * and nonexistent employee IDs, routing unverified outputs to QA as in_review.
  */
 export function validateDeliverableQuality(
 	parsedDeliverable: {
@@ -410,7 +686,7 @@ export function validateDeliverableQuality(
 		sourcesAndGrounding?: { status?: string; evidenceUsed?: string[]; disclaimer?: string };
 		recommendedNextActions?: Array<{ assignedAgentId?: string; actionTitle?: string; priority?: number }>;
 	},
-	_taskTitle: string,
+	taskInstruction: string,
 	_businessUnitId: string
 ): QualityValidationResult {
 	const flags: string[] = [];
@@ -525,6 +801,10 @@ export function validateDeliverableQuality(
 			flags
 		) as Record<string, unknown>;
 	}
+
+	// 4b. Task-Requirement Compliance Validation (Creative Deliverables)
+	const creativeReqs = deriveCreativeTaskRequirements(taskInstruction);
+	validateCreativeRequirements(parsedDeliverable, creativeReqs, flags);
 
 	// 5. Determination: Route unverified outputs to QA
 	const requiresQaRouting = flags.length > 0 || isUngroundedHypothesis;
@@ -653,6 +933,15 @@ export async function executeAgentTask(
 	// 5. Model Routing
 	const routing = routeModelForRole(agent.roleName, task.title);
 
+	const fullTaskInstruction = instructionOverride || task.title;
+	const creativeReqs = deriveCreativeTaskRequirements(fullTaskInstruction);
+	const creativeGuidance = creativeReqs.isCreativeTask
+		? `\nMANDATORY CREATIVE TASK REQUIREMENTS (derived from Founder instruction):
+- You MUST set "deliverableType": "${creativeReqs.expectedDeliverableType || 'story_script'}" (do NOT use "report").
+- Set "sourcesAndGrounding.status": "creative_fiction".
+${creativeReqs.requiredSceneCount ? `- structuredContent.scenes MUST contain exactly ${creativeReqs.requiredSceneCount} scene objects.\n` : ''}${creativeReqs.requiresCharacters ? '- structuredContent.characters MUST contain meaningful, original culturally grounded named characters with descriptions (NEVER generic names like "Hero", "Mentor", or "Evil Force").\n' : ''}${creativeReqs.requiresNarration ? '- Every scene in structuredContent.scenes MUST include a non-empty "narration" field.\n' : ''}${creativeReqs.requiresCameraDirections ? '- Every scene in structuredContent.scenes MUST include a non-empty "cameraDirection" field.\n' : ''}${creativeReqs.targetDurationSec ? `- Each scene MUST include "durationSec" summing to approximately ${creativeReqs.targetDurationSec} seconds total.\n` : ''}${creativeReqs.requiredCulturalIdentity ? `- Ground character names, settings, motifs, and music in ${creativeReqs.requiredCulturalIdentity} cultural identity.\n` : ''}`
+		: '';
+
 	// 6. Construct Comprehensive System Prompt & Context
 	const systemPrompt = `${UNIVERSAL_SYSTEM_POLICY}
 
@@ -666,7 +955,7 @@ Permitted Tools: ${agent.toolsAllowed.join(', ')}
 
 RECALLED DEPARTMENT SOPS & MEMORIES:
 ${memoryContext || 'Follow standard operational procedures.'}
-
+${creativeGuidance}
 DELIVERABLE FORMATTING REQUIREMENT:
 You must analyze the task instruction and produce a complete, structured JSON deliverable conforming to this schema:
 {
@@ -789,13 +1078,19 @@ You must analyze the task instruction and produce a complete, structured JSON de
 		'audit_memo',
 		'decision_proposal'
 	];
-	const rawType = parsedDeliverable.deliverableType || 'report';
-	const deliverableType = validDeliverableTypes.includes(rawType)
-		? (rawType as 'report' | 'story_script' | 'fact_sheet' | 'shot_manifest' | 'product_dossier' | 'financial_forecast' | 'audit_memo' | 'decision_proposal')
-		: 'report';
+	const rawType = (parsedDeliverable.deliverableType || '').trim();
+	const creativeAliasTypes = new Set(['script', 'trailer_script', 'video_script', 'drama_script', 'screenplay', 'story', 'narrative']);
+	let deliverableType: 'report' | 'story_script' | 'fact_sheet' | 'shot_manifest' | 'product_dossier' | 'financial_forecast' | 'audit_memo' | 'decision_proposal' = 'report';
+	if (validDeliverableTypes.includes(rawType)) {
+		deliverableType = rawType as typeof deliverableType;
+	} else if (creativeAliasTypes.has(rawType.toLowerCase())) {
+		deliverableType = 'story_script';
+	} else if (!rawType && creativeReqs.expectedDeliverableType) {
+		deliverableType = creativeReqs.expectedDeliverableType;
+	}
 
-	// Execute Deliverable Quality, Schema, and Grounding Validation
-	const qualityCheck = validateDeliverableQuality(parsedDeliverable, task.title, task.business_unit_id);
+	// Execute Deliverable Quality, Schema, Requirement, and Grounding Validation
+	const qualityCheck = validateDeliverableQuality(parsedDeliverable, fullTaskInstruction, task.business_unit_id);
 
 	const deliverableTitle = parsedDeliverable.title || task.title;
 	const deliverableSummary = parsedDeliverable.summary || `Analysis completed for ${task.title}`;
@@ -813,7 +1108,7 @@ You must analyze the task instruction and produce a complete, structured JSON de
 			? { recommendedNextActions: qualityCheck.sanitizedNextActions }
 			: {}),
 		_qualityFlags: qualityCheck.flags,
-		_verificationStatus: qualityCheck.requiresQaRouting ? 'unverified_routed_to_qa' : 'verified_grounded',
+		_verificationStatus: qualityCheck.requiresQaRouting ? 'in_review' : 'verified_grounded',
 		...(qualityCheck.qaReason ? { _qaRoutingReason: qualityCheck.qaReason } : {})
 	};
 	const evidenceSources = parsedDeliverable.sourcesAndGrounding?.evidenceUsed || ['Veloryn Group Master Package v2 (05_Workforce/01_Org_Roster_and_RACI.md)'];

@@ -2637,6 +2637,125 @@ async function runTestSuite() {
     }
   });
 
+  // T-G3-CREATIVE-02: Incomplete creative output (no narration, no camera directions, generic Hero/Mentor/Evil Force, type report) fails validation and routes to QA as in_review
+  await assertCase('T-G3-CREATIVE-02: Incomplete creative output fails requirement validation and routes to QA as in_review', async () => {
+    const exactPrompt = 'Create an original 60-second Malaysian folklore fantasy trailer with five scenes, character descriptions, narration and camera directions.';
+    const taskId = `TASK-CREATIVE-INCOMPLETE-${Date.now()}`;
+    const now = new Date().toISOString();
+    sqliteDb.prepare(
+      `INSERT INTO tasks (id, business_unit_id, owner_agent_id, title, priority, status, dependencies_json, revision, created_at_utc, updated_at_utc)
+       VALUES (?, 'MAYURIX', 'AG-CREAT-001', ?, 2, 'queued', '[]', 1, ?, ?)`
+    ).run(taskId, exactPrompt, now, now);
+
+    const mockIncompleteCreativeEnv = {
+      DB: d1Adapter,
+      ENVIRONMENT: 'staging',
+      AI: {
+        async run() {
+          return {
+            response: {
+              deliverableType: 'report',
+              title: 'Generic Fantasy Trailer',
+              summary: 'A five-scene fantasy trailer.',
+              structuredContent: {
+                characters: [
+                  { name: 'Hero', description: 'A brave warrior.' },
+                  { name: 'Mentor', description: 'A wise elder.' },
+                  { name: 'Evil Force', description: 'A dark shadow.' }
+                ],
+                scenes: [
+                  { scene: 1, action: 'Opening landscape' },
+                  { scene: 2, action: 'Hero meets Mentor' },
+                  { scene: 3, action: 'Evil Force rises' },
+                  { scene: 4, action: 'Battle begins' },
+                  { scene: 5, action: 'Title card' }
+                ]
+              },
+              sourcesAndGrounding: {
+                status: 'creative_fiction',
+                evidenceUsed: ['Original creative fiction']
+              }
+            },
+            usage: { prompt_tokens: 140, completion_tokens: 110 }
+          };
+        }
+      }
+    };
+
+    const result = await executeAgentTask(mockIncompleteCreativeEnv, taskId, 'founder', exactPrompt);
+    if (!result.success) throw new Error(`Expected QA-routed execution to return structured result, got error: ${result.error}`);
+    if (result.dataJson._verificationStatus !== 'in_review') {
+      throw new Error(`Expected _verificationStatus 'in_review', got: ${result.dataJson._verificationStatus}`);
+    }
+    const flags = result.dataJson._qualityFlags || [];
+    const expectedFlagPrefixes = [
+      'REQUIREMENT_MISMATCH_DELIVERABLE_TYPE',
+      'REQUIREMENT_GENERIC_CHARACTERS',
+      'REQUIREMENT_MISSING_NARRATION',
+      'REQUIREMENT_MISSING_CAMERA_DIRECTIONS',
+      'REQUIREMENT_MISSING_PACING_DURATION',
+      'REQUIREMENT_MISSING_CULTURAL_IDENTITY'
+    ];
+    for (const prefix of expectedFlagPrefixes) {
+      if (!flags.some(f => f.includes(prefix))) {
+        throw new Error(`Expected quality flag ${prefix}, got: ${JSON.stringify(flags)}`);
+      }
+    }
+    const taskRow = sqliteDb.prepare('SELECT status, owner_agent_id FROM tasks WHERE id = ?').get(taskId);
+    if (taskRow.status !== 'in_review' || taskRow.owner_agent_id !== 'AG-QA-001') {
+      throw new Error(`Expected task in_review owned by AG-QA-001, got: ${JSON.stringify(taskRow)}`);
+    }
+    if (!result.approvalId) throw new Error('Expected QA approvalId for incomplete creative deliverable');
+  });
+
+  // T-G3-CREATIVE-03: Reusable requirement-aware validation enforces arbitrary creative prompts (e.g. 30-second 3-scene Sabah short script)
+  await assertCase('T-G3-CREATIVE-03: Reusable requirement-aware validation enforces arbitrary creative prompts', async () => {
+    const prompt = 'Write a 30-second 3-scene Sabah fantasy short script with characters and camera angles';
+    const incompleteRes = validateDeliverableQuality({
+      deliverableType: 'story_script',
+      title: 'Sabah Mist',
+      summary: 'Short fantasy script set in Sabah.',
+      structuredContent: {
+        characters: [{ name: 'Kinabalu Spirit', description: 'Guardian of the misty peak' }],
+        scenes: [
+          { scene: 1, durationSec: 15, action: 'Mist rises over Mount Kinabalu' },
+          { scene: 2, durationSec: 15, action: 'Spirit awakens' }
+        ]
+      },
+      sourcesAndGrounding: { status: 'creative_fiction', evidenceUsed: ['Original fiction'] }
+    }, prompt, 'MAYURIX');
+
+    if (!incompleteRes.requiresQaRouting) throw new Error('Expected 2 scenes (vs 3 requested) and missing camera angles to route to QA');
+    if (!incompleteRes.flags.some(f => f.includes('REQUIREMENT_MISSING_SCENE_COUNT'))) {
+      throw new Error(`Expected REQUIREMENT_MISSING_SCENE_COUNT, got: ${JSON.stringify(incompleteRes.flags)}`);
+    }
+    if (!incompleteRes.flags.some(f => f.includes('REQUIREMENT_MISSING_CAMERA_DIRECTIONS'))) {
+      throw new Error(`Expected REQUIREMENT_MISSING_CAMERA_DIRECTIONS, got: ${JSON.stringify(incompleteRes.flags)}`);
+    }
+
+    const completeRes = validateDeliverableQuality({
+      deliverableType: 'story_script',
+      title: 'Echoes of Kinabalu',
+      summary: 'A 30-second 3-scene Sabah fantasy short script.',
+      structuredContent: {
+        characters: [
+          { name: 'Dayang Aki', description: 'Sabahan flute weaver who hears mountain echoes' },
+          { name: 'Raja Kabut', description: 'Ancient mist guardian of Mount Kinabalu' }
+        ],
+        scenes: [
+          { scene: 1, durationSec: 10, cameraAngle: 'Wide aerial over Kinabalu ridge', action: 'Golden dawn pierces the mist' },
+          { scene: 2, durationSec: 10, cameraAngle: 'Close-up on bamboo flute', action: 'Dayang Aki plays the summoning melody' },
+          { scene: 3, durationSec: 10, cameraAngle: 'Low-angle reveal', action: 'Raja Kabut emerges in shimmering cloudlight' }
+        ]
+      },
+      sourcesAndGrounding: { status: 'creative_fiction', evidenceUsed: ['Original fiction'] }
+    }, prompt, 'MAYURIX');
+
+    if (completeRes.requiresQaRouting || completeRes.flags.length !== 0) {
+      throw new Error(`Expected complete 3-scene 30s Sabah script to pass, got flags: ${JSON.stringify(completeRes.flags)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);

@@ -2084,8 +2084,22 @@ export const App: React.FC = () => {
 							</p>
 							<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
 								<span className="badge badge-cyan">
-									Type: {selectedDeliverable.deliverableType}
+									Type:{" "}
+									{selectedDeliverable.deliverableType ||
+										(typeof selectedDeliverable.dataJson?.deliverableType ===
+										"string"
+											? selectedDeliverable.dataJson.deliverableType
+											: "unclassified")}
 								</span>
+								{typeof selectedDeliverable.dataJson?._verificationStatus ===
+									"string" && (
+									<span
+										className={`badge ${selectedDeliverable.dataJson._verificationStatus === "verified_grounded" ? "badge-green" : "badge-amber"}`}
+									>
+										Verification:{" "}
+										{selectedDeliverable.dataJson._verificationStatus}
+									</span>
+								)}
 								<span className="badge badge-green">
 									Cost: {formatMyrFromSen(selectedDeliverable.costMyrSen)}
 								</span>
