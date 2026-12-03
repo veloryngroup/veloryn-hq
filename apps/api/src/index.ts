@@ -57,6 +57,18 @@ import { executeCollaborativeMeeting } from "./meetings.js";
 import { executeModelInference } from "./models.js";
 import type { WorkerAiBinding } from "./models.js";
 import { validateAgentInput } from "./security.js";
+import { listActivePromptsFromD1 } from "./prompts.js";
+import {
+	createProductDossierInD1,
+	createRightsManifestInD1,
+	createSeriesBibleInD1,
+	getContentItemsFromD1,
+	getProductDossiersFromD1,
+	getRightsManifestsFromD1,
+	getSeriesBiblesFromD1,
+	prepareMayurixProductionPipeline,
+	prepareSkandoraProductionPipeline,
+} from "./media_pipelines.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -1366,6 +1378,156 @@ export default {
 				JSON.stringify({ valid: true, eventCount: 0, mode: "simulated" }),
 				{ headers },
 			);
+		}
+
+		// Stage G4.2: Domain Pipelines, Series Bibles, Product Dossiers, Rights Manifests & QA Gates
+		if (path === "/api/v1/g4/prompts" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ prompts: [] }), { headers });
+			const prompts = await listActivePromptsFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ prompts, count: prompts.length }), { headers });
+		}
+
+		if (path === "/api/v1/g4/series-bibles" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ seriesBibles: [] }), { headers });
+			const seriesBibles = await getSeriesBiblesFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ seriesBibles, count: seriesBibles.length }), { headers });
+		}
+
+		if (path === "/api/v1/g4/series-bibles" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.title || !body?.category || !body?.logline) {
+				return new Response(JSON.stringify({ error: "MISSING_SERIES_BIBLE_FIELDS" }), { status: 400, headers });
+			}
+			try {
+				const bible = await createSeriesBibleInD1(env.DB as D1Database, {
+					businessUnitId: String(body.businessUnitId || "MAYURIX"),
+					title: String(body.title),
+					category: body.category as "FRUIT_HUMAN" | "ANIMAL_HUMAN" | "REALISTIC_HUMAN" | "FOLKLORE_FANTASY",
+					logline: String(body.logline),
+					worldRules: (body.worldRules as Record<string, unknown>) || {},
+					characterBible: Array.isArray(body.characterBible) ? (body.characterBible as Array<{ name: string; role: string; visualTraits: string; voiceTone?: string }>) : [],
+					episodeTimeline: Array.isArray(body.episodeTimeline) ? (body.episodeTimeline as Array<{ episodeNumber: number; title: string; summary: string }>) : [],
+					inventedVsFactual: (body.inventedVsFactual as { creativeElements: string[]; factualReferences: string[] }) || { creativeElements: [], factualReferences: [] },
+					createdByAgentId: body.createdByAgentId ? String(body.createdByAgentId) : "AG-HIST-001",
+				});
+				return new Response(JSON.stringify({ success: true, seriesBible: bible }), { status: 201, headers });
+			} catch (err) {
+				const msg = (err as Error).message;
+				const status = msg.includes("BUSINESS_UNIT_ISOLATION_VIOLATION") ? 403 : 400;
+				return new Response(JSON.stringify({ error: msg }), { status, headers });
+			}
+		}
+
+		if (path === "/api/v1/g4/product-dossiers" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ productDossiers: [] }), { headers });
+			const productDossiers = await getProductDossiersFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ productDossiers, count: productDossiers.length }), { headers });
+		}
+
+		if (path === "/api/v1/g4/product-dossiers" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.productName || !body?.listingId || !body?.listingUrl || !body?.sellerRef) {
+				return new Response(JSON.stringify({ error: "MISSING_PRODUCT_DOSSIER_FIELDS" }), { status: 400, headers });
+			}
+			try {
+				const dossier = await createProductDossierInD1(env.DB as D1Database, {
+					businessUnitId: String(body.businessUnitId || "SKANDORA"),
+					category: (body.category as "desk_tech" | "home_kitchen" | "travel_convenience") || "desk_tech",
+					productName: String(body.productName),
+					listingId: String(body.listingId),
+					listingUrl: String(body.listingUrl),
+					sellerRef: String(body.sellerRef),
+					priceSnapshotMyrSen: typeof body.priceSnapshotMyrSen === "number" ? body.priceSnapshotMyrSen : 0,
+					commissionRateBps: typeof body.commissionRateBps === "number" ? body.commissionRateBps : 0,
+					risksAndRefunds: (body.risksAndRefunds as Record<string, unknown>) || {},
+					claimsManifest: Array.isArray(body.claimsManifest) ? (body.claimsManifest as Array<{ claimText: string; claimType: "verified_spec" | "seller_claim"; evidenceRef: string }>) : [],
+				});
+				return new Response(JSON.stringify({ success: true, productDossier: dossier }), { status: 201, headers });
+			} catch (err) {
+				const msg = (err as Error).message;
+				const status = msg.includes("BUSINESS_UNIT_ISOLATION_VIOLATION") ? 403 : 400;
+				return new Response(JSON.stringify({ error: msg }), { status, headers });
+			}
+		}
+
+		if (path === "/api/v1/g4/rights-manifests" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ rightsManifests: [] }), { headers });
+			const rightsManifests = await getRightsManifestsFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ rightsManifests, count: rightsManifests.length }), { headers });
+		}
+
+		if (path === "/api/v1/g4/rights-manifests" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.licenseType || !body?.sourceUrl || !body?.authorOrLicensor || !body?.sha256Digest) {
+				return new Response(JSON.stringify({ error: "MISSING_RIGHTS_MANIFEST_FIELDS" }), { status: 400, headers });
+			}
+			const manifest = await createRightsManifestInD1(env.DB as D1Database, {
+				businessUnitId: (body.businessUnitId as "HQ" | "MAYURIX" | "SKANDORA") || "MAYURIX",
+				subjectType: (body.subjectType as "media_asset" | "content_item" | "audio_track" | "product_media") || "content_item",
+				licenseType: String(body.licenseType),
+				sourceUrl: String(body.sourceUrl),
+				authorOrLicensor: String(body.authorOrLicensor),
+				commercialUseAllowed: Boolean(body.commercialUseAllowed),
+				sha256Digest: String(body.sha256Digest),
+				verificationStatus: (body.verificationStatus as "pending" | "verified" | "rejected") || "pending",
+				verifiedByAgentId: body.verifiedByAgentId ? String(body.verifiedByAgentId) : null,
+			});
+			return new Response(JSON.stringify({ success: true, rightsManifest: manifest }), { status: 201, headers });
+		}
+
+		if (path === "/api/v1/g4/content-items" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ contentItems: [] }), { headers });
+			const contentItems = await getContentItemsFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ contentItems, count: contentItems.length }), { headers });
+		}
+
+		if (path === "/api/v1/g4/pipelines/mayurix/prepare" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.seriesId || !body?.title || !body?.scriptPayload) {
+				return new Response(JSON.stringify({ error: "MISSING_MAYURIX_PIPELINE_FIELDS" }), { status: 400, headers });
+			}
+			try {
+				const result = await prepareMayurixProductionPipeline(env.DB as D1Database, {
+					businessUnitId: String(body.businessUnitId || "MAYURIX"),
+					seriesId: String(body.seriesId),
+					rightsManifestId: body.rightsManifestId ? String(body.rightsManifestId) : null,
+					title: String(body.title),
+					scriptPayload: body.scriptPayload as Record<string, unknown>,
+					actorId: auth.actorId || "founder",
+				});
+				return new Response(JSON.stringify(result), { status: result.passed ? 200 : 422, headers });
+			} catch (err) {
+				const msg = (err as Error).message;
+				const status = msg.includes("BUSINESS_UNIT_ISOLATION_VIOLATION") ? 403 : 400;
+				return new Response(JSON.stringify({ error: msg }), { status, headers });
+			}
+		}
+
+		if (path === "/api/v1/g4/pipelines/skandora/prepare" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.dossierId || !body?.title || !body?.scriptPayload) {
+				return new Response(JSON.stringify({ error: "MISSING_SKANDORA_PIPELINE_FIELDS" }), { status: 400, headers });
+			}
+			try {
+				const result = await prepareSkandoraProductionPipeline(env.DB as D1Database, {
+					businessUnitId: String(body.businessUnitId || "SKANDORA"),
+					dossierId: String(body.dossierId),
+					rightsManifestId: body.rightsManifestId ? String(body.rightsManifestId) : null,
+					title: String(body.title),
+					scriptPayload: body.scriptPayload as Record<string, unknown>,
+					actorId: auth.actorId || "founder",
+				});
+				return new Response(JSON.stringify(result), { status: result.passed ? 200 : 422, headers });
+			} catch (err) {
+				const msg = (err as Error).message;
+				const status = msg.includes("BUSINESS_UNIT_ISOLATION_VIOLATION") ? 403 : 400;
+				return new Response(JSON.stringify({ error: msg }), { status, headers });
+			}
 		}
 
 		if (path === "/api/v1/publications" && method === "POST") {

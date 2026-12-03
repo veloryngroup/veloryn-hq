@@ -2832,6 +2832,304 @@ async function runTestSuite() {
     }
   });
 
+  // T-G4-2-01: Mayurix series bible continuity passes aligned script and routes character drift to AG-QA-001 in_review
+  let g4MayurixBibleId = '';
+  let g4MayurixRightsId = '';
+  await assertCase('T-G4-2-01: Mayurix continuity passes aligned script and routes character drift to AG-QA-001 in_review', async () => {
+    const bibleRes = await fetch(`${BASE_URL}/api/v1/g4/series-bibles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        title: 'Rimbasphere Chronicles',
+        category: 'FOLKLORE_FANTASY',
+        logline: 'A weaver and a mist guardian protect an ancient emerald archipelago.',
+        worldRules: { magicSystem: 'Bioluminescent keris resonance', renderingTier: 'tier_1' },
+        characterBible: [
+          { name: 'Sari Dewi', role: 'Weaver Protagonist', visualTraits: 'Songket shawl, jade keris pendant' },
+          { name: 'Tok Rimba', role: 'Forest Guardian', visualTraits: 'Moss-woven cloak, amber eyes' }
+        ]
+      })
+    });
+    if (bibleRes.status !== 201) throw new Error(`Expected 201 creating series bible, got ${bibleRes.status}`);
+    g4MayurixBibleId = (await bibleRes.json()).seriesBible.id;
+
+    const rmRes = await fetch(`${BASE_URL}/api/v1/g4/rights-manifests`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        subjectType: 'content_item',
+        licenseType: 'Founder-Original-Commercial',
+        sourceUrl: 'founder://original/mayurix/rimbasphere-ep1',
+        authorOrLicensor: 'Veloryn Group / Mayurix Worlds',
+        commercialUseAllowed: true,
+        sha256Digest: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+        verificationStatus: 'verified',
+        verifiedByAgentId: 'AG-QA-001'
+      })
+    });
+    if (rmRes.status !== 201) throw new Error(`Expected 201 creating rights manifest, got ${rmRes.status}`);
+    g4MayurixRightsId = (await rmRes.json()).rightsManifest.id;
+
+    // Aligned script passes QA
+    const passRes = await fetch(`${BASE_URL}/api/v1/g4/pipelines/mayurix/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        seriesId: g4MayurixBibleId,
+        rightsManifestId: g4MayurixRightsId,
+        title: 'Episode 1: The Ember Keris',
+        scriptPayload: {
+          characters: [{ name: 'Sari Dewi', description: 'Discovers the jade pendant' }],
+          scenes: [{ scene: 1, narration: 'Mist settles over the valley.', cameraDirection: 'Wide aerial', durationSec: 12 }],
+          sourcesAndGrounding: { status: 'creative_fiction', evidenceUsed: ['Series Bible'] }
+        }
+      })
+    });
+    if (passRes.status !== 200) throw new Error(`Expected 200 on aligned Mayurix pipeline, got ${passRes.status}`);
+    const passData = await passRes.json();
+    if (!passData.passed || passData.status !== 'shot_plan_ready' || passData.shotPlanPrep?.renderingDeferredTo !== 'G4.3') {
+      throw new Error(`Expected shot_plan_ready deferred to G4.3, got: ${JSON.stringify(passData)}`);
+    }
+
+    // Character drift fails QA and routes to in_review
+    const driftRes = await fetch(`${BASE_URL}/api/v1/g4/pipelines/mayurix/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        seriesId: g4MayurixBibleId,
+        rightsManifestId: g4MayurixRightsId,
+        title: 'Episode 2: Unrelated Cast',
+        scriptPayload: {
+          characters: [{ name: 'Captain Zorg', description: 'Space pirate' }],
+          scenes: [{ scene: 1, narration: 'Lasers fire.', cameraDirection: 'Pan', durationSec: 10 }]
+        }
+      })
+    });
+    if (driftRes.status !== 422) throw new Error(`Expected 422 on continuity drift, got ${driftRes.status}`);
+    const driftData = await driftRes.json();
+    if (driftData.status !== 'in_review' || !driftData.defects.some(d => d.includes('CONTINUITY_CHARACTER_DRIFT'))) {
+      throw new Error(`Expected in_review with CONTINUITY_CHARACTER_DRIFT, got: ${JSON.stringify(driftData)}`);
+    }
+  });
+
+  // T-G4-2-02: Mayurix unverified cultural/historical factual claim routes to AG-QA-001 in_review
+  await assertCase('T-G4-2-02: Mayurix unverified cultural/historical claim routes to AG-QA-001 in_review', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/g4/pipelines/mayurix/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        seriesId: g4MayurixBibleId,
+        rightsManifestId: g4MayurixRightsId,
+        title: 'Historical Claim Check',
+        scriptPayload: {
+          characters: [{ name: 'Sari Dewi', description: 'Narrates history' }],
+          scenes: [{ scene: 1, narration: 'In 1299 CE this exact palace stood here.', cameraDirection: 'Slow zoom', durationSec: 10 }],
+          factualClaims: [{ claim: 'Exact palace built in 1299 CE', sourceRef: 'unverified' }]
+        }
+      })
+    });
+    if (res.status !== 422) throw new Error(`Expected 422 on unverified historical claim, got ${res.status}`);
+    const data = await res.json();
+    if (data.status !== 'in_review' || !data.defects.some(d => d.includes('UNVERIFIED_CULTURAL_OR_HISTORICAL_CLAIM')) || !data.approvalId) {
+      throw new Error(`Expected UNVERIFIED_CULTURAL_OR_HISTORICAL_CLAIM + approvalId, got: ${JSON.stringify(data)}`);
+    }
+  });
+
+  // T-G4-2-03 & T-G4-2-04: Skandora verified dossier passes; fabricated usage/unsupported benefits/missing disclosure fail to in_review
+  let g4SkandoraDossierId = '';
+  let g4SkandoraRightsId = '';
+  await assertCase('T-G4-2-03: Skandora verified product dossier and truthful script pass AG-QA-001 gate', async () => {
+    const dosRes = await fetch(`${BASE_URL}/api/v1/g4/product-dossiers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        category: 'desk_tech',
+        productName: 'Ergonomic Aluminum Laptop Stand',
+        listingId: 'MY-TECH-88412',
+        listingUrl: 'https://mall.example.com/product/MY-TECH-88412',
+        sellerRef: 'OfficialTechStoreMY',
+        priceSnapshotMyrSen: 6900,
+        commissionRateBps: 800,
+        claimsManifest: [
+          { claimText: '6-level adjustable height from 55mm to 155mm', claimType: 'verified_spec', evidenceRef: 'https://mall.example.com/product/MY-TECH-88412#specs' }
+        ]
+      })
+    });
+    if (dosRes.status !== 201) throw new Error(`Expected 201 creating product dossier, got ${dosRes.status}`);
+    g4SkandoraDossierId = (await dosRes.json()).productDossier.id;
+
+    const rmRes = await fetch(`${BASE_URL}/api/v1/g4/rights-manifests`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        subjectType: 'product_media',
+        licenseType: 'Merchant-Affiliate-Authorized',
+        sourceUrl: 'https://mall.example.com/product/MY-TECH-88412/media',
+        authorOrLicensor: 'OfficialTechStoreMY',
+        commercialUseAllowed: true,
+        sha256Digest: 'f0e1d2c3b4a5968778695a4b3c2d1e0f',
+        verificationStatus: 'verified',
+        verifiedByAgentId: 'AG-QA-001'
+      })
+    });
+    if (rmRes.status !== 201) throw new Error(`Expected 201 creating Skandora rights manifest, got ${rmRes.status}`);
+    g4SkandoraRightsId = (await rmRes.json()).rightsManifest.id;
+
+    const passRes = await fetch(`${BASE_URL}/api/v1/g4/pipelines/skandora/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        dossierId: g4SkandoraDossierId,
+        rightsManifestId: g4SkandoraRightsId,
+        title: 'Desk Posture Upgrade Short',
+        scriptPayload: {
+          listingId: 'MY-TECH-88412',
+          affiliateDisclosure: 'Affiliate disclosure: Skandora Picks may earn a commission from qualifying purchases (#ad).',
+          scriptText: 'Looking to raise your laptop screen? This aluminum stand offers 6 adjustable height levels per official specs.',
+          scenes: [{ scene: 1, narration: '6 adjustable height levels from 55mm to 155mm.', visualAction: 'Clean spec overlay' }],
+          claims: [{ claimText: '6 adjustable height levels', evidenceRef: 'https://mall.example.com/product/MY-TECH-88412#specs' }]
+        }
+      })
+    });
+    if (passRes.status !== 200) throw new Error(`Expected 200 on valid Skandora pipeline, got ${passRes.status}`);
+    const passData = await passRes.json();
+    if (!passData.passed || passData.status !== 'shot_plan_ready') {
+      throw new Error(`Expected shot_plan_ready for valid Skandora script, got: ${JSON.stringify(passData)}`);
+    }
+  });
+
+  await assertCase('T-G4-2-04: Skandora fabricated usage experience, miracle claims, and missing disclosure fail to in_review', async () => {
+    const failRes = await fetch(`${BASE_URL}/api/v1/g4/pipelines/skandora/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        dossierId: g4SkandoraDossierId,
+        rightsManifestId: g4SkandoraRightsId,
+        title: 'Fake Demo Test',
+        scriptPayload: {
+          listingId: 'MY-TECH-88412',
+          scriptText: 'I bought this last week and in my unboxing it is 100% guaranteed to cure back pain! Only 2 left in stock!',
+          claims: [{ claimText: 'Cures back pain', evidenceRef: 'none' }]
+        }
+      })
+    });
+    if (failRes.status !== 422) throw new Error(`Expected 422 on fabricated Skandora claims, got ${failRes.status}`);
+    const failData = await failRes.json();
+    const expectedCodes = [
+      'UNTRACED_SCRIPT_PRODUCT_CLAIM',
+      'FABRICATED_USAGE_EXPERIENCE',
+      'UNSUPPORTED_PRODUCT_BENEFIT',
+      'DECEPTIVE_SCARCITY_CTA',
+      'MISSING_AFFILIATE_DISCLOSURE'
+    ];
+    for (const code of expectedCodes) {
+      if (!failData.defects.some(d => d.includes(code))) {
+        throw new Error(`Expected defect ${code}, got: ${JSON.stringify(failData.defects)}`);
+      }
+    }
+    if (failData.status !== 'in_review' || !failData.approvalId) {
+      throw new Error(`Expected in_review + approvalId, got: ${JSON.stringify(failData)}`);
+    }
+  });
+
+  // T-G4-2-05: Missing rights and invalid provenance fail closed to in_review
+  await assertCase('T-G4-2-05: Missing rights and invalid provenance fail closed to AG-QA-001 in_review', async () => {
+    // Missing rightsManifestId
+    const missingRes = await fetch(`${BASE_URL}/api/v1/g4/pipelines/mayurix/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        seriesId: g4MayurixBibleId,
+        title: 'No Rights Check',
+        scriptPayload: {
+          characters: [{ name: 'Sari Dewi' }],
+          scenes: [{ scene: 1, narration: 'Test' }]
+        }
+      })
+    });
+    if (missingRes.status !== 422) throw new Error(`Expected 422 on missing rights, got ${missingRes.status}`);
+    const missingData = await missingRes.json();
+    if (!missingData.defects.some(d => d.includes('MISSING_RIGHTS_MANIFEST'))) {
+      throw new Error(`Expected MISSING_RIGHTS_MANIFEST, got: ${JSON.stringify(missingData.defects)}`);
+    }
+
+    // Invalid provenance (pending, commercialUseAllowed: false, non-https sourceUrl)
+    const badRmRes = await fetch(`${BASE_URL}/api/v1/g4/rights-manifests`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        subjectType: 'audio_track',
+        licenseType: 'Unknown',
+        sourceUrl: 'http://insecure.example.com/ost.mp3',
+        authorOrLicensor: 'Unknown',
+        commercialUseAllowed: false,
+        sha256Digest: 'tbd',
+        verificationStatus: 'pending'
+      })
+    });
+    const badRmId = (await badRmRes.json()).rightsManifest.id;
+
+    const badProvRes = await fetch(`${BASE_URL}/api/v1/g4/pipelines/mayurix/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        seriesId: g4MayurixBibleId,
+        rightsManifestId: badRmId,
+        title: 'Bad Provenance Check',
+        scriptPayload: {
+          characters: [{ name: 'Sari Dewi' }],
+          scenes: [{ scene: 1, narration: 'Test' }]
+        }
+      })
+    });
+    if (badProvRes.status !== 422) throw new Error(`Expected 422 on invalid provenance, got ${badProvRes.status}`);
+    const badProvData = await badProvRes.json();
+    for (const code of ['COMMERCIAL_USE_NOT_ALLOWED', 'RIGHTS_UNVERIFIED', 'INVALID_PROVENANCE_SOURCE_URL', 'INVALID_PROVENANCE_DIGEST']) {
+      if (!badProvData.defects.some(d => d.includes(code))) {
+        throw new Error(`Expected ${code}, got: ${JSON.stringify(badProvData.defects)}`);
+      }
+    }
+  });
+
+  // T-G4-2-06: Cross-business-unit isolation enforced across Mayurix and Skandora pipelines
+  await assertCase('T-G4-2-06: Cross-business-unit isolation enforced across Mayurix and Skandora', async () => {
+    const cross1 = await fetch(`${BASE_URL}/api/v1/g4/pipelines/mayurix/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        seriesId: g4MayurixBibleId,
+        title: 'Cross Unit Attack 1',
+        scriptPayload: {}
+      })
+    });
+    if (cross1.status !== 403) throw new Error(`Expected 403 on Skandora calling Mayurix pipeline, got ${cross1.status}`);
+
+    const cross2 = await fetch(`${BASE_URL}/api/v1/g4/pipelines/skandora/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        dossierId: g4SkandoraDossierId,
+        title: 'Cross Unit Attack 2',
+        scriptPayload: {}
+      })
+    });
+    if (cross2.status !== 403) throw new Error(`Expected 403 on Mayurix calling Skandora pipeline, got ${cross2.status}`);
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);
