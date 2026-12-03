@@ -16,6 +16,7 @@ import worker from '../dist/apps/api/src/index.js';
 import { reserveDailyAiQuotaInD1, releaseDailyAiQuotaInD1, releaseActiveInferenceInD1, reconcileDailyAiUsageInD1, recoverAbandonedInferenceReservationsInD1, getDailyAiQuotaFromD1 } from '../dist/apps/api/src/db.js';
 import { executeModelInference, calculateNeuronsConsumed, estimateWorstCaseNeurons, MODEL_NEURON_RATES } from '../dist/apps/api/src/models.js';
 import { executeAgentTask, validateDeliverableQuality } from '../dist/apps/api/src/workforce.js';
+import { getPromptTemplateFromD1, listActivePromptsFromD1, G4_CANONICAL_PROMPT_IDS } from '../dist/apps/api/src/prompts.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2753,6 +2754,81 @@ async function runTestSuite() {
 
     if (completeRes.requiresQaRouting || completeRes.flags.length !== 0) {
       throw new Error(`Expected complete 3-scene 30s Sabah script to pass, got flags: ${JSON.stringify(completeRes.flags)}`);
+    }
+  });
+
+  // T-G4-SCHEMA-01: Migration 0011 creates all 5 G4.1 tables with strict business-unit, rights-provenance, and abstracted storage constraints
+  await assertCase('T-G4-SCHEMA-01: Migration 0011 creates G4.1 tables and enforces foreign keys and unit constraints', async () => {
+    const requiredTables = ['series_bibles', 'product_dossiers', 'rights_manifests', 'media_assets', 'prompt_registry'];
+    for (const tbl of requiredTables) {
+      const row = sqliteDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(tbl);
+      if (!row) throw new Error(`Missing G4.1 table: ${tbl}`);
+    }
+
+    const now = new Date().toISOString();
+    // 1. series_bibles must reject SKANDORA
+    let seriesUnitRejected = false;
+    try {
+      sqliteDb.prepare(
+        `INSERT INTO series_bibles (id, business_unit_id, title, category, logline, world_rules_json, character_bible_json, created_by_agent_id, created_at_utc, updated_at_utc)
+         VALUES ('SB-BAD', 'SKANDORA', 'Bad', 'FOLKLORE_FANTASY', 'Logline', '{}', '{}', 'AG-HIST-001', ?, ?)`
+      ).run(now, now);
+    } catch {
+      seriesUnitRejected = true;
+    }
+    if (!seriesUnitRejected) throw new Error('series_bibles allowed invalid business_unit_id SKANDORA');
+
+    // 2. product_dossiers must reject MAYURIX
+    let dossierUnitRejected = false;
+    try {
+      sqliteDb.prepare(
+        `INSERT INTO product_dossiers (id, business_unit_id, category, product_name, listing_id, listing_url, seller_ref, price_snapshot_myr_sen, snapshot_at_utc, claims_manifest_json, created_at_utc, updated_at_utc)
+         VALUES ('PD-BAD', 'MAYURIX', 'desk_tech', 'Lamp', 'SKU-1', 'https://example.com', 'Seller1', 5000, ?, '{}', ?, ?)`
+      ).run(now, now, now);
+    } catch {
+      dossierUnitRejected = true;
+    }
+    if (!dossierUnitRejected) throw new Error('product_dossiers allowed invalid business_unit_id MAYURIX');
+
+    // 3. media_assets must reject missing rights_manifest_id (FK enforcement)
+    let missingRightsRejected = false;
+    try {
+      sqliteDb.prepare(
+        `INSERT INTO media_assets (id, business_unit_id, asset_type, storage_backend, storage_ref, sha256_digest, mime_type, rights_manifest_id, source_provider, created_at_utc)
+         VALUES ('AST-BAD', 'MAYURIX', 'image', 'r2_bucket', 'r2://assets/test.png', 'abc', 'image/png', 'RIGHTS-NONEXISTENT', 'local_ffmpeg_motion', ?)`
+      ).run(now);
+    } catch {
+      missingRightsRejected = true;
+    }
+    if (!missingRightsRejected) throw new Error('media_assets allowed nonexistent rights_manifest_id');
+
+    // 4. Valid rights_manifest + abstracted storage_backend media_asset succeeds
+    sqliteDb.prepare(
+      `INSERT INTO rights_manifests (id, business_unit_id, subject_type, license_type, source_url, author_or_licensor, commercial_use_allowed, sha256_digest, verification_status, verified_by_agent_id, created_at_utc, updated_at_utc)
+       VALUES ('RM-G4-TEST-01', 'MAYURIX', 'media_asset', 'CC0-1.0', 'https://example.com/asset', 'Founder Original', 1, 'sha256-test', 'verified', 'AG-QA-001', ?, ?)`
+    ).run(now, now);
+
+    sqliteDb.prepare(
+      `INSERT INTO media_assets (id, business_unit_id, asset_type, storage_backend, storage_ref, sha256_digest, mime_type, rights_manifest_id, source_provider, cost_myr_sen, created_at_utc)
+       VALUES ('AST-G4-TEST-01', 'MAYURIX', 'master_mp4', 'cloud_render_worker', 'cloud://renders/test.mp4', 'sha256-mp4', 'video/mp4', 'RM-G4-TEST-01', 'ffmpeg_clean_room', 0, ?)`
+    ).run(now);
+  });
+
+  // T-G4-PROMPT-01: All 6 clean-room G4 prompt templates are seeded in prompt_registry and retrievable via D1 helpers
+  await assertCase('T-G4-PROMPT-01: Clean-room G4 prompt templates seeded in prompt_registry', async () => {
+    const activePrompts = await listActivePromptsFromD1(d1Adapter);
+    if (activePrompts.length < G4_CANONICAL_PROMPT_IDS.length) {
+      throw new Error(`Expected at least ${G4_CANONICAL_PROMPT_IDS.length} active prompts, got ${activePrompts.length}`);
+    }
+    for (const promptId of G4_CANONICAL_PROMPT_IDS) {
+      const p = await getPromptTemplateFromD1(d1Adapter, promptId);
+      if (!p) throw new Error(`Missing seeded prompt template: ${promptId}`);
+      if (p.commercialRightsStatus !== 'clean_room_original') {
+        throw new Error(`Expected clean_room_original for ${promptId}, got ${p.commercialRightsStatus}`);
+      }
+      if (!p.systemTemplate || Object.keys(p.outputSchemaJson).length === 0) {
+        throw new Error(`Incomplete prompt template or schema for ${promptId}`);
+      }
     }
   });
 
