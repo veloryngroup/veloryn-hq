@@ -626,7 +626,17 @@ export async function decideContentItemApprovalInD1(
 		};
 	}
 
-	// APPROVE path: require passed QA, valid master_sha256, and verified rights_manifest
+	// APPROVE path: require strict Founder visual QA confirmation, passed QA, valid master_sha256, and verified rights_manifest
+	if (params.visualQaConfirmed !== true) {
+		return {
+			success: false,
+			contentId: item.id,
+			decision: 'approved',
+			status: item.status,
+			error: 'FOUNDER_VISUAL_QA_REQUIRED: Approval requires visualQaConfirmed === true.',
+		};
+	}
+
 	if (item.qaState !== 'passed' || !item.masterSha256 || !/^[a-f0-9]{64}$/i.test(item.masterSha256)) {
 		return {
 			success: false,

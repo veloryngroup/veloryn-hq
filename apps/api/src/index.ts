@@ -1599,11 +1599,22 @@ export default {
 			if (!contentId || !decision) {
 				return new Response(JSON.stringify({ error: "INVALID_APPROVAL_DECISION" }), { status: 400, headers });
 			}
+			if (decision === "approved" && body?.visualQaConfirmed !== true) {
+				return new Response(
+					JSON.stringify({
+						success: false,
+						contentId,
+						decision,
+						error: "FOUNDER_VISUAL_QA_REQUIRED: Approval requires visualQaConfirmed === true.",
+					}),
+					{ status: 400, headers }
+				);
+			}
 			const result = await decideContentItemApprovalInD1(env.DB as D1Database, {
 				contentId,
 				decision,
 				actorId: auth.actorId || "founder",
-				visualQaConfirmed: Boolean(body?.visualQaConfirmed),
+				visualQaConfirmed: body?.visualQaConfirmed === true,
 				notes: body?.notes ? String(body.notes) : undefined,
 			});
 			return new Response(JSON.stringify(result), { status: result.success ? 200 : 422, headers });

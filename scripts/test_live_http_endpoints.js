@@ -3527,6 +3527,78 @@ async function runTestSuite() {
     }
   });
 
+  // T-G4-4-05: Mandatory Founder Visual QA enforcement for G4 release approval
+  await assertCase('T-G4-4-05: Approval requires strict visualQaConfirmed === true and fails closed otherwise', async () => {
+    const validSha = '46afcd50e05027bf49a3d37c6ef8428a9e676416d37e25a09edd4e65e4269813';
+    sqliteDb.prepare(
+      "UPDATE content_items SET status = 'awaiting_founder_approval', qa_state = 'passed', approval_id = NULL, master_sha256 = ? WHERE id = ?"
+    ).run(validSha, g4ReadyContentId);
+
+    const beforeApproved = sqliteDb.prepare(
+      "SELECT COUNT(*) AS cnt FROM approvals WHERE subject_id = ? AND status = 'approved'"
+    ).get(g4ReadyContentId).cnt;
+
+    const invalidPayloads = [
+      { label: 'false', body: { decision: 'approved', visualQaConfirmed: false } },
+      { label: 'omitted', body: { decision: 'approved' } },
+      { label: 'null', body: { decision: 'approved', visualQaConfirmed: null } },
+      { label: 'string "true"', body: { decision: 'approved', visualQaConfirmed: 'true' } },
+    ];
+
+    for (const tc of invalidPayloads) {
+      const res = await fetch(`${BASE_URL}/api/v1/g4/content-items/${g4ReadyContentId}/decide`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+        body: JSON.stringify(tc.body)
+      });
+      if (res.status !== 400) {
+        throw new Error(`Expected 400 for visualQaConfirmed=${tc.label}, got ${res.status}`);
+      }
+      const data = await res.json();
+      if (!String(data.error || '').includes('FOUNDER_VISUAL_QA_REQUIRED')) {
+        throw new Error(`Expected FOUNDER_VISUAL_QA_REQUIRED for ${tc.label}, got: ${JSON.stringify(data)}`);
+      }
+      const row = sqliteDb.prepare('SELECT status, approval_id FROM content_items WHERE id = ?').get(g4ReadyContentId);
+      if (row.status === 'ready_to_publish' || row.approval_id !== null) {
+        throw new Error(`Content item transitioned or linked approval on failed visual QA (${tc.label}): ${JSON.stringify(row)}`);
+      }
+      const afterApproved = sqliteDb.prepare(
+        "SELECT COUNT(*) AS cnt FROM approvals WHERE subject_id = ? AND status = 'approved'"
+      ).get(g4ReadyContentId).cnt;
+      if (afterApproved !== beforeApproved) {
+        throw new Error(`Approved release record created despite failed visual QA (${tc.label})`);
+      }
+    }
+
+    // Approval with visualQaConfirmed === true succeeds
+    const okRes = await fetch(`${BASE_URL}/api/v1/g4/content-items/${g4ReadyContentId}/decide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ decision: 'approved', visualQaConfirmed: true, notes: 'Visual QA passed' })
+    });
+    if (okRes.status !== 200) {
+      throw new Error(`Expected 200 for visualQaConfirmed=true, got ${okRes.status}: ${await okRes.text()}`);
+    }
+    const okData = await okRes.json();
+    if (!okData.success || okData.status !== 'ready_to_publish' || !okData.approvalId) {
+      throw new Error(`Expected ready_to_publish + approvalId, got: ${JSON.stringify(okData)}`);
+    }
+
+    // Rejection still succeeds without visual QA confirmation
+    const rejRes = await fetch(`${BASE_URL}/api/v1/g4/content-items/${g4ReadyContentId}/decide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ decision: 'rejected', notes: 'Rejected without visual QA confirmation' })
+    });
+    if (rejRes.status !== 200) {
+      throw new Error(`Expected 200 for rejection without visualQaConfirmed, got ${rejRes.status}`);
+    }
+    const rejData = await rejRes.json();
+    if (!rejData.success || rejData.status !== 'in_review') {
+      throw new Error(`Expected in_review after rejection, got: ${JSON.stringify(rejData)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);

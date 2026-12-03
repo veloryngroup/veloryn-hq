@@ -1838,6 +1838,7 @@ export const App: React.FC = () => {
 						);
 						const data = await res.json();
 						if (res.ok && data.success) {
+							setVisualQaChecked(false);
 							setFeedback({
 								message: `Media ${activeContent.id} -> ${data.status} (Approval: ${data.approvalId})`,
 								type: "success",
@@ -2111,7 +2112,8 @@ export const App: React.FC = () => {
 										<button
 											type="button"
 											className="btn btn-success btn-sm"
-											disabled={!activeContent}
+											disabled={!activeContent || !visualQaChecked}
+											title={!visualQaChecked ? "Confirm human visual & caption safe-area inspection passed to enable approval" : undefined}
 											onClick={() => handleMediaDecision("approved")}
 										>
 											Approve &rarr; ready_to_publish
