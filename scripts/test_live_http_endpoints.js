@@ -2396,6 +2396,105 @@ async function runTestSuite() {
     }
   });
 
+  // T-G3-QUAL-05: Deliverable with placeholders, TODOs, or template comments fails quality validation and routes to QA
+  await assertCase('T-G3-QUAL-05: Deliverable with placeholders, TODOs, or template comments fails quality validation and routes to QA', async () => {
+    const placeholderDeliverable = {
+      deliverableType: 'report',
+      title: 'Q4 Operational Readiness Audit',
+      summary: 'Comprehensive readiness summary [To be filled in after final review].',
+      structuredContent: {
+        section1: '// Place the executive risk report here',
+        section2: 'TODO: finalize vendor sign-off'
+      },
+      sourcesAndGrounding: {
+        status: 'grounded',
+        evidenceUsed: ['Veloryn Group Master Package v2']
+      }
+    };
+    const res = validateDeliverableQuality(placeholderDeliverable, 'Q4 Operational Readiness Audit', 'HQ');
+    if (!res.flags.some(f => f.includes('PLACEHOLDER_OR_INCOMPLETE_CONTENT'))) {
+      throw new Error(`Expected PLACEHOLDER_OR_INCOMPLETE_CONTENT flag, got: ${JSON.stringify(res.flags)}`);
+    }
+    if (!res.requiresQaRouting) throw new Error('Expected requiresQaRouting to be true for placeholder deliverable');
+  });
+
+  // T-G3-QUAL-06: Invalid AG-COMPLIANCE-001 and HR/ethics agent IDs are rejected and routed to AG-QA-001 or AG-HR-001
+  await assertCase('T-G3-QUAL-06: Invalid AG-COMPLIANCE-001 and HR/ethics agent IDs are rejected and routed to AG-QA-001 or AG-HR-001', async () => {
+    const invalidComplianceDeliverable = {
+      deliverableType: 'audit_memo',
+      title: 'Regulatory & Ethics Review',
+      summary: 'Checks compliance and workforce ethics alignment.',
+      structuredContent: {
+        nestedRecommendation: { assignedAgentId: 'AG-COMPLIANCE-001', actionTitle: 'Verify regulatory compliance' }
+      },
+      sourcesAndGrounding: { status: 'grounded', evidenceUsed: ['Master Package v2'] },
+      recommendedNextActions: [
+        { assignedAgentId: 'AG-COMPLIANCE-001', actionTitle: 'Compliance sign-off', priority: 1 },
+        { assignedAgentId: 'AG-ETHICS-999', actionTitle: 'Review workforce ethics and staff conduct', priority: 2 }
+      ]
+    };
+    const res = validateDeliverableQuality(invalidComplianceDeliverable, 'Regulatory & Ethics Review', 'HQ');
+    if (!res.flags.some(f => f.includes('NONEXISTENT_EMPLOYEE_ID'))) {
+      throw new Error(`Expected NONEXISTENT_EMPLOYEE_ID flag, got: ${JSON.stringify(res.flags)}`);
+    }
+    if (res.sanitizedNextActions[0].assignedAgentId !== 'AG-QA-001') {
+      throw new Error(`Expected AG-COMPLIANCE-001 to route to AG-QA-001, got: ${res.sanitizedNextActions[0].assignedAgentId}`);
+    }
+    if (res.sanitizedNextActions[1].assignedAgentId !== 'AG-HR-001') {
+      throw new Error(`Expected AG-ETHICS-999 to route to AG-HR-001, got: ${res.sanitizedNextActions[1].assignedAgentId}`);
+    }
+    if (JSON.stringify(invalidComplianceDeliverable.structuredContent).includes('AG-COMPLIANCE-001')) {
+      throw new Error('Invalid AG-COMPLIANCE-001 remained in structuredContent after sanitization');
+    }
+  });
+
+  // T-G3-COST-01: GET /api/v1/workforce/deliverables returns numeric costMyrSen: 0 (never NaN/undefined)
+  await assertCase('T-G3-COST-01: GET /api/v1/workforce/deliverables returns numeric costMyrSen: 0 (never NaN/undefined)', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/workforce/deliverables`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (res.status !== 200) throw new Error(`Expected 200 on deliverables, got ${res.status}`);
+    const data = await res.json();
+    if (!Array.isArray(data.deliverables) || data.deliverables.length === 0) {
+      throw new Error('Expected at least 1 deliverable in test DB');
+    }
+    for (const dlv of data.deliverables) {
+      if (typeof dlv.costMyrSen !== 'number' || !Number.isFinite(dlv.costMyrSen)) {
+        throw new Error(`Expected numeric finite costMyrSen on deliverable ${dlv.id}, got: ${dlv.costMyrSen}`);
+      }
+    }
+  });
+
+  // T-G3-UX-01: GET /api/v1/tasks returns newly created Founder task at the top (newest-first)
+  await assertCase('T-G3-UX-01: GET /api/v1/tasks returns newly created Founder task at the top (newest-first)', async () => {
+    const uniqueTitle = `Founder Priority-3 Dispatch ${Date.now()}`;
+    const createRes = await fetch(`${BASE_URL}/api/v1/tasks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${validFounderToken}`
+      },
+      body: JSON.stringify({
+        businessUnitId: 'HQ',
+        title: uniqueTitle,
+        priority: 4,
+        ownerAgentId: 'AG-COO-001'
+      })
+    });
+    if (createRes.status !== 201) throw new Error(`Expected 201 on task create, got ${createRes.status}`);
+    const created = await createRes.json();
+    if (!created.task?.id) throw new Error('Expected created task object with id');
+
+    const listRes = await fetch(`${BASE_URL}/api/v1/tasks`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (listRes.status !== 200) throw new Error(`Expected 200 on tasks list, got ${listRes.status}`);
+    const listData = await listRes.json();
+    if (!listData.tasks?.length || listData.tasks[0].id !== created.task.id) {
+      throw new Error(`Expected newly dispatched task ${created.task.id} at index 0, got: ${listData.tasks?.[0]?.id}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);

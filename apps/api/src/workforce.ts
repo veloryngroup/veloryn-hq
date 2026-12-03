@@ -292,9 +292,109 @@ export interface QualityValidationResult {
 }
 
 /**
+ * Routes an invalid or nonexistent agent ID to the appropriate canonical roster role.
+ * Compliance, safety, regulatory, and general verification route to AG-QA-001;
+ * HR, ethics, people, conduct, and workload governance route to AG-HR-001.
+ */
+function routeInvalidAgentId(invalidId: string | undefined, contextText: string): 'AG-QA-001' | 'AG-HR-001' {
+	const combined = `${invalidId || ''} ${contextText || ''}`;
+	if (/\b(hr|ethic|ethics|people|staff|conduct|labor|bias|training|wellbeing|workload)\b/i.test(combined)) {
+		return 'AG-HR-001';
+	}
+	return 'AG-QA-001';
+}
+
+/**
+ * Recursively detects unresolved placeholders, incomplete sections, TODOs, or template comments
+ * inside deliverable content.
+ */
+function detectPlaceholderOrIncompleteContent(value: unknown, path = ''): string[] {
+	const findings: string[] = [];
+	const placeholderPatterns: Array<{ regex: RegExp; label: string }> = [
+		{ regex: /\[\s*to be (filled|completed|determined|added|updated|inserted|verified|confirmed)[^\]]*\]/i, label: 'bracketed to-be-filled placeholder' },
+		{ regex: /\[\s*(insert|placeholder|tbd|todo|pending|add|fill in|specify|replace)[^\]]*\]/i, label: 'bracketed template placeholder' },
+		{ regex: /\/\/\s*(place|insert|todo|fixme|add|replace|your|sample|template)\b/i, label: 'single-line template comment' },
+		{ regex: /\/\*[\s\S]*?(place|insert|todo|fixme|template|fill)[\s\S]*?\*\//i, label: 'block template comment' },
+		{ regex: /\b(TODO|FIXME|TBD|PLACEHOLDER)\b/, label: 'unresolved TODO/TBD/FIXME marker' },
+		{ regex: /\{\{[^}]+\}\}/, label: 'mustache template variable' },
+		{ regex: /<\s*(placeholder|todo|insert|tbd)[^>]*>/i, label: 'angle-bracket template tag' },
+		{ regex: /\b(to be filled in|coming soon|not yet implemented)\b/i, label: 'incomplete section text' }
+	];
+
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		if (trimmed.length === 0 || trimmed === '...' || trimmed === '---') {
+			findings.push(`empty or stubbed section at "${path || 'root'}"`);
+			return findings;
+		}
+		for (const { regex, label } of placeholderPatterns) {
+			if (regex.test(value)) {
+				findings.push(`${label} at "${path || 'root'}"`);
+			}
+		}
+		return findings;
+	}
+
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) {
+			findings.push(...detectPlaceholderOrIncompleteContent(value[i], `${path}[${i}]`));
+		}
+		return findings;
+	}
+
+	if (value && typeof value === 'object') {
+		const obj = value as Record<string, unknown>;
+		for (const [k, v] of Object.entries(obj)) {
+			if (k.startsWith('_')) continue;
+			findings.push(...detectPlaceholderOrIncompleteContent(v, path ? `${path}.${k}` : k));
+		}
+	}
+
+	return findings;
+}
+
+/**
+ * Recursively sanitizes any assignedAgentId fields inside structured deliverable content
+ * so nonexistent IDs (e.g. AG-COMPLIANCE-001) are never persisted or displayed as valid recommendations.
+ */
+function sanitizeNestedAgentIds(
+	value: unknown,
+	validAgentIds: Set<string>,
+	flags: string[]
+): unknown {
+	if (Array.isArray(value)) {
+		return value.map(item => sanitizeNestedAgentIds(item, validAgentIds, flags));
+	}
+	if (value && typeof value === 'object') {
+		const obj = value as Record<string, unknown>;
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(obj)) {
+			if (k === 'assignedAgentId' && typeof v === 'string') {
+				const trimmed = v.trim();
+				if (!trimmed || !validAgentIds.has(trimmed)) {
+					const contextText = typeof obj.actionTitle === 'string' ? obj.actionTitle : typeof obj.title === 'string' ? obj.title : '';
+					const routed = routeInvalidAgentId(trimmed, contextText);
+					if (!flags.some(f => f.includes(`"${trimmed || 'unassigned'}"`))) {
+						flags.push(`NONEXISTENT_EMPLOYEE_ID: Deliverable referenced nonexistent employee ID "${trimmed || 'unassigned'}"; routed to ${routed}.`);
+					}
+					out[k] = routed;
+				} else {
+					out[k] = trimmed;
+				}
+			} else {
+				out[k] = sanitizeNestedAgentIds(v, validAgentIds, flags);
+			}
+		}
+		return out;
+	}
+	return value;
+}
+
+/**
  * Validates structured AI deliverables against official schemas, detects unsupported market statistics
- * or ungrounded historical claims, detects nonexistent employee IDs in delegations, and routes
- * unverified outputs to the QA Lead (AG-QA-001) rather than treating them as approved.
+ * or ungrounded historical claims, detects placeholders/TODOs/template comments,
+ * detects nonexistent employee IDs in delegations, and routes unverified outputs to QA rather than
+ * treating them as verified_grounded.
  */
 export function validateDeliverableQuality(
 	parsedDeliverable: {
@@ -331,8 +431,19 @@ export function validateDeliverableQuality(
 	if (!parsedDeliverable.summary || parsedDeliverable.summary.trim().length === 0) {
 		flags.push('SCHEMA_MISSING_SUMMARY: Executive summary field is missing or empty.');
 	}
-	if (!parsedDeliverable.structuredContent || typeof parsedDeliverable.structuredContent !== 'object') {
-		flags.push('SCHEMA_MISSING_STRUCTURED_CONTENT: structuredContent object is missing or invalid.');
+	if (!parsedDeliverable.structuredContent || typeof parsedDeliverable.structuredContent !== 'object' || Object.keys(parsedDeliverable.structuredContent).length === 0) {
+		flags.push('SCHEMA_MISSING_STRUCTURED_CONTENT: structuredContent object is missing or empty.');
+	}
+
+	// 1b. Placeholder, Incomplete Section, TODO, and Template Comment Detection
+	const placeholderFindings = [
+		...detectPlaceholderOrIncompleteContent(parsedDeliverable.title, 'title'),
+		...detectPlaceholderOrIncompleteContent(parsedDeliverable.summary, 'summary'),
+		...detectPlaceholderOrIncompleteContent(parsedDeliverable.keyFindings, 'keyFindings'),
+		...detectPlaceholderOrIncompleteContent(parsedDeliverable.structuredContent, 'structuredContent')
+	];
+	if (placeholderFindings.length > 0) {
+		flags.push(`PLACEHOLDER_OR_INCOMPLETE_CONTENT: Deliverable contains unresolved placeholders, TODOs, or template comments (${placeholderFindings.slice(0, 3).join('; ')}).`);
 	}
 
 	const contentStr = JSON.stringify(parsedDeliverable);
@@ -363,7 +474,7 @@ export function validateDeliverableQuality(
 		flags.push('UNVERIFIED_HISTORICAL_CLAIMS: Deliverable contains historical or folklore narrative assertions without validated primary source references.');
 	}
 
-	// 4. Nonexistent Employee IDs Check
+	// 4. Nonexistent Employee IDs Check & Routing
 	const validAgentIds = new Set(Object.keys(WORKFORCE_ROSTER));
 	const sanitizedNextActions: Array<{ assignedAgentId: string; actionTitle: string; priority: number }> = [];
 
@@ -371,9 +482,10 @@ export function validateDeliverableQuality(
 		for (const action of parsedDeliverable.recommendedNextActions) {
 			const assignedId = action.assignedAgentId?.trim();
 			if (!assignedId || !validAgentIds.has(assignedId)) {
-				flags.push(`NONEXISTENT_EMPLOYEE_ID: Delegation referenced nonexistent employee ID "${assignedId || 'unassigned'}".`);
+				const routedAgentId = routeInvalidAgentId(assignedId, action.actionTitle || '');
+				flags.push(`NONEXISTENT_EMPLOYEE_ID: Delegation referenced nonexistent employee ID "${assignedId || 'unassigned'}"; routed to ${routedAgentId}.`);
 				sanitizedNextActions.push({
-					assignedAgentId: 'AG-QA-001',
+					assignedAgentId: routedAgentId,
 					actionTitle: `[QA Triage - Nonexistent Agent Ref "${assignedId || 'None'}"]: ${action.actionTitle || 'Follow-up task'}`,
 					priority: action.priority || 2
 				});
@@ -385,6 +497,15 @@ export function validateDeliverableQuality(
 				});
 			}
 		}
+	}
+
+	// Also sanitize any nested assignedAgentId references inside structuredContent
+	if (parsedDeliverable.structuredContent && typeof parsedDeliverable.structuredContent === 'object') {
+		parsedDeliverable.structuredContent = sanitizeNestedAgentIds(
+			parsedDeliverable.structuredContent,
+			validAgentIds,
+			flags
+		) as Record<string, unknown>;
 	}
 
 	// 5. Determination: Route unverified outputs to QA
@@ -626,9 +747,19 @@ You must analyze the task instruction and produce a complete, structured JSON de
 
 	const deliverableTitle = parsedDeliverable.title || task.title;
 	const deliverableSummary = parsedDeliverable.summary || `Analysis completed for ${task.title}`;
-	const baseData = parsedDeliverable.structuredContent || parsedDeliverable;
+	const rawBaseData = (parsedDeliverable.structuredContent && Object.keys(parsedDeliverable.structuredContent).length > 0)
+		? parsedDeliverable.structuredContent
+		: parsedDeliverable;
+	const sanitizedBaseData = sanitizeNestedAgentIds(
+		rawBaseData,
+		new Set(Object.keys(WORKFORCE_ROSTER)),
+		qualityCheck.flags
+	) as Record<string, unknown>;
 	const dataJson = {
-		...baseData,
+		...sanitizedBaseData,
+		...(qualityCheck.sanitizedNextActions.length > 0
+			? { recommendedNextActions: qualityCheck.sanitizedNextActions }
+			: {}),
 		_qualityFlags: qualityCheck.flags,
 		_verificationStatus: qualityCheck.requiresQaRouting ? 'unverified_routed_to_qa' : 'verified_grounded',
 		...(qualityCheck.qaReason ? { _qaRoutingReason: qualityCheck.qaReason } : {})

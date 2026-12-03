@@ -50,12 +50,15 @@ interface TaskDeliverable {
 	title: string;
 	summary: string;
 	dataJson: Record<string, unknown>;
-	evidenceSourcesJson: string[];
+	evidenceSources?: string[];
+	evidenceSourcesJson?: string[];
 	sha256Digest: string;
 	modelUsed: string;
-	tokensUsedJson: { prompt: number; completion: number; total: number };
-	costMyrSen: number;
-	requiresFounderApproval: boolean;
+	tokensUsedJson?: { prompt: number; completion: number; total: number };
+	neuronsConsumed?: number;
+	isMeasured?: boolean;
+	costMyrSen?: number;
+	requiresFounderApproval?: boolean;
 	createdAtUtc: string;
 }
 
@@ -65,8 +68,36 @@ interface Task {
   ownerAgentId: string | null;
   title: string;
   priority: number;
-  status: 'draft' | 'queued' | 'running' | 'awaiting_review' | 'blocked' | 'failed' | 'done';
+  status: 'draft' | 'queued' | 'running' | 'in_review' | 'awaiting_review' | 'blocked' | 'failed' | 'done';
   dependenciesJson: string[];
+  createdAtUtc?: string;
+  updatedAtUtc?: string;
+}
+
+function formatMyrFromSen(sen?: number | null): string {
+	const numericSen = typeof sen === "number" && Number.isFinite(sen) ? sen : 0;
+	return `RM${(numericSen / 100).toFixed(2)}`;
+}
+
+function isMeetingFollowUpTask(t: Task): boolean {
+	return (
+		t.id.startsWith("TASK-MTG-") ||
+		t.id.startsWith("TASK-DELEGATED-") ||
+		t.title.startsWith("Follow-up:")
+	);
+}
+
+function formatTaskTimestamp(iso?: string): string {
+	if (!iso) return "—";
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return iso;
+	return d.toLocaleString([], {
+		month: "short",
+		day: "2-digit",
+		hour: "2-digit",
+		minute: "2-digit",
+		second: "2-digit",
+	});
 }
 
 interface Meeting {
@@ -154,6 +185,8 @@ export const App: React.FC = () => {
 	const [deliverables, setDeliverables] = useState<TaskDeliverable[]>([]);
 	const [deptFilter, setDeptFilter] = useState<string>("ALL");
 	const [tasks, setTasks] = useState<Task[]>([]);
+	const [taskFilter, setTaskFilter] = useState<"founder" | "followups" | "all">("founder");
+	const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
 	const [meetings, setMeetings] = useState<Meeting[]>([]);
 	const [approvals, setApprovals] = useState<Approval[]>([]);
 	const [events, setEvents] = useState<AuditEvent[]>([]);
@@ -250,7 +283,13 @@ export const App: React.FC = () => {
 			}
 			if (taskRes.ok) {
 				const d = await taskRes.json();
-				setTasks(d.tasks || []);
+				const fetchedTasks: Task[] = Array.isArray(d.tasks) ? d.tasks : [];
+				fetchedTasks.sort((a, b) => {
+					const ta = a.createdAtUtc ? Date.parse(a.createdAtUtc) : 0;
+					const tb = b.createdAtUtc ? Date.parse(b.createdAtUtc) : 0;
+					return tb - ta;
+				});
+				setTasks(fetchedTasks);
 			}
 			if (meetRes.ok) {
 				const d = await meetRes.json();
@@ -562,10 +601,24 @@ export const App: React.FC = () => {
           ownerAgentId: taskOwner || null
         })
       });
+      const d = await res.json().catch(() => ({}));
       if (res.ok) {
+        const createdTask: Task | undefined = d.task;
         setTaskTitle('');
-        setFeedback({ message: 'Task dispatched to pipeline in D1', type: 'success' });
+        setTaskFilter('founder');
+        if (createdTask?.id) {
+          setTasks((prev) => [createdTask, ...prev.filter((t) => t.id !== createdTask.id)]);
+          setHighlightedTaskId(createdTask.id);
+          setFeedback({ message: `FOUNDER DISPATCHED — Task ${createdTask.id} added to top of pipeline.`, type: 'success' });
+          requestAnimationFrame(() => {
+            document.getElementById(`task-row-${createdTask.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        } else {
+          setFeedback({ message: 'Task dispatched to pipeline in D1', type: 'success' });
+        }
         await loadDashboardData();
+      } else {
+        setFeedback({ message: `Task creation failed: ${d.error || res.status}`, type: 'error' });
       }
     } catch (err: unknown) {
       setFeedback({ message: `Task creation failed: ${(err as Error).message}`, type: 'error' });
@@ -1188,63 +1241,130 @@ export const App: React.FC = () => {
       )}
 
 			{/* Tab 4: Tasks Pipeline */}
-			{activeTab === "tasks" && (
+			{activeTab === "tasks" && (() => {
+				const founderTasksCount = tasks.filter((t) => !isMeetingFollowUpTask(t)).length;
+				const followUpTasksCount = tasks.filter((t) => isMeetingFollowUpTask(t)).length;
+				const visibleTasks = tasks.filter((t) => {
+					if (taskFilter === "founder") return !isMeetingFollowUpTask(t);
+					if (taskFilter === "followups") return isMeetingFollowUpTask(t);
+					return true;
+				});
+
+				return (
 				<div className="grid-2">
 					<div className="card">
 						<div className="card-header">
 							<div>
 								<h3 className="card-title">Operational Task Board</h3>
 								<div className="notice">
-									D1 task queue with genuine AI execution & cryptographic
+									D1 task queue sorted newest-first with genuine AI execution & cryptographic
 									deliverables.
 								</div>
 							</div>
 							<span className="badge badge-cyan">D1 Synced</span>
+						</div>
+						<div
+							style={{
+								display: "flex",
+								gap: 8,
+								marginBottom: 14,
+								flexWrap: "wrap",
+							}}
+						>
+							<button
+								type="button"
+								className={`btn btn-sm ${taskFilter === "founder" ? "btn-primary" : "btn-secondary"}`}
+								onClick={() => setTaskFilter("founder")}
+							>
+								Founder Tasks ({founderTasksCount})
+							</button>
+							<button
+								type="button"
+								className={`btn btn-sm ${taskFilter === "followups" ? "btn-primary" : "btn-secondary"}`}
+								onClick={() => setTaskFilter("followups")}
+							>
+								Meeting Follow-ups ({followUpTasksCount})
+							</button>
+							<button
+								type="button"
+								className={`btn btn-sm ${taskFilter === "all" ? "btn-primary" : "btn-secondary"}`}
+								onClick={() => setTaskFilter("all")}
+							>
+								All Tasks ({tasks.length})
+							</button>
 						</div>
 						<div className="table-container">
 							<table>
 								<thead>
 									<tr>
 										<th>Task ID</th>
-										<th>Title</th>
+										<th>Title &amp; Assigned Agent</th>
+										<th>Created</th>
 										<th>Unit</th>
 										<th>Status</th>
 										<th>Actions</th>
 									</tr>
 								</thead>
 								<tbody>
-									{tasks.length === 0 ? (
+									{visibleTasks.length === 0 ? (
 										<tr>
 											<td
-												colSpan={5}
+												colSpan={6}
 												style={{
 													textAlign: "center",
 													color: "var(--text-muted)",
 												}}
 											>
-												No tasks in pipeline.
+												{taskFilter === "founder"
+													? "No Founder-dispatched tasks yet. Use the form on the right to dispatch one."
+													: taskFilter === "followups"
+													? "No meeting or delegated follow-up tasks in pipeline."
+													: "No tasks in pipeline."}
 											</td>
 										</tr>
 									) : (
-										tasks.map((t) => {
+										visibleTasks.map((t) => {
 											const dlv = deliverables.find((d) => d.taskId === t.id);
+											const isFollowUp = isMeetingFollowUpTask(t);
+											const isHighlighted = highlightedTaskId === t.id;
 											return (
-												<tr key={t.id}>
+												<tr
+													key={t.id}
+													id={`task-row-${t.id}`}
+													style={
+														isHighlighted
+															? {
+																	background: "rgba(56, 189, 248, 0.14)",
+																	outline: "1px solid rgba(56, 189, 248, 0.55)",
+															  }
+															: undefined
+													}
+												>
 													<td>
-														<code>{t.id}</code>
+														<div>
+															<code>{t.id}</code>
+														</div>
+														<span
+															className={`badge ${isFollowUp ? "badge-purple" : "badge-cyan"}`}
+															style={{ marginTop: 4, fontSize: 10 }}
+														>
+															{isFollowUp ? "MEETING FOLLOW-UP" : "FOUNDER DISPATCHED"}
+														</span>
 													</td>
 													<td>
 														<strong>{t.title}</strong>
-														{t.ownerAgentId && (
-															<div
-																style={{
-																	fontSize: 11,
-																	color: "var(--text-muted)",
-																}}
-															>
-																Assigned: {t.ownerAgentId}
-															</div>
-														)}
+														<div
+															style={{
+																fontSize: 11,
+																color: "var(--text-muted)",
+																marginTop: 2,
+															}}
+														>
+															Assigned Agent: <strong>{t.ownerAgentId || "Unassigned"}</strong>
+														</div>
+													</td>
+													<td style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
+														{formatTaskTimestamp(t.createdAtUtc)}
 													</td>
 													<td>
 														<span className="badge badge-cyan">
@@ -1386,7 +1506,8 @@ export const App: React.FC = () => {
 						</form>
 					</div>
 				</div>
-			)}
+				);
+			})()}
 
 			{/* Tab 5: Meetings & Strategic Board */}
 			{activeTab === "meetings" && (
@@ -1966,16 +2087,24 @@ export const App: React.FC = () => {
 									Type: {selectedDeliverable.deliverableType}
 								</span>
 								<span className="badge badge-green">
-									Cost: RM {(selectedDeliverable.costMyrSen / 100).toFixed(2)}
+									Cost: {formatMyrFromSen(selectedDeliverable.costMyrSen)}
 								</span>
 								<span className="badge badge-purple">
 									Model: {selectedDeliverable.modelUsed}
 								</span>
+								{typeof selectedDeliverable.neuronsConsumed === "number" && (
+									<span className="badge badge-amber">
+										Neurons: {selectedDeliverable.neuronsConsumed} (
+										{selectedDeliverable.isMeasured ? "Measured" : "Estimated"})
+									</span>
+								)}
 							</div>
 						</div>
 
 						{/* Evidence sources */}
-						{selectedDeliverable.evidenceSourcesJson?.length > 0 && (
+						{(selectedDeliverable.evidenceSourcesJson ||
+							selectedDeliverable.evidenceSources ||
+							[]).length > 0 && (
 							<div style={{ marginBottom: 16 }}>
 								<strong style={{ fontSize: 12, color: "var(--text-muted)" }}>
 									Grounding Evidence & Sources:
@@ -1988,7 +2117,11 @@ export const App: React.FC = () => {
 										color: "#94A3B8",
 									}}
 								>
-									{selectedDeliverable.evidenceSourcesJson.map((src) => (
+									{(
+										selectedDeliverable.evidenceSourcesJson ||
+										selectedDeliverable.evidenceSources ||
+										[]
+									).map((src) => (
 										<li key={src}>{src}</li>
 									))}
 								</ul>

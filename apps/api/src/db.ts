@@ -57,7 +57,7 @@ export interface TaskRecord {
   ownerAgentId: string | null;
   title: string;
   priority: number;
-  status: 'draft' | 'queued' | 'running' | 'awaiting_review' | 'blocked' | 'failed' | 'done';
+  status: 'draft' | 'queued' | 'running' | 'in_review' | 'awaiting_review' | 'blocked' | 'failed' | 'done';
   dependenciesJson: string[];
   dueAtUtc: string | null;
   revision: number;
@@ -1084,7 +1084,7 @@ export async function updateAgentLifecycleInD1(
 export async function getTasksFromD1(db: D1Database): Promise<TaskRecord[]> {
   const { results } = await db
     .prepare(
-      'SELECT id, business_unit_id, owner_agent_id, title, priority, status, dependencies_json, due_at_utc, revision, created_at_utc, updated_at_utc FROM tasks ORDER BY priority ASC, created_at_utc DESC'
+      'SELECT id, business_unit_id, owner_agent_id, title, priority, status, dependencies_json, due_at_utc, revision, created_at_utc, updated_at_utc FROM tasks ORDER BY created_at_utc DESC, priority ASC'
     )
     .all<{
       id: string;
@@ -1092,7 +1092,7 @@ export async function getTasksFromD1(db: D1Database): Promise<TaskRecord[]> {
       owner_agent_id: string | null;
       title: string;
       priority: number;
-      status: 'draft' | 'queued' | 'running' | 'awaiting_review' | 'blocked' | 'failed' | 'done';
+      status: 'draft' | 'queued' | 'running' | 'in_review' | 'awaiting_review' | 'blocked' | 'failed' | 'done';
       dependencies_json: string;
       due_at_utc: string | null;
       revision: number;
@@ -1467,10 +1467,12 @@ export interface TaskDeliverableRecord {
   summary: string;
   dataJson: Record<string, unknown>;
   evidenceSources: string[];
+  evidenceSourcesJson?: string[];
   sha256Digest: string;
   modelUsed?: string;
   providerUsed?: string;
   neuronsConsumed?: number;
+  costMyrSen: number;
   isMeasured?: boolean;
   createdAtUtc: string;
 }
@@ -1594,22 +1596,27 @@ export async function getTaskDeliverablesFromD1(db: D1Database, taskId?: string)
       is_measured: number;
       created_at_utc: string;
     }>();
-    return (rows.results || []).map(r => ({
-      id: r.id,
-      taskId: r.task_id,
-      agentId: r.agent_id,
-      deliverableType: r.deliverable_type,
-      title: r.title,
-      summary: r.summary,
-      dataJson: JSON.parse(r.data_json || '{}'),
-      evidenceSources: JSON.parse(r.evidence_sources_json || '[]'),
-      sha256Digest: r.sha256_digest,
-      modelUsed: r.model_used || '@cf/meta/llama-3.1-8b-instruct',
-      providerUsed: r.provider_used || 'cloudflare_workers_ai',
-      neuronsConsumed: r.neurons_consumed || 0,
-      isMeasured: r.is_measured === 1,
-      createdAtUtc: r.created_at_utc
-    }));
+    return (rows.results || []).map(r => {
+      const parsedEvidence = JSON.parse(r.evidence_sources_json || '[]');
+      return {
+        id: r.id,
+        taskId: r.task_id,
+        agentId: r.agent_id,
+        deliverableType: r.deliverable_type,
+        title: r.title,
+        summary: r.summary,
+        dataJson: JSON.parse(r.data_json || '{}'),
+        evidenceSources: parsedEvidence,
+        evidenceSourcesJson: parsedEvidence,
+        sha256Digest: r.sha256_digest,
+        modelUsed: r.model_used || '@cf/meta/llama-3.1-8b-instruct',
+        providerUsed: r.provider_used || 'cloudflare_workers_ai',
+        neuronsConsumed: r.neurons_consumed || 0,
+        costMyrSen: 0,
+        isMeasured: r.is_measured === 1,
+        createdAtUtc: r.created_at_utc
+      };
+    });
   }
   const query = 'SELECT id, task_id, agent_id, deliverable_type, title, summary, data_json, evidence_sources_json, sha256_digest, model_used, provider_used, neurons_consumed, is_measured, created_at_utc FROM task_deliverables ORDER BY created_at_utc DESC LIMIT 30';
   const rows = await db.prepare(query).all<{
@@ -1628,22 +1635,27 @@ export async function getTaskDeliverablesFromD1(db: D1Database, taskId?: string)
     is_measured: number;
     created_at_utc: string;
   }>();
-  return (rows.results || []).map(r => ({
-    id: r.id,
-    taskId: r.task_id,
-    agentId: r.agent_id,
-    deliverableType: r.deliverable_type,
-    title: r.title,
-    summary: r.summary,
-    dataJson: JSON.parse(r.data_json || '{}'),
-    evidenceSources: JSON.parse(r.evidence_sources_json || '[]'),
-    sha256Digest: r.sha256_digest,
-    modelUsed: r.model_used || '@cf/meta/llama-3.1-8b-instruct',
-    providerUsed: r.provider_used || 'cloudflare_workers_ai',
-    neuronsConsumed: r.neurons_consumed || 0,
-    isMeasured: r.is_measured === 1,
-    createdAtUtc: r.created_at_utc
-  }));
+  return (rows.results || []).map(r => {
+    const parsedEvidence = JSON.parse(r.evidence_sources_json || '[]');
+    return {
+      id: r.id,
+      taskId: r.task_id,
+      agentId: r.agent_id,
+      deliverableType: r.deliverable_type,
+      title: r.title,
+      summary: r.summary,
+      dataJson: JSON.parse(r.data_json || '{}'),
+      evidenceSources: parsedEvidence,
+      evidenceSourcesJson: parsedEvidence,
+      sha256Digest: r.sha256_digest,
+      modelUsed: r.model_used || '@cf/meta/llama-3.1-8b-instruct',
+      providerUsed: r.provider_used || 'cloudflare_workers_ai',
+      neuronsConsumed: r.neurons_consumed || 0,
+      costMyrSen: 0,
+      isMeasured: r.is_measured === 1,
+      createdAtUtc: r.created_at_utc
+    };
+  });
 }
 
 export async function getMeetingTranscriptsFromD1(db: D1Database, meetingId: string) {
