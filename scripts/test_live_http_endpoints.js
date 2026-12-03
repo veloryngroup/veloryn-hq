@@ -3599,6 +3599,35 @@ async function runTestSuite() {
     }
   });
 
+  // T-G4-5-01: Seeded G4.5 Mayurix and Skandora acceptance items pass provenance & approval preconditions
+  await assertCase('T-G4-5-01: Seeded G4.5 Mayurix and Skandora records satisfy provenance contract', async () => {
+    const mayurixRm = sqliteDb.prepare('SELECT source_url, commercial_use_allowed, verification_status FROM rights_manifests WHERE id = ?').get('RM-MAYURIX-G45-01');
+    if (!mayurixRm || mayurixRm.source_url !== 'founder://original/veloryn/mayurix/SB-MAYURIX-G45-01') {
+      throw new Error(`Expected canonical founder://original/ source_url on RM-MAYURIX-G45-01, got: ${JSON.stringify(mayurixRm)}`);
+    }
+    const skandoraRm = sqliteDb.prepare('SELECT source_url, commercial_use_allowed, verification_status FROM rights_manifests WHERE id = ?').get('RM-SKANDORA-G45-01');
+    if (!skandoraRm || !/^https:\/\/.+/i.test(skandoraRm.source_url)) {
+      throw new Error(`Expected valid https:// source_url on RM-SKANDORA-G45-01, got: ${JSON.stringify(skandoraRm)}`);
+    }
+    const mayurixItem = sqliteDb.prepare('SELECT status, qa_state, approval_id FROM content_items WHERE id = ?').get('CNT-MAYURIX-G45-01');
+    if (!mayurixItem || mayurixItem.status !== 'awaiting_founder_approval' || mayurixItem.qa_state !== 'passed' || mayurixItem.approval_id !== null) {
+      throw new Error(`Expected CNT-MAYURIX-G45-01 awaiting_founder_approval with passed QA, got: ${JSON.stringify(mayurixItem)}`);
+    }
+    // Verify Founder approval with visualQaConfirmed === true now succeeds cleanly against RM-MAYURIX-G45-01
+    const approveRes = await fetch(`${BASE_URL}/api/v1/g4/content-items/CNT-MAYURIX-G45-01/decide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ decision: 'approved', visualQaConfirmed: true, notes: 'G4.5 provenance remediation verified' })
+    });
+    if (approveRes.status !== 200) {
+      throw new Error(`Expected 200 approving CNT-MAYURIX-G45-01, got ${approveRes.status}: ${await approveRes.text()}`);
+    }
+    const approveData = await approveRes.json();
+    if (!approveData.success || approveData.status !== 'ready_to_publish') {
+      throw new Error(`Expected ready_to_publish, got: ${JSON.stringify(approveData)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);
