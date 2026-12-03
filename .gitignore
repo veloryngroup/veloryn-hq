@@ -36,6 +36,7 @@ logs/
 coverage/
 test_results/
 review_exports/
+artifacts_media/
 data/
 *.db
 *.sqlite

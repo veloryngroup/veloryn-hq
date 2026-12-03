@@ -17,6 +17,8 @@ import { reserveDailyAiQuotaInD1, releaseDailyAiQuotaInD1, releaseActiveInferenc
 import { executeModelInference, calculateNeuronsConsumed, estimateWorstCaseNeurons, MODEL_NEURON_RATES } from '../dist/apps/api/src/models.js';
 import { executeAgentTask, validateDeliverableQuality } from '../dist/apps/api/src/workforce.js';
 import { getPromptTemplateFromD1, listActivePromptsFromD1, G4_CANONICAL_PROMPT_IDS } from '../dist/apps/api/src/prompts.js';
+import { ZeroCostMediaProviderAdapter, PortableMediaStorageAdapter } from '../dist/apps/api/src/media_engine.js';
+import { FfmpegTier1RenderAdapter, probeMediaWithFfprobe } from './ffmpeg_renderer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -3128,6 +3130,266 @@ async function runTestSuite() {
       })
     });
     if (cross2.status !== 403) throw new Error(`Expected 403 on Mayurix calling Skandora pipeline, got ${cross2.status}`);
+  });
+
+  // T-G4-3-01: Successful zero-cost Tier-1 FFmpeg render (1080x1920 H.264/AAC 24fps) + ffprobe validation + SHA-256 D1 registration
+  let g4ReadyContentId = '';
+  let g4SampleMp4Path = '';
+  await assertCase('T-G4-3-01: Zero-cost Tier-1 FFmpeg render produces playable 1080x1920 H.264/AAC MP4 and registers SHA-256 in D1', async () => {
+    const itemsRes = await fetch(`${BASE_URL}/api/v1/g4/content-items`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    const itemsData = await itemsRes.json();
+    const readyItem = (itemsData.contentItems || []).find(c => c.businessUnitId === 'MAYURIX' && c.status === 'shot_plan_ready');
+    if (!readyItem) throw new Error('Expected a shot_plan_ready Mayurix content_item from T-G4-2-01');
+    g4ReadyContentId = readyItem.id;
+
+    const captions = [
+      { startSec: 0, endSec: 2, text: 'Mayurix Worlds presents The Ember Keris' },
+      { startSec: 2, endSec: 4, text: 'Zero-Cost Tier-1 Vertical Render' }
+    ];
+
+    const prepRes = await fetch(`${BASE_URL}/api/v1/g4/render/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: g4ReadyContentId,
+        businessUnitId: 'MAYURIX',
+        isPaidProvider: false,
+        captions
+      })
+    });
+    if (prepRes.status !== 200) {
+      throw new Error(`Expected 200 on render/prepare, got ${prepRes.status}: ${await prepRes.text()}`);
+    }
+
+    const storageAdapter = new PortableMediaStorageAdapter('local_ci_artifact');
+    const adapter = new FfmpegTier1RenderAdapter({
+      workDir: path.join(rootDir, 'artifacts_media')
+    });
+    const renderOut = await adapter.renderVerticalMaster({
+      contentId: g4ReadyContentId,
+      durationSec: 4,
+      captions,
+      outputFilename: 'mayurix_sample_1080x1920.mp4'
+    });
+    g4SampleMp4Path = renderOut.outputPath;
+
+    if (!renderOut.success || !renderOut.masterAsset?.sha256Digest) {
+      throw new Error('Expected successful render output with SHA-256 digest');
+    }
+    if (renderOut.technicalMetadata.widthPx !== 1080 || renderOut.technicalMetadata.heightPx !== 1920) {
+      throw new Error(`Expected 1080x1920, got ${renderOut.technicalMetadata.widthPx}x${renderOut.technicalMetadata.heightPx}`);
+    }
+    if (renderOut.technicalMetadata.codecVideo !== 'h264' || renderOut.technicalMetadata.codecAudio !== 'aac') {
+      throw new Error(`Expected h264/aac, got ${renderOut.technicalMetadata.codecVideo}/${renderOut.technicalMetadata.codecAudio}`);
+    }
+
+    const storedObj = await storageAdapter.putObject('mayurix_sample_1080x1920.mp4', fs.readFileSync(g4SampleMp4Path), 'video/mp4');
+    if (storedObj.sha256Digest !== renderOut.masterAsset.sha256Digest) {
+      throw new Error('Storage adapter SHA-256 mismatch');
+    }
+
+    const compRes = await fetch(`${BASE_URL}/api/v1/g4/render/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: g4ReadyContentId,
+        businessUnitId: 'MAYURIX',
+        storageBackend: storedObj.storageBackend,
+        storageRef: storedObj.storageRef,
+        sha256Digest: storedObj.sha256Digest,
+        byteSize: storedObj.byteSize,
+        sourceProvider: adapter.rendererId,
+        technicalMetadata: renderOut.technicalMetadata,
+        captionText: captions.map(c => c.text).join(' | ')
+      })
+    });
+    if (compRes.status !== 201) {
+      throw new Error(`Expected 201 on render/complete, got ${compRes.status}: ${await compRes.text()}`);
+    }
+    const compData = await compRes.json();
+    if (!compData.success || compData.status !== 'awaiting_founder_approval') {
+      throw new Error(`Expected awaiting_founder_approval, got: ${JSON.stringify(compData)}`);
+    }
+
+    const assetsRes = await fetch(`${BASE_URL}/api/v1/g4/media-assets`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    const assetsData = await assetsRes.json();
+    const persisted = (assetsData.mediaAssets || []).find(a => a.id === compData.assetId);
+    if (!persisted || persisted.costMyrSen !== 0 || persisted.widthPx !== 1080 || persisted.heightPx !== 1920) {
+      throw new Error(`Persisted media_asset missing or invalid: ${JSON.stringify(persisted)}`);
+    }
+  });
+
+  // T-G4-3-02: Render prepare blocks content_item with missing/unverified rights
+  await assertCase('T-G4-3-02: Render prepare blocks content_item with missing or unverified rights', async () => {
+    const itemsRes = await fetch(`${BASE_URL}/api/v1/g4/content-items`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    const itemsData = await itemsRes.json();
+    const failedItem = (itemsData.contentItems || []).find(c => c.qaState === 'failed');
+    if (!failedItem) throw new Error('Expected a qaState=failed content_item');
+
+    const prepRes = await fetch(`${BASE_URL}/api/v1/g4/render/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: failedItem.id,
+        businessUnitId: failedItem.businessUnitId
+      })
+    });
+    if (prepRes.status !== 422) throw new Error(`Expected 422 on failed-rights render prepare, got ${prepRes.status}`);
+  });
+
+  // T-G4-3-03 & T-G4-3-04: Malformed input asset and FFmpeg binary failure fail closed
+  await assertCase('T-G4-3-03: Malformed input asset fails render cleanly', async () => {
+    const adapter = new FfmpegTier1RenderAdapter({ workDir: path.join(rootDir, 'artifacts_media') });
+    let errMsg = '';
+    try {
+      await adapter.renderVerticalMaster({
+        contentId: 'CNT-MALFORMED',
+        stillImagePath: path.join(rootDir, 'artifacts_media', 'nonexistent_image.png')
+      });
+    } catch (e) {
+      errMsg = String(e);
+    }
+    if (!errMsg.includes('MALFORMED_INPUT_ASSET')) {
+      throw new Error(`Expected MALFORMED_INPUT_ASSET, got: ${errMsg}`);
+    }
+  });
+
+  await assertCase('T-G4-3-04: FFmpeg execution failure fails closed without registering media asset', async () => {
+    const brokenAdapter = new FfmpegTier1RenderAdapter({
+      ffmpegBin: 'nonexistent_ffmpeg_binary_xyz',
+      workDir: path.join(rootDir, 'artifacts_media')
+    });
+    let threw = false;
+    try {
+      await brokenAdapter.renderVerticalMaster({ contentId: 'CNT-FFMPEG-FAIL', durationSec: 2 });
+    } catch {
+      threw = true;
+    }
+    if (!threw) throw new Error('Expected broken FFmpeg execution to throw');
+  });
+
+  // T-G4-3-05: ffprobe failure and invalid technical QA metadata fail closed to in_review
+  await assertCase('T-G4-3-05: ffprobe failure and invalid technical QA metadata fail closed to in_review', async () => {
+    const corruptFile = path.join(rootDir, 'artifacts_media', 'corrupt_not_mp4.bin');
+    fs.mkdirSync(path.dirname(corruptFile), { recursive: true });
+    fs.writeFileSync(corruptFile, 'NOT_A_VALID_VIDEO_FILE');
+
+    let probeThrew = false;
+    try {
+      probeMediaWithFfprobe(corruptFile);
+    } catch {
+      probeThrew = true;
+    }
+    if (!probeThrew) throw new Error('Expected ffprobe on corrupt file to throw');
+
+    const badMetaRes = await fetch(`${BASE_URL}/api/v1/g4/render/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: g4ReadyContentId,
+        businessUnitId: 'MAYURIX',
+        storageBackend: 'local_ci_artifact',
+        storageRef: 'ci-artifact://bad_720p.mp4',
+        sha256Digest: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        byteSize: 1024,
+        technicalMetadata: {
+          codecVideo: 'vp9',
+          codecAudio: 'opus',
+          widthPx: 720,
+          heightPx: 1280,
+          fps: 15,
+          durationMs: 2000,
+          captionsVerified: false
+        }
+      })
+    });
+    if (badMetaRes.status !== 422) throw new Error(`Expected 422 on invalid ffprobe metadata, got ${badMetaRes.status}`);
+    const badData = await badMetaRes.json();
+    if (badData.status !== 'in_review' || badData.qaState !== 'failed' || !badData.approvalId) {
+      throw new Error(`Expected in_review + failed + approvalId, got: ${JSON.stringify(badData)}`);
+    }
+  });
+
+  // T-G4-3-06: Unsafe input / command-injection attempt rejected
+  await assertCase('T-G4-3-06: Unsafe caption / command-injection attempt rejected in precheck and renderer', async () => {
+    const injRes = await fetch(`${BASE_URL}/api/v1/g4/render/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: g4ReadyContentId,
+        businessUnitId: 'MAYURIX',
+        captions: [{ startSec: 0, endSec: 2, text: 'Hello $(rm -rf /) && cat /etc/passwd' }]
+      })
+    });
+    if (injRes.status !== 422) throw new Error(`Expected 422 on command injection caption, got ${injRes.status}`);
+
+    const adapter = new FfmpegTier1RenderAdapter({ workDir: path.join(rootDir, 'artifacts_media') });
+    let rendererBlocked = false;
+    try {
+      await adapter.renderVerticalMaster({
+        contentId: 'CNT-INJ',
+        durationSec: 2,
+        captions: [{ startSec: 0, endSec: 2, text: 'Malicious; `whoami` | ls' }]
+      });
+    } catch (e) {
+      if (String(e).includes('UNSAFE_RENDER_INPUT')) rendererBlocked = true;
+    }
+    if (!rendererBlocked) throw new Error('Expected renderer to reject shell metacharacters');
+  });
+
+  // T-G4-3-07: Business-unit isolation enforced on render/prepare
+  await assertCase('T-G4-3-07: Business-unit isolation enforced on render/prepare', async () => {
+    const crossRes = await fetch(`${BASE_URL}/api/v1/g4/render/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: g4ReadyContentId,
+        businessUnitId: 'SKANDORA'
+      })
+    });
+    if (crossRes.status !== 403) throw new Error(`Expected 403 on cross-unit render/prepare, got ${crossRes.status}`);
+  });
+
+  // T-G4-3-08: Paid-provider rejection enforced in adapter and render/prepare
+  await assertCase('T-G4-3-08: Paid media providers strictly rejected with PAID_MEDIA_PROVIDER_DISABLED', async () => {
+    const paidAdapter = new ZeroCostMediaProviderAdapter({
+      providerId: 'paid_runway_gen3',
+      isPaidProvider: true,
+      externalPaidApisEnabled: false
+    });
+    let adapterBlocked = false;
+    try {
+      await paidAdapter.generateAsset({
+        modality: 'video',
+        prompt: 'Test video',
+        businessUnitId: 'MAYURIX',
+        maxCostMyrSen: 500
+      });
+    } catch (e) {
+      if (String(e).includes('PAID_MEDIA_PROVIDER_DISABLED')) adapterBlocked = true;
+    }
+    if (!adapterBlocked) throw new Error('Expected paid adapter to throw PAID_MEDIA_PROVIDER_DISABLED');
+
+    const paidApiRes = await fetch(`${BASE_URL}/api/v1/g4/render/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: g4ReadyContentId,
+        businessUnitId: 'MAYURIX',
+        isPaidProvider: true
+      })
+    });
+    if (paidApiRes.status !== 422) throw new Error(`Expected 422 on paid provider render/prepare, got ${paidApiRes.status}`);
+    const paidData = await paidApiRes.json();
+    if (!paidData.defects.some(d => d.includes('PAID_MEDIA_PROVIDER_DISABLED'))) {
+      throw new Error(`Expected PAID_MEDIA_PROVIDER_DISABLED, got: ${JSON.stringify(paidData.defects)}`);
+    }
   });
 
   console.log(`\n======================================================================`);

@@ -51,6 +51,14 @@ jobs:
       - name: Build Monorepo & Portal Bundle
         run: node ./scripts/run_build.js
 
+      - name: Ensure FFmpeg & ffprobe Available for G4.3 Render Verification
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+
       - name: Run Genuine Local HTTP & Worker Test Suite
         run: node ./scripts/test_live_http_endpoints.js
 

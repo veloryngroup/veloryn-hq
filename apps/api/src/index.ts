@@ -69,6 +69,11 @@ import {
 	prepareMayurixProductionPipeline,
 	prepareSkandoraProductionPipeline,
 } from "./media_pipelines.js";
+import {
+	getMediaAssetsFromD1,
+	registerRenderedMasterInD1,
+	validateBeforeRender,
+} from "./media_engine.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -1528,6 +1533,62 @@ export default {
 				const status = msg.includes("BUSINESS_UNIT_ISOLATION_VIOLATION") ? 403 : 400;
 				return new Response(JSON.stringify({ error: msg }), { status, headers });
 			}
+		}
+
+		if (path === "/api/v1/g4/media-assets" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ mediaAssets: [] }), { headers });
+			const mediaAssets = await getMediaAssetsFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ mediaAssets, count: mediaAssets.length }), { headers });
+		}
+
+		if (path === "/api/v1/g4/render/prepare" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.contentId || !body?.businessUnitId) {
+				return new Response(JSON.stringify({ error: "MISSING_RENDER_PREPARE_FIELDS" }), { status: 400, headers });
+			}
+			const precheck = await validateBeforeRender(env.DB as D1Database, {
+				contentId: String(body.contentId),
+				businessUnitId: body.businessUnitId as "MAYURIX" | "SKANDORA",
+				providerId: body.providerId ? String(body.providerId) : undefined,
+				isPaidProvider: Boolean(body.isPaidProvider),
+				captions: Array.isArray(body.captions) ? (body.captions as Array<{ startSec: number; endSec: number; text: string }>) : undefined,
+			});
+			const status = precheck.allowed
+				? 200
+				: precheck.defects.some((d) => d.includes("BUSINESS_UNIT_ISOLATION_VIOLATION"))
+				? 403
+				: 422;
+			return new Response(JSON.stringify(precheck), { status, headers });
+		}
+
+		if (path === "/api/v1/g4/render/complete" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.contentId || !body?.businessUnitId || !body?.storageRef || !body?.sha256Digest) {
+				return new Response(JSON.stringify({ error: "MISSING_RENDER_COMPLETE_FIELDS" }), { status: 400, headers });
+			}
+			const result = await registerRenderedMasterInD1(env.DB as D1Database, {
+				contentId: String(body.contentId),
+				businessUnitId: body.businessUnitId as "MAYURIX" | "SKANDORA",
+				storageBackend: (body.storageBackend as "local_ci_artifact" | "r2_bucket" | "cloud_render_worker" | "external_signed_ref") || "local_ci_artifact",
+				storageRef: String(body.storageRef),
+				sha256Digest: String(body.sha256Digest),
+				byteSize: typeof body.byteSize === "number" ? body.byteSize : 0,
+				sourceProvider: String(body.sourceProvider || "ffmpeg_tier1_zero_cost"),
+				technicalMetadata: body.technicalMetadata as {
+					codecVideo: string;
+					codecAudio: string;
+					widthPx: number;
+					heightPx: number;
+					fps: number;
+					durationMs: number;
+					captionsVerified: boolean;
+				} | undefined,
+				captionText: body.captionText ? String(body.captionText) : undefined,
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify(result), { status: result.success ? 201 : 422, headers });
 		}
 
 		if (path === "/api/v1/publications" && method === "POST") {
