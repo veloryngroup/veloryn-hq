@@ -148,9 +148,20 @@ export async function getFinancialSummaryFromD1(db: D1Database): Promise<Financi
   const rawCapital = Number(capitalRow?.total ?? 0);
   const totalCapitalMyrSen = Math.min(HARD_CEILING_MYR_SEN, rawCapital > 0 ? rawCapital : HARD_CEILING_MYR_SEN);
 
-  // 2. Outstanding Allowance Reservations: includes ALL allowances until explicitly reconciled
+  // 2. Outstanding Allowance Reservations: sum ONLY active allowances and active ('reserved') reservations.
+  //    Released/settled spend_reservations and non-active allowances are never counted as active reservations.
   const reservedRow = await db
-    .prepare('SELECT COALESCE(SUM(reserved_myr_sen), 0) as total_reserved FROM allowances')
+    .prepare(
+      `SELECT COALESCE(SUM(
+        CASE
+          WHEN EXISTS (SELECT 1 FROM spend_reservations sr WHERE sr.allowance_id = a.id)
+          THEN COALESCE((SELECT SUM(sr2.buffered_cost_myr_sen) FROM spend_reservations sr2 WHERE sr2.allowance_id = a.id AND sr2.status = 'reserved'), 0)
+          ELSE a.reserved_myr_sen
+        END
+      ), 0) as total_reserved
+      FROM allowances a
+      WHERE a.status = 'active'`
+    )
     .first<{ total_reserved: number }>();
   const reservedMyrSen = Number(reservedRow?.total_reserved ?? 0);
 

@@ -1002,7 +1002,11 @@ export const App: React.FC = () => {
 					<div className="metric-value">
 						RM {(finance ? finance.reservedMyrSen / 100 : 0).toFixed(2)}
 					</div>
-					<div className="metric-sub">Released to RM0.00 in G3</div>
+					<div className="metric-sub">
+						{finance && finance.reservedMyrSen > 0
+							? "Active hold pending reconciliation"
+							: "Released to RM0.00 (All Holds Cleared)"}
+					</div>
 				</div>
 				<div className="metric-card">
 					<div className="metric-label">External Realized Spend</div>

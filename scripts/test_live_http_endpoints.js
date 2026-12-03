@@ -3628,6 +3628,58 @@ async function runTestSuite() {
     }
   });
 
+  // T-G4-5-02: Released/cancelled/test reservations are NOT counted as active reservations
+  await assertCase('T-G4-5-02: Released/test reservations are excluded from activeReservations and cash is RM200.00', async () => {
+    const finBefore = await (await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    })).json();
+
+    // Create a test reservation on ALW-TEST-001 via normal reserve API
+    const resReq = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        allowanceId: 'ALW-TEST-001',
+        businessUnitId: 'HQ',
+        estimatedCostMyrSen: 200,
+        idempotencyKey: `IDEMP-G45-FIN-${Date.now()}`
+      })
+    });
+    if (resReq.status !== 201) {
+      throw new Error(`Expected 201 reserving on ALW-TEST-001, got ${resReq.status}: ${await resReq.text()}`);
+    }
+
+    // Reconcile active reservation on ALW-TEST-001 via normal lifecycle (status = 'released')
+    sqliteDb.prepare("UPDATE spend_reservations SET status = 'released', settled_at_utc = ? WHERE allowance_id = 'ALW-TEST-001' AND status = 'reserved'").run(new Date().toISOString());
+
+    const alwRow = sqliteDb.prepare("SELECT reserved_myr_sen FROM allowances WHERE id = 'ALW-TEST-001'").get();
+    if (alwRow.reserved_myr_sen !== 0) {
+      throw new Error(`Expected trg_spend_reservations_after_release to reset ALW-TEST-001 reserved_myr_sen to 0, got ${alwRow.reserved_myr_sen}`);
+    }
+
+    // Historical spend_reservations rows must remain preserved (not deleted)
+    const histCount = sqliteDb.prepare("SELECT COUNT(*) AS cnt FROM spend_reservations WHERE allowance_id = 'ALW-TEST-001' AND status = 'released'").get().cnt;
+    if (histCount < 1) {
+      throw new Error(`Expected historical released spend_reservations rows to be preserved, got ${histCount}`);
+    }
+
+    const finAfter = await (await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    })).json();
+    if (finAfter.reservedMyrSen !== finBefore.reservedMyrSen) {
+      throw new Error(`Expected released reservation to be excluded (back to ${finBefore.reservedMyrSen}), got ${finAfter.reservedMyrSen}`);
+    }
+
+    // Also release any remaining test reservations in local test DB and verify full RM200.00 restoration
+    sqliteDb.prepare("UPDATE spend_reservations SET status = 'released', settled_at_utc = ? WHERE status = 'reserved'").run(new Date().toISOString());
+    const finClean = await (await fetch(`${BASE_URL}/api/v1/finance/summary`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    })).json();
+    if (finClean.totalCapitalMyrSen !== 20000 || finClean.spentMyrSen !== 0 || finClean.reservedMyrSen !== 0 || finClean.availableCashMyrSen !== 20000) {
+      throw new Error(`Expected RM200.00 ceiling, RM0.00 spent, RM0.00 reserved, RM200.00 available, got: ${JSON.stringify(finClean)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);
