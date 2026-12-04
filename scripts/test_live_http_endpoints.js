@@ -3835,8 +3835,8 @@ async function runTestSuite() {
 
     const batch = {
       messages: [
-        { id: 'msg-g5-1', body: { jobId: 'JOB-G5-1', type: 'G5_DISTRIBUTION_PREP', idempotencyKey: qKey, isPaidOperation: false, isPublishing: false, payload: { contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX' } }, ack: () => {}, retry: () => {} },
-        { id: 'msg-g5-2', body: { jobId: 'JOB-G5-2', type: 'G5_DISTRIBUTION_PREP', idempotencyKey: qKey, isPaidOperation: false, isPublishing: false, payload: { contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX' } }, ack: () => {}, retry: () => {} }
+        { id: 'msg-g5-1', body: { jobId: 'JOB-G5-1', type: 'G5_DISTRIBUTION_PREP', idempotencyKey: qKey, isPaidOperation: false, isPublishing: false, payload: { contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX' } }, ack: () => { }, retry: () => { } },
+        { id: 'msg-g5-2', body: { jobId: 'JOB-G5-2', type: 'G5_DISTRIBUTION_PREP', idempotencyKey: qKey, isPaidOperation: false, isPublishing: false, payload: { contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX' } }, ack: () => { }, retry: () => { } }
       ]
     };
     await worker.queue(batch, currentEnv);
@@ -3902,6 +3902,110 @@ async function runTestSuite() {
       body: JSON.stringify({ type: 'G5_DISTRIBUTION_PREP', contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX', isPublishing: true })
     });
     if (pubRes.status !== 403) throw new Error(`Expected 403 blocking public publishing in G5.1, got ${pubRes.status}`);
+  });
+
+  // T-G5-1-07: Explicit G5_DISTRIBUTION_PREP queue outcome handling (kill-switch retry, permanent block, and no duplicates)
+  await assertCase('T-G5-1-07: G5 queue handles kill-switch retry, permanent validation block, and zero duplicate packages', async () => {
+    const qPauseKey = `G5-Q-PAUSE-${Date.now()}`;
+
+    // 1. Engage publishing kill switch -> queued G5 job must NOT complete; must retry and remain queued
+    await fetch(`${BASE_URL}/api/v1/system/pause-publishing`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    let pauseAck = 0;
+    let pauseRetry = 0;
+    await worker.queue({
+      messages: [{
+        id: 'msg-g5-pause-1',
+        body: {
+          jobId: 'JOB-G5-PAUSE-1',
+          type: 'G5_DISTRIBUTION_PREP',
+          idempotencyKey: qPauseKey,
+          isPaidOperation: false,
+          isPublishing: false,
+          payload: { contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX' }
+        },
+        ack: () => { pauseAck++; },
+        retry: () => { pauseRetry++; }
+      }]
+    }, currentEnv);
+
+    if (pauseRetry !== 1 || pauseAck !== 0) {
+      throw new Error(`Expected retry=1, ack=0 when kill switch active, got retry=${pauseRetry}, ack=${pauseAck}`);
+    }
+    const pausedJob = sqliteDb.prepare('SELECT status, error_code FROM jobs WHERE idempotency_key = ?').get(qPauseKey);
+    if (!pausedJob || pausedJob.status !== 'queued' || pausedJob.error_code !== 'PUBLISHING_KILL_SWITCH_ACTIVE') {
+      throw new Error(`Expected job queued with PUBLISHING_KILL_SWITCH_ACTIVE, got: ${JSON.stringify(pausedJob)}`);
+    }
+    const pkgWhilePaused = sqliteDb.prepare('SELECT COUNT(*) AS cnt FROM distribution_packages WHERE idempotency_key = ?').get(qPauseKey).cnt;
+    if (pkgWhilePaused !== 0) throw new Error(`Expected 0 distribution_packages while paused, got ${pkgWhilePaused}`);
+
+    // 2. Reset kill switch -> retry succeeds, completes job, ACKs, and creates exactly 1 package
+    await fetch(`${BASE_URL}/api/v1/system/emergency-reset`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    let resumeAck = 0;
+    let resumeRetry = 0;
+    const resumeMsg = {
+      id: 'msg-g5-resume-1',
+      body: {
+        jobId: 'JOB-G5-PAUSE-1',
+        type: 'G5_DISTRIBUTION_PREP',
+        idempotencyKey: qPauseKey,
+        isPaidOperation: false,
+        isPublishing: false,
+        payload: { contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX' }
+      },
+      ack: () => { resumeAck++; },
+      retry: () => { resumeRetry++; }
+    };
+    await worker.queue({ messages: [resumeMsg] }, currentEnv);
+    // Re-deliver duplicate retry -> must still ACK without creating duplicate package
+    await worker.queue({ messages: [resumeMsg] }, currentEnv);
+
+    if (resumeAck !== 2 || resumeRetry !== 0) {
+      throw new Error(`Expected ack=2, retry=0 on resume + duplicate retry, got ack=${resumeAck}, retry=${resumeRetry}`);
+    }
+    const completedJob = sqliteDb.prepare('SELECT status FROM jobs WHERE idempotency_key = ?').get(qPauseKey);
+    if (!completedJob || completedJob.status !== 'completed') {
+      throw new Error(`Expected job completed after kill-switch reset, got: ${JSON.stringify(completedJob)}`);
+    }
+    const pkgAfterResume = sqliteDb.prepare('SELECT COUNT(*) AS cnt FROM distribution_packages WHERE idempotency_key = ?').get(qPauseKey).cnt;
+    if (pkgAfterResume !== 1) throw new Error(`Expected exactly 1 distribution_packages row after retry, got ${pkgAfterResume}`);
+
+    // 3. Permanent validation failure (CNT-SKANDORA-G45-01 is shot_plan_ready) -> blocked, not completed, audited
+    const qPermKey = `G5-Q-PERM-${Date.now()}`;
+    let permAck = 0;
+    let permRetry = 0;
+    await worker.queue({
+      messages: [{
+        id: 'msg-g5-perm-1',
+        body: {
+          jobId: 'JOB-G5-PERM-1',
+          type: 'G5_DISTRIBUTION_PREP',
+          idempotencyKey: qPermKey,
+          isPaidOperation: false,
+          isPublishing: false,
+          payload: { contentId: 'CNT-SKANDORA-G45-01', businessUnitId: 'SKANDORA' }
+        },
+        ack: () => { permAck++; },
+        retry: () => { permRetry++; }
+      }]
+    }, currentEnv);
+
+    if (permAck !== 1 || permRetry !== 0) {
+      throw new Error(`Expected ack=1, retry=0 on permanent validation block, got ack=${permAck}, retry=${permRetry}`);
+    }
+    const permJob = sqliteDb.prepare('SELECT status, error_code FROM jobs WHERE idempotency_key = ?').get(qPermKey);
+    if (!permJob || permJob.status !== 'blocked' || !String(permJob.error_code || '').includes('CONTENT_NOT_READY_FOR_DISTRIBUTION')) {
+      throw new Error(`Expected job status=blocked with CONTENT_NOT_READY_FOR_DISTRIBUTION, got: ${JSON.stringify(permJob)}`);
+    }
+    const permAudit = sqliteDb.prepare("SELECT event_type, outcome FROM event_log WHERE correlation_id = ?").get(`CORR-Q-${qPermKey}`);
+    if (!permAudit || permAudit.event_type !== 'media.g5.queue_distribution_blocked_permanent' || permAudit.outcome !== 'blocked') {
+      throw new Error(`Expected permanent block audit event, got: ${JSON.stringify(permAudit)}`);
+    }
   });
 
   console.log(`\n======================================================================`);

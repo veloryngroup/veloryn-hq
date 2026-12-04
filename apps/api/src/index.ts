@@ -28,6 +28,7 @@ import {
 	type D1Database,
 	decideApprovalInD1,
 	failJobInD1,
+	blockJobPermanentlyInD1,
 	getAgentMemoriesFromD1,
 	getAgentMetricsFromD1,
 	getAgentsFromD1,
@@ -1905,17 +1906,72 @@ export default {
 								contentId: String(body.payload.contentId),
 								businessUnitId: (body.payload.businessUnitId as "MAYURIX" | "SKANDORA") || "MAYURIX",
 							});
-						} else if (body.type === "G5_DISTRIBUTION_PREP" && body.payload?.contentId) {
+						} else if (body.type === "G5_DISTRIBUTION_PREP") {
+							if (!body.payload?.contentId) {
+								await blockJobPermanentlyInD1(
+									env.DB as D1Database,
+									body.idempotencyKey,
+									"MISSING_CONTENT_ID",
+								);
+								message.ack();
+								continue;
+							}
+							const businessUnitId = (body.payload.businessUnitId as "MAYURIX" | "SKANDORA") || "MAYURIX";
 							const prep = await prepareDistributionPackageInD1(env.DB as D1Database, {
 								contentId: String(body.payload.contentId),
-								businessUnitId: (body.payload.businessUnitId as "MAYURIX" | "SKANDORA") || "MAYURIX",
+								businessUnitId,
 								targetChannelType: body.payload.targetChannelType ? String(body.payload.targetChannelType) : undefined,
 								affiliateLinkId: body.payload.affiliateLinkId ? String(body.payload.affiliateLinkId) : undefined,
 								idempotencyKey: body.idempotencyKey,
 								actorId: "AG-DIST-001",
 							});
 							if (!prep.success) {
-								console.warn(`[QUEUE_G5_DIST_BLOCKED] ${body.payload.contentId}: ${prep.error}`);
+								const errMsg = String(prep.error || "G5_DISTRIBUTION_PREP_BLOCKED");
+								const isRetryableOperationalPause =
+									prep.status === "blocked_kill_switch" ||
+									errMsg.includes("PUBLISHING_KILL_SWITCH_ACTIVE");
+
+								if (isRetryableOperationalPause) {
+									console.warn(`[QUEUE_G5_DIST_PAUSED] ${body.payload.contentId}: ${errMsg}`);
+									await failJobInD1(
+										env.DB as D1Database,
+										body.idempotencyKey,
+										"PUBLISHING_KILL_SWITCH_ACTIVE",
+									);
+									message.retry();
+									continue;
+								}
+
+								// Permanent validation failure: mark job blocked, record audit trail, do NOT complete
+								console.warn(`[QUEUE_G5_DIST_BLOCKED_PERMANENT] ${body.payload.contentId}: ${errMsg}`);
+								await blockJobPermanentlyInD1(
+									env.DB as D1Database,
+									body.idempotencyKey,
+									errMsg.slice(0, 120),
+								);
+								const lastEvt = await (env.DB as D1Database)
+									.prepare("SELECT event_digest FROM event_log ORDER BY rowid DESC LIMIT 1")
+									.first<{ event_digest: string }>();
+								const { statement: auditStmt } = await prepareAuditEventStatement(
+									env.DB as D1Database,
+									{
+										eventType: "media.g5.queue_distribution_blocked_permanent",
+										actorType: "system",
+										actorId: "AG-DIST-001",
+										businessUnitId,
+										correlationId: `CORR-Q-${body.idempotencyKey}`,
+										payload: {
+											contentId: String(body.payload.contentId),
+											idempotencyKey: body.idempotencyKey,
+											error: errMsg,
+										},
+										outcome: "blocked",
+									},
+									lastEvt?.event_digest || "GENESIS_DIGEST_VELORYN_G1_ACCEPTED",
+								);
+								await auditStmt.run();
+								message.ack();
+								continue;
 							}
 						}
 						const completed = await completeJobInD1(

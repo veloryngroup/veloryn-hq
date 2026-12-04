@@ -725,6 +725,14 @@ export async function failJobInD1(db: D1Database, idempotencyKey: string, errorC
   return { retried: true, deadLetter: false };
 }
 
+export async function blockJobPermanentlyInD1(db: D1Database, idempotencyKey: string, errorCode: string): Promise<void> {
+  const now = new Date().toISOString();
+  await db
+    .prepare("UPDATE jobs SET status = 'blocked', error_code = ?, updated_at_utc = ? WHERE idempotency_key = ?")
+    .bind(errorCode, now, idempotencyKey)
+    .run();
+}
+
 export async function recoverStalledJobsInD1(
   db: D1Database,
   timeoutMinutes = 10
