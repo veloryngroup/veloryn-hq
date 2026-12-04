@@ -175,6 +175,11 @@ export async function storeEncryptedTokenInD1(
 			`BUSINESS_UNIT_ISOLATION_VIOLATION: Account ${params.socialAccountId} belongs to ${account.business_unit_id}, expected ${params.businessUnitId}.`
 		);
 	}
+	if (account.platform !== params.platform) {
+		throw new Error(
+			`PLATFORM_BINDING_MISMATCH: Account ${params.socialAccountId} is bound to platform "${account.platform}", expected "${params.platform}".`
+		);
+	}
 
 	const aad = `${params.socialAccountId}|${params.businessUnitId}|${params.platform}`;
 	const { ivB64, ciphertextB64 } = await encryptAesGcm(
@@ -271,6 +276,24 @@ export async function retrieveDecryptedTokenFromD1(
 	if (row.business_unit_id !== params.businessUnitId) {
 		throw new Error(`BUSINESS_UNIT_ISOLATION_VIOLATION: Vault ${row.id} belongs to ${row.business_unit_id}.`);
 	}
+	if (row.platform !== params.platform) {
+		throw new Error(
+			`PLATFORM_BINDING_MISMATCH: Vault ${row.id} is bound to platform "${row.platform}", expected "${params.platform}".`
+		);
+	}
+	const account = await db
+		.prepare('SELECT id, business_unit_id, platform, status FROM social_accounts WHERE id = ?')
+		.bind(params.socialAccountId)
+		.first<{ id: string; business_unit_id: string; platform: string; status: string }>();
+	if (!account || account.status === 'revoked') {
+		throw new Error(`SOCIAL_ACCOUNT_NOT_ACTIVE: ${params.socialAccountId}`);
+	}
+	if (account.business_unit_id !== params.businessUnitId) {
+		throw new Error(`BUSINESS_UNIT_ISOLATION_VIOLATION: Account ${account.id} belongs to ${account.business_unit_id}.`);
+	}
+	if (account.platform !== params.platform) {
+		throw new Error(`PLATFORM_BINDING_MISMATCH: Account ${account.id} is bound to platform "${account.platform}".`);
+	}
 
 	const aad = `${row.social_account_id}|${row.business_unit_id}|${row.platform}`;
 	const plainJson = await decryptAesGcm(encryptionKey, row.iv_b64, row.ciphertext_b64, aad);
@@ -353,6 +376,26 @@ export async function createOAuthPkceSessionInD1(
 	codeChallengeMethod: 'S256';
 	expiresAtUtc: string;
 }> {
+	if (params.accountId) {
+		const account = await db
+			.prepare('SELECT id, business_unit_id, platform FROM social_accounts WHERE id = ?')
+			.bind(params.accountId)
+			.first<{ id: string; business_unit_id: string; platform: string }>();
+		if (!account) {
+			throw new Error(`SOCIAL_ACCOUNT_NOT_FOUND: ${params.accountId}`);
+		}
+		if (account.business_unit_id !== params.businessUnitId) {
+			throw new Error(
+				`BUSINESS_UNIT_ISOLATION_VIOLATION: Account ${params.accountId} belongs to ${account.business_unit_id}, expected ${params.businessUnitId}.`
+			);
+		}
+		if (account.platform !== params.platform) {
+			throw new Error(
+				`PLATFORM_BINDING_MISMATCH: Account ${params.accountId} is bound to platform "${account.platform}", expected "${params.platform}".`
+			);
+		}
+	}
+
 	const codeVerifier = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 	const challengeBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(codeVerifier));
 	const codeChallenge = bytesToBase64Url(new Uint8Array(challengeBuf));
@@ -419,6 +462,7 @@ export async function verifyAndConsumeOAuthCallbackInD1(
 		state: string;
 		businessUnitId: 'HQ' | 'MAYURIX' | 'SKANDORA';
 		platform: string;
+		targetAccountId?: string;
 		expectedNonce?: string;
 	}
 ): Promise<{
@@ -463,6 +507,24 @@ export async function verifyAndConsumeOAuthCallbackInD1(
 	}
 	if (row.business_unit_id !== params.businessUnitId || row.platform !== params.platform) {
 		return { valid: false, error: 'OAUTH_BINDING_MISMATCH' };
+	}
+	if (row.account_id && params.targetAccountId && row.account_id !== params.targetAccountId) {
+		return { valid: false, error: 'OAUTH_ACCOUNT_BINDING_MISMATCH' };
+	}
+	if (params.targetAccountId) {
+		const targetAcc = await db
+			.prepare('SELECT id, business_unit_id, platform FROM social_accounts WHERE id = ?')
+			.bind(params.targetAccountId)
+			.first<{ id: string; business_unit_id: string; platform: string }>();
+		if (!targetAcc) {
+			return { valid: false, error: 'SOCIAL_ACCOUNT_NOT_FOUND' };
+		}
+		if (targetAcc.business_unit_id !== params.businessUnitId) {
+			return { valid: false, error: 'BUSINESS_UNIT_ISOLATION_VIOLATION' };
+		}
+		if (targetAcc.platform !== params.platform) {
+			return { valid: false, error: 'PLATFORM_BINDING_MISMATCH' };
+		}
 	}
 	if (params.expectedNonce && row.nonce !== params.expectedNonce) {
 		return { valid: false, error: 'OAUTH_NONCE_MISMATCH' };

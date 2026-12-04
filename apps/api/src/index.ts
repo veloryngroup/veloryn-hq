@@ -1877,7 +1877,9 @@ export default {
 				});
 				return new Response(JSON.stringify({ success: true, ...session }), { status: 201, headers });
 			} catch (err) {
-				return new Response(JSON.stringify({ success: false, error: (err as Error).message }), { status: 500, headers });
+				const msg = (err as Error).message;
+				const status = msg.includes("TOKEN_ENCRYPTION_KEY") ? 500 : 403;
+				return new Response(JSON.stringify({ success: false, error: msg }), { status, headers });
 			}
 		}
 
@@ -1892,6 +1894,7 @@ export default {
 					state: String(body.state),
 					businessUnitId: String(body.businessUnitId) as "HQ" | "MAYURIX" | "SKANDORA",
 					platform: String(body.platform),
+					targetAccountId: String(body.socialAccountId),
 					expectedNonce: body.nonce ? String(body.nonce) : undefined,
 				});
 				if (!verified.valid) {

@@ -18,7 +18,7 @@ import { executeModelInference, calculateNeuronsConsumed, estimateWorstCaseNeuro
 import { executeAgentTask, validateDeliverableQuality } from '../dist/apps/api/src/workforce.js';
 import { getPromptTemplateFromD1, listActivePromptsFromD1, G4_CANONICAL_PROMPT_IDS } from '../dist/apps/api/src/prompts.js';
 import { ZeroCostMediaProviderAdapter, PortableMediaStorageAdapter } from '../dist/apps/api/src/media_engine.js';
-import { encryptAesGcm, decryptAesGcm, retrieveDecryptedTokenFromD1 } from '../dist/apps/api/src/token_vault.js';
+import { encryptAesGcm, decryptAesGcm, retrieveDecryptedTokenFromD1, storeEncryptedTokenInD1 } from '../dist/apps/api/src/token_vault.js';
 import { getMockPlatformAdapter } from '../dist/apps/api/src/adapters.js';
 import { FfmpegTier1RenderAdapter, probeMediaWithFfprobe } from './ffmpeg_renderer.mjs';
 
@@ -4302,6 +4302,144 @@ async function runTestSuite() {
         throw new Error(`Unexpected mock draft result for ${platform}: ${JSON.stringify(res)}`);
       }
     }
+    delete currentEnv.TOKEN_ENCRYPTION_KEY;
+  });
+
+  // T-G5-2-07: Immutable provider/platform and OAuth account/BU binding enforcement
+  await assertCase('T-G5-2-07: Immutable platform, BU, and OAuth account binding fails closed with zero vault mutations', async () => {
+    currentEnv.TOKEN_ENCRYPTION_KEY = g52TestKey;
+
+    const ytAccA = (await (await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', platform: 'youtube', opaqueAccountRef: 'mock-yt-bind-a' })
+    })).json()).account.id;
+
+    const ytAccB = (await (await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', platform: 'youtube', opaqueAccountRef: 'mock-yt-bind-b' })
+    })).json()).account.id;
+
+    const ttAcc = (await (await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', platform: 'tiktok', opaqueAccountRef: 'mock-tt-bind' })
+    })).json()).account.id;
+
+    const skAcc = (await (await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'SKANDORA', platform: 'youtube', opaqueAccountRef: 'mock-sk-yt-bind' })
+    })).json()).account.id;
+
+    // 1. YouTube account + TikTok token/platform request -> rejected with PLATFORM_BINDING_MISMATCH
+    let ytWithTtFailed = false;
+    try {
+      await storeEncryptedTokenInD1(currentEnv.DB, g52TestKey, {
+        socialAccountId: ytAccA,
+        businessUnitId: 'MAYURIX',
+        platform: 'tiktok',
+        payload: { accessToken: 'bad', tokenType: 'Bearer', scopes: [], issuedAtUtc: new Date().toISOString() }
+      });
+    } catch (err) {
+      ytWithTtFailed = String(err.message).includes('PLATFORM_BINDING_MISMATCH');
+    }
+    if (!ytWithTtFailed) throw new Error('Expected PLATFORM_BINDING_MISMATCH for YouTube account + TikTok token');
+
+    // 2. TikTok account + YouTube token/platform request -> rejected with PLATFORM_BINDING_MISMATCH
+    let ttWithYtFailed = false;
+    try {
+      await storeEncryptedTokenInD1(currentEnv.DB, g52TestKey, {
+        socialAccountId: ttAcc,
+        businessUnitId: 'MAYURIX',
+        platform: 'youtube',
+        payload: { accessToken: 'bad', tokenType: 'Bearer', scopes: [], issuedAtUtc: new Date().toISOString() }
+      });
+    } catch (err) {
+      ttWithYtFailed = String(err.message).includes('PLATFORM_BINDING_MISMATCH');
+    }
+    if (!ttWithYtFailed) throw new Error('Expected PLATFORM_BINDING_MISMATCH for TikTok account + YouTube token');
+
+    // 3. OAuth PKCE start rejects mismatched account platform
+    const badStartRes = await fetch(`${BASE_URL}/api/v1/g5/oauth/pkce/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        platform: 'tiktok',
+        accountId: ytAccA,
+        redirectUri: 'https://veloryn-portal.pages.dev/oauth/cb'
+      })
+    });
+    if (badStartRes.status !== 403 || !(await badStartRes.json()).error?.includes('PLATFORM_BINDING_MISMATCH')) {
+      throw new Error('Expected 403 PLATFORM_BINDING_MISMATCH on PKCE start for mismatched account platform');
+    }
+
+    // 4. OAuth session created for Account A cannot attach credentials to Account B
+    const pkceA = await (await fetch(`${BASE_URL}/api/v1/g5/oauth/pkce/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        platform: 'youtube',
+        accountId: ytAccA,
+        redirectUri: 'https://veloryn-portal.pages.dev/oauth/cb'
+      })
+    })).json();
+
+    const crossAccCb = await fetch(`${BASE_URL}/api/v1/g5/oauth/pkce/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ state: pkceA.state, businessUnitId: 'MAYURIX', platform: 'youtube', socialAccountId: ytAccB })
+    });
+    if (crossAccCb.status !== 400 || !(await crossAccCb.json()).error?.includes('OAUTH_ACCOUNT_BINDING_MISMATCH')) {
+      throw new Error('Expected 400 OAUTH_ACCOUNT_BINDING_MISMATCH when attaching Account A session to Account B');
+    }
+
+    // 5. OAuth session created for MAYURIX cannot attach credentials to SKANDORA
+    const crossBuCb = await fetch(`${BASE_URL}/api/v1/g5/oauth/pkce/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ state: pkceA.state, businessUnitId: 'SKANDORA', platform: 'youtube', socialAccountId: skAcc })
+    });
+    if (crossBuCb.status !== 400 || !(await crossBuCb.json()).error?.includes('OAUTH_BINDING_MISMATCH')) {
+      throw new Error('Expected 400 OAUTH_BINDING_MISMATCH when attaching MAYURIX session to SKANDORA');
+    }
+
+    // Verify ZERO active vault records created for any of the failed accounts
+    for (const accId of [ytAccA, ytAccB, ttAcc, skAcc]) {
+      const cnt = sqliteDb.prepare("SELECT COUNT(*) AS cnt FROM encrypted_token_vault WHERE social_account_id = ? AND status = 'active'").get(accId).cnt;
+      if (cnt !== 0) throw new Error(`Expected 0 active vault records after failed bindings for ${accId}, got ${cnt}`);
+    }
+
+    // 6. Correct account + BU + platform binding succeeds and retrieval enforces platform match
+    const okCb = await fetch(`${BASE_URL}/api/v1/g5/oauth/pkce/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ state: pkceA.state, nonce: pkceA.nonce, businessUnitId: 'MAYURIX', platform: 'youtube', socialAccountId: ytAccA })
+    });
+    if (okCb.status !== 200) throw new Error(`Expected 200 on matching Account A callback, got ${okCb.status}`);
+
+    const decOk = await retrieveDecryptedTokenFromD1(currentEnv.DB, g52TestKey, {
+      socialAccountId: ytAccA,
+      businessUnitId: 'MAYURIX',
+      platform: 'youtube'
+    });
+    if (!decOk.accessToken) throw new Error('Expected decrypted token for valid binding');
+
+    let retrieveMismatchFailed = false;
+    try {
+      await retrieveDecryptedTokenFromD1(currentEnv.DB, g52TestKey, {
+        socialAccountId: ytAccA,
+        businessUnitId: 'MAYURIX',
+        platform: 'tiktok'
+      });
+    } catch (err) {
+      retrieveMismatchFailed = String(err.message).includes('PLATFORM_BINDING_MISMATCH');
+    }
+    if (!retrieveMismatchFailed) throw new Error('Expected retrieveDecryptedTokenFromD1 to reject mismatched platform');
+
     delete currentEnv.TOKEN_ENCRYPTION_KEY;
   });
 
