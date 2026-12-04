@@ -337,6 +337,7 @@ export const App: React.FC = () => {
 		publishingEnabled: boolean;
 	} | null>(null);
 	const [connectingYouTube, setConnectingYouTube] = useState<boolean>(false);
+	const [revokingAccountId, setRevokingAccountId] = useState<string | null>(null);
 	const [youtubeInlineMsg, setYoutubeInlineMsg] = useState<string | null>(null);
 	const [mediaUnitFilter, setMediaUnitFilter] = useState<"ALL" | "MAYURIX" | "SKANDORA">("ALL");
 	const [selectedMediaContentId, setSelectedMediaContentId] = useState<string | null>(null);
@@ -2476,13 +2477,28 @@ export const App: React.FC = () => {
 				};
 
 				const handleRevokeSocialAccount = async (acc: G5SocialAccount) => {
-					const res = await authenticatedFetch(`/api/v1/g5/social-accounts/${acc.id}/revoke`, {
-						method: "POST",
-						body: JSON.stringify({ businessUnitId: acc.businessUnitId, reason: "Founder revoked in Portal" }),
-					});
-					if (res.ok) {
-						setFeedback({ message: `Revoked & disconnected ${acc.id} (publishing_mode = disabled)`, type: "info" });
-						await loadDashboardData();
+					setYoutubeInlineMsg(null);
+					setRevokingAccountId(acc.id);
+					try {
+						const res = await authenticatedFetch(`/api/v1/g5/social-accounts/${acc.id}/revoke`, {
+							method: "POST",
+							body: JSON.stringify({ businessUnitId: acc.businessUnitId, reason: "Founder revoked in Portal" }),
+						});
+						const data = await res.json().catch(() => ({}));
+						if (res.ok && data.success) {
+							setFeedback({ message: `Revoked & disconnected ${acc.id} (publishing_mode = disabled)`, type: "info" });
+							await loadDashboardData();
+						} else {
+							const msg = `Revoke failed (${res.status}): ${data.error || "Unknown error"}`;
+							setYoutubeInlineMsg(msg);
+							setFeedback({ message: msg, type: "error" });
+						}
+					} catch (err: unknown) {
+						const msg = `Revoke error: ${(err as Error).message}`;
+						setYoutubeInlineMsg(msg);
+						setFeedback({ message: msg, type: "error" });
+					} finally {
+						setRevokingAccountId(null);
 					}
 				};
 
@@ -2569,8 +2585,13 @@ export const App: React.FC = () => {
 													<td><span className={`badge ${acc.status === "active" ? "badge-green" : "badge-red"}`}>{acc.status}</span></td>
 													<td>
 														{acc.status !== "revoked" && (
-															<button type="button" className="btn btn-danger btn-sm" onClick={() => handleRevokeSocialAccount(acc)}>
-																Revoke
+															<button
+																type="button"
+																className="btn btn-danger btn-sm"
+																disabled={revokingAccountId === acc.id}
+																onClick={() => handleRevokeSocialAccount(acc)}
+															>
+																{revokingAccountId === acc.id ? "Revoking..." : "Revoke"}
 															</button>
 														)}
 													</td>
