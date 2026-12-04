@@ -4443,6 +4443,71 @@ async function runTestSuite() {
     delete currentEnv.TOKEN_ENCRYPTION_KEY;
   });
 
+  // T-G5-3A-01: Mayurix YouTube OAuth PKCE authorizeUrl generation and fail-closed credential check
+  await assertCase('T-G5-3A-01: YouTube OAuth status, PKCE authorizeUrl generation, and fail-closed code exchange', async () => {
+    const unconfRes = await fetch(`${BASE_URL}/api/v1/g5/youtube/status`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    const unconfData = await unconfRes.json();
+    if (unconfData.configured !== false) {
+      throw new Error(`Expected configured=false when secrets absent, got: ${JSON.stringify(unconfData)}`);
+    }
+
+    currentEnv.TOKEN_ENCRYPTION_KEY = g52TestKey;
+    currentEnv.YOUTUBE_CLIENT_ID = 'test-yt-client-id.apps.googleusercontent.com';
+    const confPartRes = await (await fetch(`${BASE_URL}/api/v1/g5/youtube/status`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    })).json();
+    if (confPartRes.configured !== false || !confPartRes.hasClientId || confPartRes.hasClientSecret) {
+      throw new Error(`Expected configured=false without YOUTUBE_CLIENT_SECRET, got: ${JSON.stringify(confPartRes)}`);
+    }
+
+    const startRes = await fetch(`${BASE_URL}/api/v1/g5/oauth/pkce/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        platform: 'youtube',
+        redirectUri: 'https://veloryn-portal.pages.dev/oauth/callback'
+      })
+    });
+    if (startRes.status !== 201) throw new Error(`Expected 201 on YouTube PKCE start, got ${startRes.status}`);
+    const startData = await startRes.json();
+    if (
+      !startData.authorizeUrl ||
+      !startData.authorizeUrl.includes('accounts.google.com/o/oauth2/v2/auth') ||
+      !startData.authorizeUrl.includes('code_challenge_method=S256') ||
+      !startData.authorizeUrl.includes('youtube.upload')
+    ) {
+      throw new Error(`Unexpected authorizeUrl: ${JSON.stringify(startData)}`);
+    }
+
+    // Real code callback without YOUTUBE_CLIENT_SECRET must fail closed
+    const accRes = await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', platform: 'youtube', opaqueAccountRef: '@MayurixWorlds' })
+    });
+    const accId = (await accRes.json()).account.id;
+    const cbFailRes = await fetch(`${BASE_URL}/api/v1/g5/oauth/pkce/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        code: 'fake-auth-code',
+        state: startData.state,
+        businessUnitId: 'MAYURIX',
+        platform: 'youtube',
+        socialAccountId: accId
+      })
+    });
+    if (cbFailRes.status !== 500 || !(await cbFailRes.json()).error?.includes('YOUTUBE_OAUTH_CREDENTIALS_MISSING')) {
+      throw new Error('Expected 500 YOUTUBE_OAUTH_CREDENTIALS_MISSING when YOUTUBE_CLIENT_SECRET absent');
+    }
+
+    delete currentEnv.YOUTUBE_CLIENT_ID;
+    delete currentEnv.TOKEN_ENCRYPTION_KEY;
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);

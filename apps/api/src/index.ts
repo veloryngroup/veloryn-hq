@@ -122,6 +122,8 @@ export interface Env extends AuthEnv, MonitoringEnv {
 	ALLOWED_FOUNDER_EMAILS?: string;
 	TEST_PUBLIC_KEY_PEM?: string;
 	TOKEN_ENCRYPTION_KEY?: string;
+	YOUTUBE_CLIENT_ID?: string;
+	YOUTUBE_CLIENT_SECRET?: string;
 	PUBLISHING_ENABLED?: string;
 	DB: unknown;
 	ASSETS: unknown;
@@ -1857,6 +1859,19 @@ export default {
 			return new Response(JSON.stringify(res), { status: res.success ? 200 : 403, headers });
 		}
 
+		if (path === "/api/v1/g5/youtube/status" && method === "GET") {
+			return new Response(
+				JSON.stringify({
+					configured: Boolean(env.YOUTUBE_CLIENT_ID && env.YOUTUBE_CLIENT_SECRET && env.TOKEN_ENCRYPTION_KEY),
+					hasClientId: Boolean(env.YOUTUBE_CLIENT_ID),
+					hasClientSecret: Boolean(env.YOUTUBE_CLIENT_SECRET),
+					hasEncryptionKey: Boolean(env.TOKEN_ENCRYPTION_KEY),
+					publishingEnabled: false,
+				}),
+				{ headers },
+			);
+		}
+
 		if (path === "/api/v1/g5/oauth/pkce/start" && method === "POST") {
 			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
 			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
@@ -1866,16 +1881,41 @@ export default {
 				return new Response(JSON.stringify({ error: "MISSING_OAUTH_PKCE_FIELDS" }), { status: 400, headers });
 			}
 			try {
+				const scopes = Array.isArray(body.scopes) && body.scopes.length > 0
+					? body.scopes.map(String)
+					: platform === "youtube"
+					? [
+						"https://www.googleapis.com/auth/youtube.upload",
+						"https://www.googleapis.com/auth/youtube.readonly",
+						"https://www.googleapis.com/auth/yt-analytics.readonly",
+					]
+					: [];
 				const session = await createOAuthPkceSessionInD1(env.DB as D1Database, env.TOKEN_ENCRYPTION_KEY, {
 					businessUnitId: bu as "HQ" | "MAYURIX" | "SKANDORA",
 					platform,
 					redirectUri: String(body.redirectUri),
-					scopes: Array.isArray(body.scopes) ? body.scopes.map(String) : [],
+					scopes,
 					accountId: body.accountId ? String(body.accountId) : undefined,
 					ttlSeconds: typeof body.ttlSeconds === "number" ? body.ttlSeconds : 600,
 					actorId: auth.actorId || "founder",
 				});
-				return new Response(JSON.stringify({ success: true, ...session }), { status: 201, headers });
+				let authorizeUrl: string | undefined;
+				if (platform === "youtube" && env.YOUTUBE_CLIENT_ID) {
+					const authParams = new URLSearchParams({
+						client_id: env.YOUTUBE_CLIENT_ID,
+						redirect_uri: String(body.redirectUri),
+						response_type: "code",
+						scope: scopes.join(" "),
+						state: session.state,
+						code_challenge: session.codeChallenge,
+						code_challenge_method: "S256",
+						access_type: "offline",
+						prompt: "consent",
+						include_granted_scopes: "true",
+					});
+					authorizeUrl = `https://accounts.google.com/o/oauth2/v2/auth?${authParams.toString()}`;
+				}
+				return new Response(JSON.stringify({ success: true, ...session, authorizeUrl }), { status: 201, headers });
 			} catch (err) {
 				const msg = (err as Error).message;
 				const status = msg.includes("TOKEN_ENCRYPTION_KEY") ? 500 : 403;
@@ -1900,21 +1940,93 @@ export default {
 				if (!verified.valid) {
 					return new Response(JSON.stringify({ success: false, error: verified.error }), { status: 400, headers });
 				}
+
+				let tokenPayload = {
+					accessToken: `mock_access_${verified.codeChallenge?.slice(0, 12)}`,
+					refreshToken: `mock_refresh_${verified.codeChallenge?.slice(0, 12)}`,
+					tokenType: "Bearer",
+					scopes: verified.scopes || [],
+					issuedAtUtc: new Date().toISOString(),
+					expiresAtUtc: new Date(Date.now() + 3600 * 1000).toISOString(),
+				};
+				let resolvedChannelRef: string | null = null;
+
+				if (body.code && String(body.platform) === "youtube") {
+					if (!env.YOUTUBE_CLIENT_ID || !env.YOUTUBE_CLIENT_SECRET) {
+						return new Response(
+							JSON.stringify({ success: false, error: "YOUTUBE_OAUTH_CREDENTIALS_MISSING" }),
+							{ status: 500, headers },
+						);
+					}
+					const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+						method: "POST",
+						headers: { "Content-Type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({
+							code: String(body.code),
+							client_id: env.YOUTUBE_CLIENT_ID,
+							client_secret: env.YOUTUBE_CLIENT_SECRET,
+							redirect_uri: String(body.redirectUri || "https://veloryn-portal.pages.dev/oauth/callback"),
+							grant_type: "authorization_code",
+							code_verifier: verified.codeVerifier || "",
+						}).toString(),
+					});
+					const tokenData = (await tokenRes.json().catch(() => null)) as Record<string, unknown> | null;
+					if (!tokenRes.ok || !tokenData?.access_token) {
+						return new Response(
+							JSON.stringify({
+								success: false,
+								error: `YOUTUBE_TOKEN_EXCHANGE_FAILED: ${String(tokenData?.error_description || tokenData?.error || tokenRes.status)}`,
+							}),
+							{ status: 400, headers },
+						);
+					}
+					const expiresInSec = typeof tokenData.expires_in === "number" ? tokenData.expires_in : 3600;
+					tokenPayload = {
+						accessToken: String(tokenData.access_token),
+						refreshToken: tokenData.refresh_token ? String(tokenData.refresh_token) : "",
+						tokenType: String(tokenData.token_type || "Bearer"),
+						scopes: typeof tokenData.scope === "string" ? tokenData.scope.split(" ") : verified.scopes || [],
+						issuedAtUtc: new Date().toISOString(),
+						expiresAtUtc: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+					};
+
+					// Fetch authenticated YouTube channel identity (read-only) to bind opaqueAccountRef
+					const chRes = await fetch(
+						"https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true",
+						{ headers: { Authorization: `Bearer ${tokenPayload.accessToken}` } },
+					);
+					if (chRes.ok) {
+						const chData = (await chRes.json().catch(() => null)) as {
+							items?: Array<{ id?: string; snippet?: { title?: string; customUrl?: string } }>;
+						} | null;
+						const ch = chData?.items?.[0];
+						if (ch?.id) {
+							resolvedChannelRef = `${ch.id}${ch.snippet?.customUrl ? ` (${ch.snippet.customUrl})` : ch.snippet?.title ? ` (${ch.snippet.title})` : ""}`;
+							await (env.DB as D1Database)
+								.prepare("UPDATE social_accounts SET opaque_account_ref = ? WHERE id = ?")
+								.bind(resolvedChannelRef, String(body.socialAccountId))
+								.run();
+						}
+					}
+				}
+
 				const vault = await storeEncryptedTokenInD1(env.DB as D1Database, env.TOKEN_ENCRYPTION_KEY, {
 					socialAccountId: String(body.socialAccountId),
 					businessUnitId: String(body.businessUnitId) as "HQ" | "MAYURIX" | "SKANDORA",
 					platform: String(body.platform),
-					payload: {
-						accessToken: `mock_access_${verified.codeChallenge?.slice(0, 12)}`,
-						refreshToken: `mock_refresh_${verified.codeChallenge?.slice(0, 12)}`,
-						tokenType: "Bearer",
-						scopes: verified.scopes || [],
-						issuedAtUtc: new Date().toISOString(),
-						expiresAtUtc: new Date(Date.now() + 3600 * 1000).toISOString(),
-					},
+					payload: tokenPayload,
 					actorId: auth.actorId || "founder",
 				});
-				return new Response(JSON.stringify({ success: true, vaultId: vault.vaultId, status: vault.status }), { status: 200, headers });
+				return new Response(
+					JSON.stringify({
+						success: true,
+						vaultId: vault.vaultId,
+						status: vault.status,
+						opaqueAccountRef: resolvedChannelRef,
+						publishingMode: "disabled",
+					}),
+					{ status: 200, headers },
+				);
 			} catch (err) {
 				return new Response(JSON.stringify({ success: false, error: (err as Error).message }), { status: 403, headers });
 			}

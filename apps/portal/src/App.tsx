@@ -254,6 +254,18 @@ interface G5Notification {
 	createdAtUtc: string;
 }
 
+interface G5SocialAccount {
+	id: string;
+	businessUnitId: "HQ" | "MAYURIX" | "SKANDORA";
+	platform: string;
+	opaqueAccountRef: string | null;
+	hasEncryptedToken: boolean;
+	permissions: string[];
+	publishingMode: "disabled" | "manual" | "official";
+	verifiedAtUtc: string | null;
+	status: string;
+}
+
 interface G4MediaAsset {
 	id: string;
 	businessUnitId: string;
@@ -316,6 +328,8 @@ export const App: React.FC = () => {
 	const [g5DistributionPackages, setG5DistributionPackages] = useState<G5DistributionPackage[]>([]);
 	const [g5AffiliateLinks, setG5AffiliateLinks] = useState<G5AffiliateLink[]>([]);
 	const [g5Notifications, setG5Notifications] = useState<G5Notification[]>([]);
+	const [g5SocialAccounts, setG5SocialAccounts] = useState<G5SocialAccount[]>([]);
+	const [g5YoutubeStatus, setG5YoutubeStatus] = useState<{ configured: boolean; publishingEnabled: boolean } | null>(null);
 	const [mediaUnitFilter, setMediaUnitFilter] = useState<"ALL" | "MAYURIX" | "SKANDORA">("ALL");
 	const [selectedMediaContentId, setSelectedMediaContentId] = useState<string | null>(null);
 	const [visualQaChecked, setVisualQaChecked] = useState<boolean>(false);
@@ -407,6 +421,8 @@ export const App: React.FC = () => {
 				g5DistRes,
 				g5AffRes,
 				g5NotifRes,
+				g5AccRes,
+				g5YtRes,
 			] = await Promise.all([
 				authenticatedFetch("/api/v1/finance/summary"),
 				authenticatedFetch("/api/v1/workforce/agents"),
@@ -426,6 +442,8 @@ export const App: React.FC = () => {
 				authenticatedFetch("/api/v1/g5/distribution-packages"),
 				authenticatedFetch("/api/v1/g5/affiliate-links"),
 				authenticatedFetch("/api/v1/g5/notifications"),
+				authenticatedFetch("/api/v1/g5/social-accounts"),
+				authenticatedFetch("/api/v1/g5/youtube/status"),
 			]);
 
 			if (finRes.ok) setFinance(await finRes.json());
@@ -507,6 +525,14 @@ export const App: React.FC = () => {
 				const d = await g5NotifRes.json();
 				setG5Notifications(d.notifications || []);
 			}
+			if (g5AccRes.ok) {
+				const d = await g5AccRes.json();
+				setG5SocialAccounts(d.socialAccounts || []);
+			}
+			if (g5YtRes.ok) {
+				const d = await g5YtRes.json();
+				setG5YoutubeStatus({ configured: Boolean(d.configured), publishingEnabled: Boolean(d.publishingEnabled) });
+			}
 		} catch (err) {
 			console.warn("Dashboard background fetch error:", err);
 		}
@@ -581,6 +607,69 @@ export const App: React.FC = () => {
 	}, [initGoogleSignIn]);
 
 	fetchNonceAndInitGoogleRef.current = fetchNonceAndInitGoogle;
+
+	// Complete G5.3A OAuth PKCE callback if returning from Google consent screen
+	useEffect(() => {
+		if (authState !== "verified") return;
+		if (window.location.pathname !== "/oauth/callback") return;
+		const params = new URLSearchParams(window.location.search);
+		const code = params.get("code");
+		const state = params.get("state");
+		const oauthError = params.get("error");
+		const pendingRaw = sessionStorage.getItem("veloryn_g5_oauth_pending");
+		if (oauthError) {
+			sessionStorage.removeItem("veloryn_g5_oauth_pending");
+			window.history.replaceState({}, "", "/");
+			setActiveTab("distribution");
+			setFeedback({ message: `OAuth cancelled/failed: ${oauthError}`, type: "error" });
+			return;
+		}
+		if (!code || !state || !pendingRaw) return;
+		sessionStorage.removeItem("veloryn_g5_oauth_pending");
+		const pending = JSON.parse(pendingRaw) as {
+			state: string;
+			nonce: string;
+			socialAccountId: string;
+			businessUnitId: string;
+			platform: string;
+			redirectUri: string;
+		};
+		(async () => {
+			try {
+				const res = await authenticatedFetch("/api/v1/g5/oauth/pkce/callback", {
+					method: "POST",
+					body: JSON.stringify({
+						code,
+						state,
+						nonce: pending.nonce,
+						socialAccountId: pending.socialAccountId,
+						businessUnitId: pending.businessUnitId,
+						platform: pending.platform,
+						redirectUri: pending.redirectUri,
+					}),
+				});
+				const data = await res.json();
+				window.history.replaceState({}, "", "/");
+				setActiveTab("distribution");
+				if (res.ok && data.success) {
+					setFeedback({
+						message: `Mayurix YouTube connected (${data.opaqueAccountRef || pending.socialAccountId}) in disabled mode (Vault: ${data.vaultId})`,
+						type: "success",
+					});
+					await loadDashboardData();
+				} else {
+					setFeedback({
+						message: `OAuth token vault storage failed: ${data.error || "Unknown error"}`,
+						type: "error",
+					});
+				}
+			} catch (err: unknown) {
+				window.history.replaceState({}, "", "/");
+				setActiveTab("distribution");
+				setFeedback({ message: `OAuth callback error: ${(err as Error).message}`, type: "error" });
+			}
+		})();
+	}, [authState, authenticatedFetch, loadDashboardData]);
 
 	const exchangeGoogleToken = useCallback(
 		async (googleCredential: string) => {
@@ -2308,6 +2397,71 @@ export const App: React.FC = () => {
 					}
 				};
 
+				const handleConnectMayurixYouTube = async () => {
+					try {
+						let targetAcc = g5SocialAccounts.find(
+							(a) => a.businessUnitId === "MAYURIX" && a.platform === "youtube" && a.status !== "revoked"
+						);
+						if (!targetAcc) {
+							const accRes = await authenticatedFetch("/api/v1/g5/social-accounts", {
+								method: "POST",
+								body: JSON.stringify({
+									businessUnitId: "MAYURIX",
+									platform: "youtube",
+									opaqueAccountRef: "@MayurixWorlds",
+									permissions: ["youtube.upload", "youtube.readonly", "yt-analytics.readonly"],
+								}),
+							});
+							const accData = await accRes.json();
+							if (!accRes.ok || !accData.account) {
+								setFeedback({ message: `Failed to register Mayurix YouTube account: ${accData.error}`, type: "error" });
+								return;
+							}
+							targetAcc = accData.account;
+						}
+						const redirectUri = `${window.location.origin}/oauth/callback`;
+						const startRes = await authenticatedFetch("/api/v1/g5/oauth/pkce/start", {
+							method: "POST",
+							body: JSON.stringify({
+								businessUnitId: "MAYURIX",
+								platform: "youtube",
+								accountId: targetAcc?.id,
+								redirectUri,
+							}),
+						});
+						const startData = await startRes.json();
+						if (!startRes.ok || !startData.authorizeUrl) {
+							setFeedback({ message: `YouTube OAuth start failed: ${startData.error || "Missing authorizeUrl"}`, type: "error" });
+							return;
+						}
+						sessionStorage.setItem(
+							"veloryn_g5_oauth_pending",
+							JSON.stringify({
+								state: startData.state,
+								nonce: startData.nonce,
+								socialAccountId: targetAcc?.id,
+								businessUnitId: "MAYURIX",
+								platform: "youtube",
+								redirectUri,
+							})
+						);
+						window.location.href = startData.authorizeUrl;
+					} catch (err: unknown) {
+						setFeedback({ message: `OAuth start error: ${(err as Error).message}`, type: "error" });
+					}
+				};
+
+				const handleRevokeSocialAccount = async (acc: G5SocialAccount) => {
+					const res = await authenticatedFetch(`/api/v1/g5/social-accounts/${acc.id}/revoke`, {
+						method: "POST",
+						body: JSON.stringify({ businessUnitId: acc.businessUnitId, reason: "Founder revoked in Portal" }),
+					});
+					if (res.ok) {
+						setFeedback({ message: `Revoked & disconnected ${acc.id} (publishing_mode = disabled)`, type: "info" });
+						await loadDashboardData();
+					}
+				};
+
 				return (
 					<div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
 						<div className="card" style={{ background: "linear-gradient(135deg, #0F172A 0%, #111C35 100%)", borderColor: "rgba(56, 189, 248, 0.3)" }}>
@@ -2328,6 +2482,74 @@ export const App: React.FC = () => {
 										Halt Publishing Prep
 									</button>
 								</div>
+							</div>
+						</div>
+
+						<div className="card">
+							<div className="card-header">
+								<div>
+									<h3 className="card-title">Connected Platform Accounts (G5.3A — Mayurix YouTube)</h3>
+									<div className="notice">
+										OAuth 2.0 PKCE + AES-256-GCM encrypted vault. All newly connected accounts default to <code>publishing_mode = disabled</code>.
+									</div>
+								</div>
+								<div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+									<span className={`badge ${g5YoutubeStatus?.configured ? "badge-green" : "badge-amber"}`}>
+										YouTube Secrets: {g5YoutubeStatus?.configured ? "Configured" : "Pending"}
+									</span>
+									<button
+										type="button"
+										className="btn btn-primary btn-sm"
+										disabled={!g5YoutubeStatus?.configured}
+										onClick={handleConnectMayurixYouTube}
+									>
+										Connect Mayurix YouTube (@MayurixWorlds)
+									</button>
+								</div>
+							</div>
+							<div className="table-container">
+								<table>
+									<thead>
+										<tr>
+											<th>Account ID</th>
+											<th>Unit</th>
+											<th>Platform</th>
+											<th>Channel Ref</th>
+											<th>Token Vault</th>
+											<th>Mode</th>
+											<th>Status</th>
+											<th>Action</th>
+										</tr>
+									</thead>
+									<tbody>
+										{g5SocialAccounts.length === 0 ? (
+											<tr>
+												<td colSpan={8} style={{ textAlign: "center", color: "var(--text-muted)" }}>
+													No external accounts connected yet. Click &ldquo;Connect Mayurix YouTube (@MayurixWorlds)&rdquo; to run OAuth PKCE.
+												</td>
+											</tr>
+										) : (
+											g5SocialAccounts.map((acc) => (
+												<tr key={acc.id}>
+													<td><code>{acc.id}</code></td>
+													<td><span className="badge badge-purple">{acc.businessUnitId}</span></td>
+													<td><code>{acc.platform}</code></td>
+													<td>{acc.opaqueAccountRef || "Pending OAuth"}</td>
+													<td><span className={`badge ${acc.hasEncryptedToken ? "badge-green" : "badge-amber"}`}>{acc.hasEncryptedToken ? "AES-GCM Encrypted" : "No Token"}</span></td>
+													<td><span className="badge badge-red">{acc.publishingMode}</span></td>
+													<td><span className={`badge ${acc.status === "active" ? "badge-green" : "badge-red"}`}>{acc.status}</span></td>
+													<td>
+														{acc.status !== "revoked" && (
+															<button type="button" className="btn btn-danger btn-sm" onClick={() => handleRevokeSocialAccount(acc)}>
+																Revoke
+															</button>
+														)}
+													</td>
+												</tr>
+											))
+										)}
+									</tbody>
+								</table>
 							</div>
 						</div>
 
