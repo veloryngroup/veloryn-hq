@@ -329,7 +329,15 @@ export const App: React.FC = () => {
 	const [g5AffiliateLinks, setG5AffiliateLinks] = useState<G5AffiliateLink[]>([]);
 	const [g5Notifications, setG5Notifications] = useState<G5Notification[]>([]);
 	const [g5SocialAccounts, setG5SocialAccounts] = useState<G5SocialAccount[]>([]);
-	const [g5YoutubeStatus, setG5YoutubeStatus] = useState<{ configured: boolean; publishingEnabled: boolean } | null>(null);
+	const [g5YoutubeStatus, setG5YoutubeStatus] = useState<{
+		configured: boolean;
+		hasClientId?: boolean;
+		hasClientSecret?: boolean;
+		hasEncryptionKey?: boolean;
+		publishingEnabled: boolean;
+	} | null>(null);
+	const [connectingYouTube, setConnectingYouTube] = useState<boolean>(false);
+	const [youtubeInlineMsg, setYoutubeInlineMsg] = useState<string | null>(null);
 	const [mediaUnitFilter, setMediaUnitFilter] = useState<"ALL" | "MAYURIX" | "SKANDORA">("ALL");
 	const [selectedMediaContentId, setSelectedMediaContentId] = useState<string | null>(null);
 	const [visualQaChecked, setVisualQaChecked] = useState<boolean>(false);
@@ -531,7 +539,13 @@ export const App: React.FC = () => {
 			}
 			if (g5YtRes.ok) {
 				const d = await g5YtRes.json();
-				setG5YoutubeStatus({ configured: Boolean(d.configured), publishingEnabled: Boolean(d.publishingEnabled) });
+				setG5YoutubeStatus({
+					configured: Boolean(d.configured),
+					hasClientId: Boolean(d.hasClientId),
+					hasClientSecret: Boolean(d.hasClientSecret),
+					hasEncryptionKey: Boolean(d.hasEncryptionKey),
+					publishingEnabled: Boolean(d.publishingEnabled),
+				});
 			}
 		} catch (err) {
 			console.warn("Dashboard background fetch error:", err);
@@ -2398,6 +2412,8 @@ export const App: React.FC = () => {
 				};
 
 				const handleConnectMayurixYouTube = async () => {
+					setYoutubeInlineMsg(null);
+					setConnectingYouTube(true);
 					try {
 						let targetAcc = g5SocialAccounts.find(
 							(a) => a.businessUnitId === "MAYURIX" && a.platform === "youtube" && a.status !== "revoked"
@@ -2412,9 +2428,11 @@ export const App: React.FC = () => {
 									permissions: ["youtube.upload", "youtube.readonly", "yt-analytics.readonly"],
 								}),
 							});
-							const accData = await accRes.json();
+							const accData = await accRes.json().catch(() => ({}));
 							if (!accRes.ok || !accData.account) {
-								setFeedback({ message: `Failed to register Mayurix YouTube account: ${accData.error}`, type: "error" });
+								const msg = `Failed to register Mayurix YouTube account (${accRes.status}): ${accData.error || "Unknown error"}`;
+								setYoutubeInlineMsg(msg);
+								setFeedback({ message: msg, type: "error" });
 								return;
 							}
 							targetAcc = accData.account;
@@ -2429,9 +2447,11 @@ export const App: React.FC = () => {
 								redirectUri,
 							}),
 						});
-						const startData = await startRes.json();
+						const startData = await startRes.json().catch(() => ({}));
 						if (!startRes.ok || !startData.authorizeUrl) {
-							setFeedback({ message: `YouTube OAuth start failed: ${startData.error || "Missing authorizeUrl"}`, type: "error" });
+							const msg = `YouTube OAuth start failed (${startRes.status}): ${startData.error || "Missing authorizeUrl (check YOUTUBE_CLIENT_ID / TOKEN_ENCRYPTION_KEY on veloryn-api)"}`;
+							setYoutubeInlineMsg(msg);
+							setFeedback({ message: msg, type: "error" });
 							return;
 						}
 						sessionStorage.setItem(
@@ -2447,7 +2467,11 @@ export const App: React.FC = () => {
 						);
 						window.location.href = startData.authorizeUrl;
 					} catch (err: unknown) {
-						setFeedback({ message: `OAuth start error: ${(err as Error).message}`, type: "error" });
+						const msg = `OAuth start error: ${(err as Error).message}`;
+						setYoutubeInlineMsg(msg);
+						setFeedback({ message: msg, type: "error" });
+					} finally {
+						setConnectingYouTube(false);
 					}
 				};
 
@@ -2495,18 +2519,23 @@ export const App: React.FC = () => {
 								</div>
 								<div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
 									<span className={`badge ${g5YoutubeStatus?.configured ? "badge-green" : "badge-amber"}`}>
-										YouTube Secrets: {g5YoutubeStatus?.configured ? "Configured" : "Pending"}
+										YouTube Secrets: {g5YoutubeStatus?.configured ? "Configured" : `Pending (ID:${g5YoutubeStatus?.hasClientId ? "Y" : "N"} SEC:${g5YoutubeStatus?.hasClientSecret ? "Y" : "N"} KEY:${g5YoutubeStatus?.hasEncryptionKey ? "Y" : "N"})`}
 									</span>
 									<button
 										type="button"
 										className="btn btn-primary btn-sm"
-										disabled={!g5YoutubeStatus?.configured}
+										disabled={connectingYouTube}
 										onClick={handleConnectMayurixYouTube}
 									>
-										Connect Mayurix YouTube (@MayurixWorlds)
+										{connectingYouTube ? "Connecting to Google..." : "Connect Mayurix YouTube (@MayurixWorlds)"}
 									</button>
 								</div>
 							</div>
+							{youtubeInlineMsg && (
+								<div style={{ padding: "8px 12px", marginBottom: 10, borderRadius: 6, background: "rgba(239, 68, 68, 0.14)", border: "1px solid rgba(239, 68, 68, 0.4)", color: "#FCA5A5", fontSize: 12 }}>
+									{youtubeInlineMsg}
+								</div>
+							)}
 							<div className="table-container">
 								<table>
 									<thead>
