@@ -76,6 +76,14 @@ import {
 	validateBeforeRender,
 	verifyContentApprovalIntegrityInD1,
 } from "./media_engine.js";
+import {
+	dispatchInternalNotificationInD1,
+	getAffiliateLinksFromD1,
+	getDistributionPackagesFromD1,
+	getNotificationsFromD1,
+	prepareAffiliateLinkInD1,
+	prepareDistributionPackageInD1,
+} from "./distribution.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -1664,6 +1672,131 @@ export default {
 			return new Response(JSON.stringify({ success: true, jobId, idempotencyKey, queued: true }), { status: 202, headers });
 		}
 
+		// Stage G5.1: Internal Integration Backbone (Platform-Agnostic, Internal-Only)
+		if (path === "/api/v1/g5/distribution-packages" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const packages = await getDistributionPackagesFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ distributionPackages: packages, publishingEnabled: false }), { headers });
+		}
+
+		if (path === "/api/v1/g5/distribution/prepare" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.contentId || !body?.businessUnitId) {
+				return new Response(JSON.stringify({ error: "MISSING_DISTRIBUTION_PREP_FIELDS" }), { status: 400, headers });
+			}
+			if (body.isPaidOperation || body.isPublishing) {
+				return new Response(
+					JSON.stringify({ error: "FORBIDDEN_OPERATION: Paid operations and public publishing are blocked in G5.1." }),
+					{ status: 403, headers }
+				);
+			}
+			const result = await prepareDistributionPackageInD1(env.DB as D1Database, {
+				contentId: String(body.contentId),
+				businessUnitId: String(body.businessUnitId) as "MAYURIX" | "SKANDORA",
+				targetChannelType: body.targetChannelType ? String(body.targetChannelType) : undefined,
+				affiliateLinkId: body.affiliateLinkId ? String(body.affiliateLinkId) : undefined,
+				taskId: body.taskId ? String(body.taskId) : undefined,
+				idempotencyKey: body.idempotencyKey ? String(body.idempotencyKey) : undefined,
+				actorId: auth.actorId || "AG-DIST-001",
+			});
+			const distHttpStatus = result.success
+				? (result.idempotentReplay ? 200 : 201)
+				: result.status === "blocked_kill_switch"
+				? 423
+				: String(result.error || "").startsWith("BUSINESS_UNIT_ISOLATION")
+				? 403
+				: String(result.error || "").startsWith("CONTENT_ITEM_NOT_FOUND")
+				? 404
+				: 422;
+			return new Response(JSON.stringify(result), { status: distHttpStatus, headers });
+		}
+
+		if (path === "/api/v1/g5/affiliate-links" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const links = await getAffiliateLinksFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ affiliateLinks: links }), { headers });
+		}
+
+		if (path === "/api/v1/g5/affiliate-links" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.productDossierId || !body?.destinationUrl || !body?.disclosureText) {
+				return new Response(JSON.stringify({ error: "MISSING_AFFILIATE_LINK_FIELDS" }), { status: 400, headers });
+			}
+			const result = await prepareAffiliateLinkInD1(env.DB as D1Database, {
+				businessUnitId: String(body.businessUnitId || "SKANDORA"),
+				productDossierId: String(body.productDossierId),
+				destinationUrl: String(body.destinationUrl),
+				disclosureText: String(body.disclosureText),
+				programType: body.programType ? String(body.programType) : undefined,
+				actorId: auth.actorId || "AG-AFF-001",
+			});
+			return new Response(JSON.stringify(result), { status: result.success ? 201 : 422, headers });
+		}
+
+		if (path === "/api/v1/g5/notifications" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const notifications = await getNotificationsFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ notifications }), { headers });
+		}
+
+		if (path === "/api/v1/g5/notifications/dispatch" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.notificationType || !body?.dedupKey) {
+				return new Response(JSON.stringify({ error: "MISSING_NOTIFICATION_FIELDS" }), { status: 400, headers });
+			}
+			const res = await dispatchInternalNotificationInD1(env.DB as D1Database, {
+				notificationType: String(body.notificationType),
+				dedupKey: String(body.dedupKey),
+				recipientRef: body.recipientRef ? String(body.recipientRef) : "founder",
+				actorId: auth.actorId || "AG-DIST-001",
+				businessUnitId: (body.businessUnitId as "HQ" | "MAYURIX" | "SKANDORA") || "HQ",
+			});
+			return new Response(JSON.stringify({ success: true, ...res }), { status: res.created ? 201 : 200, headers });
+		}
+
+		if (path === "/api/v1/g5/jobs/enqueue" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.type || !body?.contentId) {
+				return new Response(JSON.stringify({ error: "MISSING_G5_JOB_FIELDS" }), { status: 400, headers });
+			}
+			if (body.isPaidOperation || body.isPublishing) {
+				return new Response(
+					JSON.stringify({ error: "FORBIDDEN_OPERATION: Paid operations and public publishing are blocked in G5.1." }),
+					{ status: 403, headers }
+				);
+			}
+			if (String(body.type) !== "G5_DISTRIBUTION_PREP") {
+				return new Response(
+					JSON.stringify({ error: `UNSUPPORTED_G5_1_JOB_TYPE: ${String(body.type)} (G5.1 supports G5_DISTRIBUTION_PREP only)` }),
+					{ status: 400, headers }
+				);
+			}
+			const jobId = `JOB-G5-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+			const idempotencyKey = body.idempotencyKey ? String(body.idempotencyKey) : `IDEMP-${jobId}`;
+			const queueMsg: QueueMessagePayload = {
+				jobId,
+				type: "G5_DISTRIBUTION_PREP",
+				idempotencyKey,
+				isPaidOperation: false,
+				isPublishing: false,
+				payload: {
+					contentId: String(body.contentId),
+					businessUnitId: String(body.businessUnitId || "MAYURIX"),
+					targetChannelType: body.targetChannelType ? String(body.targetChannelType) : "platform_agnostic_draft",
+					affiliateLinkId: body.affiliateLinkId ? String(body.affiliateLinkId) : undefined,
+				},
+				timestampUtc: new Date().toISOString(),
+			};
+			if (env.VELORYN_JOBS && typeof (env.VELORYN_JOBS as { send?: unknown }).send === "function") {
+				await (env.VELORYN_JOBS as { send: (m: unknown) => Promise<void> }).send(queueMsg);
+			}
+			return new Response(JSON.stringify({ success: true, jobId, idempotencyKey, queued: true }), { status: 202, headers });
+		}
+
 		if (path === "/api/v1/publications" && method === "POST") {
 			if (emergency.pausePublishingActive || pausePublishingActive) {
 				return new Response(
@@ -1772,6 +1905,18 @@ export default {
 								contentId: String(body.payload.contentId),
 								businessUnitId: (body.payload.businessUnitId as "MAYURIX" | "SKANDORA") || "MAYURIX",
 							});
+						} else if (body.type === "G5_DISTRIBUTION_PREP" && body.payload?.contentId) {
+							const prep = await prepareDistributionPackageInD1(env.DB as D1Database, {
+								contentId: String(body.payload.contentId),
+								businessUnitId: (body.payload.businessUnitId as "MAYURIX" | "SKANDORA") || "MAYURIX",
+								targetChannelType: body.payload.targetChannelType ? String(body.payload.targetChannelType) : undefined,
+								affiliateLinkId: body.payload.affiliateLinkId ? String(body.payload.affiliateLinkId) : undefined,
+								idempotencyKey: body.idempotencyKey,
+								actorId: "AG-DIST-001",
+							});
+							if (!prep.success) {
+								console.warn(`[QUEUE_G5_DIST_BLOCKED] ${body.payload.contentId}: ${prep.error}`);
+							}
 						}
 						const completed = await completeJobInD1(
 							env.DB as D1Database,

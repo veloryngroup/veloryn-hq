@@ -3680,6 +3680,230 @@ async function runTestSuite() {
     }
   });
 
+  // ============================================================================
+  // STAGE G5.1: INTERNAL INTEGRATION BACKBONE TESTS
+  // ============================================================================
+
+  // T-G5-1-01: Valid ready_to_publish content enters distribution prep, emits notification & event_log
+  await assertCase('T-G5-1-01: Valid ready_to_publish content enters distribution preparation with notification and audit', async () => {
+    const prepRes = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: 'CNT-MAYURIX-G45-01',
+        businessUnitId: 'MAYURIX',
+        targetChannelType: 'platform_agnostic_draft'
+      })
+    });
+    if (prepRes.status !== 201) {
+      throw new Error(`Expected 201 preparing distribution package, got ${prepRes.status}: ${await prepRes.text()}`);
+    }
+    const prepData = await prepRes.json();
+    if (!prepData.success || !prepData.distributionPackageId || prepData.status !== 'prepared') {
+      throw new Error(`Expected distributionPackageId & status=prepared, got: ${JSON.stringify(prepData)}`);
+    }
+    if (!prepData.notificationId) {
+      throw new Error(`Expected internal notification queued, got: ${JSON.stringify(prepData)}`);
+    }
+    const auditRow = sqliteDb.prepare("SELECT event_type, actor_id FROM event_log WHERE event_type = 'media.g5.distribution_prepared' ORDER BY rowid DESC LIMIT 1").get();
+    if (!auditRow || auditRow.actor_id !== 'AG-DIST-001') {
+      throw new Error(`Expected media.g5.distribution_prepared audit event by AG-DIST-001, got: ${JSON.stringify(auditRow)}`);
+    }
+  });
+
+  // T-G5-1-02: Non-approved, failed-QA, and invalid/missing-rights content rejected
+  await assertCase('T-G5-1-02: Non-approved, failed-QA, and invalid-rights content rejected', async () => {
+    // 1. Non-approved (CNT-SKANDORA-G45-01 is shot_plan_ready)
+    const nonAppRes = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ contentId: 'CNT-SKANDORA-G45-01', businessUnitId: 'SKANDORA' })
+    });
+    if (nonAppRes.status !== 422) {
+      throw new Error(`Expected 422 for non-approved content, got ${nonAppRes.status}`);
+    }
+
+    // 2. Failed QA
+    sqliteDb.prepare("UPDATE content_items SET status = 'ready_to_publish', qa_state = 'failed' WHERE id = 'CNT-SKANDORA-G45-01'").run();
+    const failQaRes = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ contentId: 'CNT-SKANDORA-G45-01', businessUnitId: 'SKANDORA' })
+    });
+    if (failQaRes.status !== 422) {
+      throw new Error(`Expected 422 for failed QA content, got ${failQaRes.status}`);
+    }
+
+    // 3. Invalid/missing rights
+    sqliteDb.prepare("UPDATE content_items SET qa_state = 'passed', rights_manifest_ref = NULL WHERE id = 'CNT-SKANDORA-G45-01'").run();
+    const noRightsRes = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ contentId: 'CNT-SKANDORA-G45-01', businessUnitId: 'SKANDORA' })
+    });
+    if (noRightsRes.status !== 422) {
+      throw new Error(`Expected 422 for missing rights content, got ${noRightsRes.status}`);
+    }
+    // Restore CNT-SKANDORA-G45-01
+    sqliteDb.prepare("UPDATE content_items SET status = 'shot_plan_ready', qa_state = 'passed', rights_manifest_ref = 'RM-SKANDORA-G45-01' WHERE id = 'CNT-SKANDORA-G45-01'").run();
+  });
+
+  // T-G5-1-03: Modified/hash-mismatched approved content rejected and invalidated
+  await assertCase('T-G5-1-03: Modified/hash-mismatched approved content fails closed', async () => {
+    const origRow = sqliteDb.prepare("SELECT master_sha256, approval_id FROM content_items WHERE id = 'CNT-MAYURIX-G45-01'").get();
+    sqliteDb.prepare("UPDATE content_items SET master_sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHERE id = 'CNT-MAYURIX-G45-01'").run();
+    const mismatchRes = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX' })
+    });
+    if (mismatchRes.status !== 422) {
+      throw new Error(`Expected 422 on hash-mismatched content, got ${mismatchRes.status}`);
+    }
+    const mismatchData = await mismatchRes.json();
+    if (!String(mismatchData.error || '').includes('APPROVAL_INTEGRITY_FAILED')) {
+      throw new Error(`Expected APPROVAL_INTEGRITY_FAILED, got: ${JSON.stringify(mismatchData)}`);
+    }
+    // Restore original SHA & re-approve CNT-MAYURIX-G45-01 for subsequent queue/idempotency tests
+    sqliteDb.prepare("UPDATE content_items SET status = 'awaiting_founder_approval', qa_state = 'passed', approval_id = NULL, master_sha256 = ? WHERE id = 'CNT-MAYURIX-G45-01'").run(origRow.master_sha256);
+    await fetch(`${BASE_URL}/api/v1/g4/content-items/CNT-MAYURIX-G45-01/decide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ decision: 'approved', visualQaConfirmed: true, notes: 'Re-approved after G5.1 tamper test' })
+    });
+  });
+
+  // T-G5-1-04: Publishing kill switch blocks distribution preparation
+  await assertCase('T-G5-1-04: Publishing kill switch blocks distribution preparation', async () => {
+    const pauseRes = await fetch(`${BASE_URL}/api/v1/system/pause-publishing`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (pauseRes.status !== 200) throw new Error(`Expected 200 pausing publishing, got ${pauseRes.status}`);
+
+    const blockedRes = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX' })
+    });
+    if (blockedRes.status !== 423) {
+      throw new Error(`Expected 423 PUBLISHING_KILL_SWITCH_ACTIVE, got ${blockedRes.status}`);
+    }
+    const blockedData = await blockedRes.json();
+    if (!String(blockedData.error || '').includes('PUBLISHING_KILL_SWITCH_ACTIVE')) {
+      throw new Error(`Expected PUBLISHING_KILL_SWITCH_ACTIVE, got: ${JSON.stringify(blockedData)}`);
+    }
+
+    // Reset emergency controls for remaining tests
+    const resetRes = await fetch(`${BASE_URL}/api/v1/system/emergency-reset`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (resetRes.status !== 200) throw new Error(`Expected 200 resetting emergency controls, got ${resetRes.status}`);
+  });
+
+  // T-G5-1-05: Duplicate distribution job/idempotency and notification deduplication
+  await assertCase('T-G5-1-05: Duplicate distribution job idempotency and notification deduplication', async () => {
+    const idempKey = `G5-DIST-IDEMP-${Date.now()}`;
+    const r1 = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX', idempotencyKey: idempKey })
+    });
+    if (r1.status !== 201) throw new Error(`Expected 201 on first dist prep, got ${r1.status}`);
+    const d1 = await r1.json();
+
+    const r2 = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX', idempotencyKey: idempKey })
+    });
+    if (r2.status !== 200) throw new Error(`Expected 200 idempotent replay, got ${r2.status}`);
+    const d2 = await r2.json();
+    if (!d2.idempotentReplay || d2.distributionPackageId !== d1.distributionPackageId) {
+      throw new Error(`Expected idempotent replay of ${d1.distributionPackageId}, got: ${JSON.stringify(d2)}`);
+    }
+
+    // Queue G5_DISTRIBUTION_PREP idempotency
+    const qKey = `G5-QUEUE-IDEMP-${Date.now()}`;
+    const enqRes = await fetch(`${BASE_URL}/api/v1/g5/jobs/enqueue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ type: 'G5_DISTRIBUTION_PREP', contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX', idempotencyKey: qKey })
+    });
+    if (enqRes.status !== 202) throw new Error(`Expected 202 enqueuing G5_DISTRIBUTION_PREP, got ${enqRes.status}`);
+
+    const batch = {
+      messages: [
+        { id: 'msg-g5-1', body: { jobId: 'JOB-G5-1', type: 'G5_DISTRIBUTION_PREP', idempotencyKey: qKey, isPaidOperation: false, isPublishing: false, payload: { contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX' } }, ack: () => {}, retry: () => {} },
+        { id: 'msg-g5-2', body: { jobId: 'JOB-G5-2', type: 'G5_DISTRIBUTION_PREP', idempotencyKey: qKey, isPaidOperation: false, isPublishing: false, payload: { contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX' } }, ack: () => {}, retry: () => {} }
+      ]
+    };
+    await worker.queue(batch, currentEnv);
+    const pkgCount = sqliteDb.prepare('SELECT COUNT(*) AS cnt FROM distribution_packages WHERE idempotency_key = ?').get(qKey).cnt;
+    if (pkgCount !== 1) throw new Error(`Expected exactly 1 distribution_packages row for ${qKey}, got ${pkgCount}`);
+
+    // Notification deduplication
+    const notifKey = `NOTIF-DEDUP-${Date.now()}`;
+    const n1 = await (await fetch(`${BASE_URL}/api/v1/g5/notifications/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ notificationType: 'g5.test_alert', dedupKey: notifKey })
+    })).json();
+    const n2 = await (await fetch(`${BASE_URL}/api/v1/g5/notifications/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ notificationType: 'g5.test_alert', dedupKey: notifKey })
+    })).json();
+    if (!n1.created || n2.created || !n2.deduplicated || n1.notificationId !== n2.notificationId) {
+      throw new Error(`Notification deduplication failed: n1=${JSON.stringify(n1)}, n2=${JSON.stringify(n2)}`);
+    }
+  });
+
+  // T-G5-1-06: Cross-BU isolation, Skandora affiliate link prep, paid-op block, and public publishing block
+  await assertCase('T-G5-1-06: Cross-BU isolation, Skandora affiliate prep, and paid/publishing blocks', async () => {
+    // 1. Cross-BU isolation on distribution/prepare
+    const crossRes = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'SKANDORA' })
+    });
+    if (crossRes.status !== 403) {
+      throw new Error(`Expected 403 BUSINESS_UNIT_ISOLATION_VIOLATION, got ${crossRes.status}`);
+    }
+
+    // 2. Skandora affiliate link preparation (platform-agnostic)
+    const affRes = await fetch(`${BASE_URL}/api/v1/g5/affiliate-links`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        productDossierId: 'PD-SKANDORA-G45-01',
+        destinationUrl: 'https://shopee.com.my/product/anker-nano-ii-65w-gan',
+        disclosureText: 'Affiliate link — Skandora Picks may earn a commission at no extra cost to you.'
+      })
+    });
+    if (affRes.status !== 201) {
+      throw new Error(`Expected 201 creating Skandora affiliate link, got ${affRes.status}: ${await affRes.text()}`);
+    }
+
+    // 3. Paid operation blocked on G5.1 endpoints
+    const paidRes = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX', isPaidOperation: true })
+    });
+    if (paidRes.status !== 403) throw new Error(`Expected 403 blocking paid operation in G5.1, got ${paidRes.status}`);
+
+    // 4. Public publishing blocked on G5.1 endpoints
+    const pubRes = await fetch(`${BASE_URL}/api/v1/g5/jobs/enqueue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ type: 'G5_DISTRIBUTION_PREP', contentId: 'CNT-MAYURIX-G45-01', businessUnitId: 'MAYURIX', isPublishing: true })
+    });
+    if (pubRes.status !== 403) throw new Error(`Expected 403 blocking public publishing in G5.1, got ${pubRes.status}`);
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);

@@ -755,6 +755,8 @@ export async function verifyContentApprovalIntegrityInD1(
 	valid: boolean;
 	contentId: string;
 	status: string;
+	approvalId?: string;
+	packageDigest?: string;
 	reason?: string;
 }> {
 	const items = await getContentItemsFromD1(db);
@@ -832,5 +834,11 @@ export async function verifyContentApprovalIntegrityInD1(
 		};
 	}
 
-	return { valid: true, contentId, status: item.status };
+	return {
+		valid: true,
+		contentId,
+		status: item.status,
+		approvalId: approval.id,
+		packageDigest: expectedDigest,
+	};
 }
