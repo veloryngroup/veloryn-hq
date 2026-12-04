@@ -85,6 +85,24 @@ import {
 	prepareAffiliateLinkInD1,
 	prepareDistributionPackageInD1,
 } from "./distribution.js";
+import {
+	createSocialAccountInD1,
+	executeSafeMockPublicationInD1,
+	getSocialAccountsFromD1,
+	type SupportedPlatform,
+} from "./adapters.js";
+import {
+	sanitizeExternalAffiliatePayload,
+	sanitizeExternalAnalytics,
+	sanitizeExternalComment,
+	sanitizeExternalMetadata,
+} from "./external_sanitization.js";
+import {
+	createOAuthPkceSessionInD1,
+	revokeEncryptedTokenInD1,
+	storeEncryptedTokenInD1,
+	verifyAndConsumeOAuthCallbackInD1,
+} from "./token_vault.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -103,6 +121,8 @@ export interface Env extends AuthEnv, MonitoringEnv {
 	CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
 	ALLOWED_FOUNDER_EMAILS?: string;
 	TEST_PUBLIC_KEY_PEM?: string;
+	TOKEN_ENCRYPTION_KEY?: string;
+	PUBLISHING_ENABLED?: string;
 	DB: unknown;
 	ASSETS: unknown;
 	VELORYN_JOBS: unknown;
@@ -1796,6 +1816,138 @@ export default {
 				await (env.VELORYN_JOBS as { send: (m: unknown) => Promise<void> }).send(queueMsg);
 			}
 			return new Response(JSON.stringify({ success: true, jobId, idempotencyKey, queued: true }), { status: 202, headers });
+		}
+
+		// Stage G5.2: External Adapter, OAuth PKCE, Encrypted Token Vault & Untrusted Sanitization
+		if (path === "/api/v1/g5/social-accounts" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const accounts = await getSocialAccountsFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ socialAccounts: accounts }), { headers });
+		}
+
+		if (path === "/api/v1/g5/social-accounts" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			const bu = String(body?.businessUnitId || "");
+			const platform = String(body?.platform || "");
+			if (!["HQ", "MAYURIX", "SKANDORA"].includes(bu) || !["youtube", "tiktok", "affiliate", "email_notification"].includes(platform)) {
+				return new Response(JSON.stringify({ error: "INVALID_SOCIAL_ACCOUNT_FIELDS" }), { status: 400, headers });
+			}
+			const account = await createSocialAccountInD1(env.DB as D1Database, {
+				businessUnitId: bu as "HQ" | "MAYURIX" | "SKANDORA",
+				platform: platform as SupportedPlatform,
+				opaqueAccountRef: String(body?.opaqueAccountRef || `mock-${bu.toLowerCase()}-${platform}`),
+				permissions: Array.isArray(body?.permissions) ? body.permissions.map(String) : [],
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify({ success: true, account }), { status: 201, headers });
+		}
+
+		if (path.startsWith("/api/v1/g5/social-accounts/") && path.endsWith("/revoke") && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const parts = path.split("/");
+			const accountId = parts[5] || "";
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			const res = await revokeEncryptedTokenInD1(env.DB as D1Database, {
+				socialAccountId: accountId,
+				businessUnitId: body?.businessUnitId ? (String(body.businessUnitId) as "HQ" | "MAYURIX" | "SKANDORA") : undefined,
+				actorId: auth.actorId || "founder",
+				reason: body?.reason ? String(body.reason) : undefined,
+			});
+			return new Response(JSON.stringify(res), { status: res.success ? 200 : 403, headers });
+		}
+
+		if (path === "/api/v1/g5/oauth/pkce/start" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			const bu = String(body?.businessUnitId || "");
+			const platform = String(body?.platform || "");
+			if (!["HQ", "MAYURIX", "SKANDORA"].includes(bu) || !platform || !body?.redirectUri) {
+				return new Response(JSON.stringify({ error: "MISSING_OAUTH_PKCE_FIELDS" }), { status: 400, headers });
+			}
+			try {
+				const session = await createOAuthPkceSessionInD1(env.DB as D1Database, env.TOKEN_ENCRYPTION_KEY, {
+					businessUnitId: bu as "HQ" | "MAYURIX" | "SKANDORA",
+					platform,
+					redirectUri: String(body.redirectUri),
+					scopes: Array.isArray(body.scopes) ? body.scopes.map(String) : [],
+					accountId: body.accountId ? String(body.accountId) : undefined,
+					ttlSeconds: typeof body.ttlSeconds === "number" ? body.ttlSeconds : 600,
+					actorId: auth.actorId || "founder",
+				});
+				return new Response(JSON.stringify({ success: true, ...session }), { status: 201, headers });
+			} catch (err) {
+				return new Response(JSON.stringify({ success: false, error: (err as Error).message }), { status: 500, headers });
+			}
+		}
+
+		if (path === "/api/v1/g5/oauth/pkce/callback" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.state || !body?.businessUnitId || !body?.platform || !body?.socialAccountId) {
+				return new Response(JSON.stringify({ error: "MISSING_OAUTH_CALLBACK_FIELDS" }), { status: 400, headers });
+			}
+			try {
+				const verified = await verifyAndConsumeOAuthCallbackInD1(env.DB as D1Database, env.TOKEN_ENCRYPTION_KEY, {
+					state: String(body.state),
+					businessUnitId: String(body.businessUnitId) as "HQ" | "MAYURIX" | "SKANDORA",
+					platform: String(body.platform),
+					expectedNonce: body.nonce ? String(body.nonce) : undefined,
+				});
+				if (!verified.valid) {
+					return new Response(JSON.stringify({ success: false, error: verified.error }), { status: 400, headers });
+				}
+				const vault = await storeEncryptedTokenInD1(env.DB as D1Database, env.TOKEN_ENCRYPTION_KEY, {
+					socialAccountId: String(body.socialAccountId),
+					businessUnitId: String(body.businessUnitId) as "HQ" | "MAYURIX" | "SKANDORA",
+					platform: String(body.platform),
+					payload: {
+						accessToken: `mock_access_${verified.codeChallenge?.slice(0, 12)}`,
+						refreshToken: `mock_refresh_${verified.codeChallenge?.slice(0, 12)}`,
+						tokenType: "Bearer",
+						scopes: verified.scopes || [],
+						issuedAtUtc: new Date().toISOString(),
+						expiresAtUtc: new Date(Date.now() + 3600 * 1000).toISOString(),
+					},
+					actorId: auth.actorId || "founder",
+				});
+				return new Response(JSON.stringify({ success: true, vaultId: vault.vaultId, status: vault.status }), { status: 200, headers });
+			} catch (err) {
+				return new Response(JSON.stringify({ success: false, error: (err as Error).message }), { status: 403, headers });
+			}
+		}
+
+		if (path === "/api/v1/g5/publications/mock-draft" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.distributionPackageId || !body?.socialAccountId || !body?.businessUnitId) {
+				return new Response(JSON.stringify({ error: "MISSING_MOCK_PUBLICATION_FIELDS" }), { status: 400, headers });
+			}
+			const res = await executeSafeMockPublicationInD1(env.DB as D1Database, {
+				distributionPackageId: String(body.distributionPackageId),
+				socialAccountId: String(body.socialAccountId),
+				businessUnitId: String(body.businessUnitId) as "MAYURIX" | "SKANDORA",
+				idempotencyKey: body.idempotencyKey ? String(body.idempotencyKey) : undefined,
+				isPublicPublish: Boolean(body.isPublicPublish),
+				isPaidOperation: Boolean(body.isPaidOperation),
+				actorId: auth.actorId || "AG-DIST-001",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/g5/sanitize/external" && method === "POST") {
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			const kind = String(body?.kind || "metadata");
+			const payload = (body?.payload as Record<string, unknown>) || {};
+			const result =
+				kind === "comment"
+					? sanitizeExternalComment(payload)
+					: kind === "analytics"
+					? sanitizeExternalAnalytics(payload)
+					: kind === "affiliate"
+					? sanitizeExternalAffiliatePayload(payload)
+					: sanitizeExternalMetadata(payload);
+			return new Response(JSON.stringify(result), { status: result.safe ? 200 : 422, headers });
 		}
 
 		if (path === "/api/v1/publications" && method === "POST") {
