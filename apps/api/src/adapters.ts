@@ -540,3 +540,72 @@ export async function executeSafeMockPublicationInD1(
 		status: 'mock_draft_verified',
 	};
 }
+
+export interface TikTokInboxDraftInitPayload {
+	endpoint: 'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/';
+	workflowMode: 'inbox_draft';
+	headers: {
+		'Content-Type': 'application/json; charset=UTF-8';
+	};
+	body: {
+		post_info: {
+			title: string;
+			is_aigc: boolean;
+		};
+		source_info: {
+			source: 'FILE_UPLOAD';
+			video_size: number;
+			chunk_size: number;
+			total_chunk_count: number;
+		};
+	};
+}
+
+/**
+ * Builds a sanitized TikTok Content Posting API Inbox/Draft initialization payload
+ * (`/v2/post/publish/inbox/video/init/`). Strictly fails closed while
+ * `publishingEnabled` is false or `account.publishingMode === 'disabled'`.
+ */
+export function buildTikTokInboxDraftInitRequest(input: {
+	account: SocialAccountRecord;
+	publishingEnabled: boolean;
+	title: string;
+	videoSizeBytes: number;
+	isAigc?: boolean;
+}): TikTokInboxDraftInitPayload {
+	if (input.account.platform !== 'tiktok') {
+		throw new Error(`INVALID_PLATFORM_FOR_TIKTOK_INBOX: ${input.account.platform}`);
+	}
+	if (!input.publishingEnabled || input.account.publishingMode === 'disabled') {
+		throw new Error(`TIKTOK_INBOX_DRAFT_DISABLED: Account ${input.account.id} has publishing_mode=${input.account.publishingMode}.`);
+	}
+	if (!Number.isFinite(input.videoSizeBytes) || input.videoSizeBytes <= 0) {
+		throw new Error('INVALID_TIKTOK_VIDEO_SIZE');
+	}
+	const sanitized = sanitizeExternalMetadata({
+		title: input.title,
+		description: input.title,
+		channelName: input.account.opaqueAccountRef || '@mayurixworlds',
+		tags: ['veloryn', 'mayurix'],
+	});
+	const safeTitle = String(sanitized.data.title || 'Mayurix Worlds Draft').slice(0, 150);
+	return {
+		endpoint: 'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/',
+		workflowMode: 'inbox_draft',
+		headers: {
+			'Content-Type': 'application/json; charset=UTF-8',
+		},
+		body: {
+			post_info: {
+				title: safeTitle,
+				is_aigc: input.isAigc ?? true,
+			},
+			source_info: {
+				source: 'FILE_UPLOAD',
+				video_size: input.videoSizeBytes,
+				chunk_size: input.videoSizeBytes,
+				total_chunk_count: 1,
+			},
+		},
+	};
+}

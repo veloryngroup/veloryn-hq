@@ -124,6 +124,8 @@ export interface Env extends AuthEnv, MonitoringEnv {
 	TOKEN_ENCRYPTION_KEY?: string;
 	YOUTUBE_CLIENT_ID?: string;
 	YOUTUBE_CLIENT_SECRET?: string;
+	TIKTOK_CLIENT_KEY?: string;
+	TIKTOK_CLIENT_SECRET?: string;
 	PUBLISHING_ENABLED?: string;
 	DB: unknown;
 	ASSETS: unknown;
@@ -1872,6 +1874,20 @@ export default {
 			);
 		}
 
+		if (path === "/api/v1/g5/tiktok/status" && method === "GET") {
+			return new Response(
+				JSON.stringify({
+					configured: Boolean(env.TIKTOK_CLIENT_KEY && env.TIKTOK_CLIENT_SECRET && env.TOKEN_ENCRYPTION_KEY),
+					hasClientKey: Boolean(env.TIKTOK_CLIENT_KEY),
+					hasClientSecret: Boolean(env.TIKTOK_CLIENT_SECRET),
+					hasEncryptionKey: Boolean(env.TOKEN_ENCRYPTION_KEY),
+					publishingEnabled: false,
+					workflowMode: "inbox_draft",
+				}),
+				{ headers },
+			);
+		}
+
 		if (path === "/api/v1/g5/oauth/pkce/start" && method === "POST") {
 			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
 			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
@@ -1889,6 +1905,8 @@ export default {
 						"https://www.googleapis.com/auth/youtube.readonly",
 						"https://www.googleapis.com/auth/yt-analytics.readonly",
 					]
+					: platform === "tiktok"
+					? ["user.info.basic", "video.upload"]
 					: [];
 				const session = await createOAuthPkceSessionInD1(env.DB as D1Database, env.TOKEN_ENCRYPTION_KEY, {
 					businessUnitId: bu as "HQ" | "MAYURIX" | "SKANDORA",
@@ -1914,6 +1932,15 @@ export default {
 						include_granted_scopes: "true",
 					});
 					authorizeUrl = `https://accounts.google.com/o/oauth2/v2/auth?${authParams.toString()}`;
+				} else if (platform === "tiktok" && env.TIKTOK_CLIENT_KEY) {
+					const authParams = new URLSearchParams({
+						client_key: env.TIKTOK_CLIENT_KEY,
+						redirect_uri: String(body.redirectUri),
+						response_type: "code",
+						scope: scopes.join(","),
+						state: session.state,
+					});
+					authorizeUrl = `https://www.tiktok.com/v2/auth/authorize/?${authParams.toString()}`;
 				}
 				return new Response(JSON.stringify({ success: true, ...session, authorizeUrl }), { status: 201, headers });
 			} catch (err) {
@@ -2007,6 +2034,73 @@ export default {
 								.bind(resolvedChannelRef, String(body.socialAccountId))
 								.run();
 						}
+					}
+				} else if (body.code && String(body.platform) === "tiktok") {
+					if (!env.TIKTOK_CLIENT_KEY || !env.TIKTOK_CLIENT_SECRET) {
+						return new Response(
+							JSON.stringify({ success: false, error: "TIKTOK_OAUTH_CREDENTIALS_MISSING" }),
+							{ status: 500, headers },
+						);
+					}
+					const tokenRes = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
+						method: "POST",
+						headers: {
+							"Content-Type": "application/x-www-form-urlencoded",
+							"Cache-Control": "no-cache",
+						},
+						body: new URLSearchParams({
+							client_key: env.TIKTOK_CLIENT_KEY,
+							client_secret: env.TIKTOK_CLIENT_SECRET,
+							code: String(body.code),
+							grant_type: "authorization_code",
+							redirect_uri: String(body.redirectUri || "https://veloryn-portal.pages.dev/oauth/callback"),
+						}).toString(),
+					});
+					const tokenData = (await tokenRes.json().catch(() => null)) as Record<string, unknown> | null;
+					if (!tokenRes.ok || !tokenData?.access_token) {
+						return new Response(
+							JSON.stringify({
+								success: false,
+								error: `TIKTOK_TOKEN_EXCHANGE_FAILED: ${String(tokenData?.error_description || tokenData?.error || tokenRes.status)}`,
+							}),
+							{ status: 400, headers },
+						);
+					}
+					const expiresInSec = typeof tokenData.expires_in === "number" ? tokenData.expires_in : 86400;
+					tokenPayload = {
+						accessToken: String(tokenData.access_token),
+						refreshToken: tokenData.refresh_token ? String(tokenData.refresh_token) : "",
+						tokenType: String(tokenData.token_type || "Bearer"),
+						scopes:
+							typeof tokenData.scope === "string"
+								? tokenData.scope.split(/[,\s]+/).filter(Boolean)
+								: verified.scopes || [],
+						issuedAtUtc: new Date().toISOString(),
+						expiresAtUtc: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+					};
+
+					// Fetch authenticated TikTok user identity (read-only) to bind opaqueAccountRef
+					const openIdFromToken = tokenData.open_id ? String(tokenData.open_id) : "";
+					const userRes = await fetch(
+						"https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name",
+						{ headers: { Authorization: `Bearer ${tokenPayload.accessToken}` } },
+					);
+					let openId = openIdFromToken;
+					let displayName = "";
+					if (userRes.ok) {
+						const userData = (await userRes.json().catch(() => null)) as {
+							data?: { user?: { open_id?: string; display_name?: string } };
+						} | null;
+						const u = userData?.data?.user;
+						if (u?.open_id) openId = u.open_id;
+						if (u?.display_name) displayName = u.display_name;
+					}
+					if (openId) {
+						resolvedChannelRef = `${openId}${displayName ? ` (${displayName})` : ""}`;
+						await (env.DB as D1Database)
+							.prepare("UPDATE social_accounts SET opaque_account_ref = ? WHERE id = ?")
+							.bind(resolvedChannelRef, String(body.socialAccountId))
+							.run();
 					}
 				}
 

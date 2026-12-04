@@ -336,7 +336,16 @@ export const App: React.FC = () => {
 		hasEncryptionKey?: boolean;
 		publishingEnabled: boolean;
 	} | null>(null);
+	const [g5TiktokStatus, setG5TiktokStatus] = useState<{
+		configured: boolean;
+		hasClientKey?: boolean;
+		hasClientSecret?: boolean;
+		hasEncryptionKey?: boolean;
+		publishingEnabled: boolean;
+		workflowMode?: string;
+	} | null>(null);
 	const [connectingYouTube, setConnectingYouTube] = useState<boolean>(false);
+	const [connectingTikTok, setConnectingTikTok] = useState<boolean>(false);
 	const [revokingAccountId, setRevokingAccountId] = useState<string | null>(null);
 	const [youtubeInlineMsg, setYoutubeInlineMsg] = useState<string | null>(null);
 	const [mediaUnitFilter, setMediaUnitFilter] = useState<"ALL" | "MAYURIX" | "SKANDORA">("ALL");
@@ -432,6 +441,7 @@ export const App: React.FC = () => {
 				g5NotifRes,
 				g5AccRes,
 				g5YtRes,
+				g5TtRes,
 			] = await Promise.all([
 				authenticatedFetch("/api/v1/finance/summary"),
 				authenticatedFetch("/api/v1/workforce/agents"),
@@ -453,6 +463,7 @@ export const App: React.FC = () => {
 				authenticatedFetch("/api/v1/g5/notifications"),
 				authenticatedFetch("/api/v1/g5/social-accounts"),
 				authenticatedFetch("/api/v1/g5/youtube/status"),
+				authenticatedFetch("/api/v1/g5/tiktok/status"),
 			]);
 
 			if (finRes.ok) setFinance(await finRes.json());
@@ -546,6 +557,17 @@ export const App: React.FC = () => {
 					hasClientSecret: Boolean(d.hasClientSecret),
 					hasEncryptionKey: Boolean(d.hasEncryptionKey),
 					publishingEnabled: Boolean(d.publishingEnabled),
+				});
+			}
+			if (g5TtRes.ok) {
+				const d = await g5TtRes.json();
+				setG5TiktokStatus({
+					configured: Boolean(d.configured),
+					hasClientKey: Boolean(d.hasClientKey),
+					hasClientSecret: Boolean(d.hasClientSecret),
+					hasEncryptionKey: Boolean(d.hasEncryptionKey),
+					publishingEnabled: Boolean(d.publishingEnabled),
+					workflowMode: d.workflowMode ? String(d.workflowMode) : "inbox_draft",
 				});
 			}
 		} catch (err) {
@@ -667,8 +689,9 @@ export const App: React.FC = () => {
 				window.history.replaceState({}, "", "/");
 				setActiveTab("distribution");
 				if (res.ok && data.success) {
+					const label = pending.platform === "tiktok" ? "Mayurix TikTok" : "Mayurix YouTube";
 					setFeedback({
-						message: `Mayurix YouTube connected (${data.opaqueAccountRef || pending.socialAccountId}) in disabled mode (Vault: ${data.vaultId})`,
+						message: `${label} connected (${data.opaqueAccountRef || pending.socialAccountId}) in disabled mode (Vault: ${data.vaultId})`,
 						type: "success",
 					});
 					await loadDashboardData();
@@ -2412,26 +2435,30 @@ export const App: React.FC = () => {
 					}
 				};
 
-				const handleConnectMayurixYouTube = async () => {
+				const handleConnectMayurixPlatform = async (platform: "youtube" | "tiktok") => {
 					setYoutubeInlineMsg(null);
-					setConnectingYouTube(true);
+					if (platform === "tiktok") setConnectingTikTok(true);
+					else setConnectingYouTube(true);
+					const isTikTok = platform === "tiktok";
 					try {
 						let targetAcc = g5SocialAccounts.find(
-							(a) => a.businessUnitId === "MAYURIX" && a.platform === "youtube" && a.status !== "revoked"
+							(a) => a.businessUnitId === "MAYURIX" && a.platform === platform && a.status !== "revoked"
 						);
 						if (!targetAcc) {
 							const accRes = await authenticatedFetch("/api/v1/g5/social-accounts", {
 								method: "POST",
 								body: JSON.stringify({
 									businessUnitId: "MAYURIX",
-									platform: "youtube",
-									opaqueAccountRef: "@MayurixWorlds",
-									permissions: ["youtube.upload", "youtube.readonly", "yt-analytics.readonly"],
+									platform,
+									opaqueAccountRef: isTikTok ? "@mayurixworlds" : "@MayurixWorlds",
+									permissions: isTikTok
+										? ["user.info.basic", "video.upload"]
+										: ["youtube.upload", "youtube.readonly", "yt-analytics.readonly"],
 								}),
 							});
 							const accData = await accRes.json().catch(() => ({}));
 							if (!accRes.ok || !accData.account) {
-								const msg = `Failed to register Mayurix YouTube account (${accRes.status}): ${accData.error || "Unknown error"}`;
+								const msg = `Failed to register Mayurix ${isTikTok ? "TikTok" : "YouTube"} account (${accRes.status}): ${accData.error || "Unknown error"}`;
 								setYoutubeInlineMsg(msg);
 								setFeedback({ message: msg, type: "error" });
 								return;
@@ -2443,14 +2470,14 @@ export const App: React.FC = () => {
 							method: "POST",
 							body: JSON.stringify({
 								businessUnitId: "MAYURIX",
-								platform: "youtube",
+								platform,
 								accountId: targetAcc?.id,
 								redirectUri,
 							}),
 						});
 						const startData = await startRes.json().catch(() => ({}));
 						if (!startRes.ok || !startData.authorizeUrl) {
-							const msg = `YouTube OAuth start failed (${startRes.status}): ${startData.error || "Missing authorizeUrl (check YOUTUBE_CLIENT_ID / TOKEN_ENCRYPTION_KEY on veloryn-api)"}`;
+							const msg = `${isTikTok ? "TikTok" : "YouTube"} OAuth start failed (${startRes.status}): ${startData.error || `Missing authorizeUrl (check ${isTikTok ? "TIKTOK_CLIENT_KEY" : "YOUTUBE_CLIENT_ID"} / TOKEN_ENCRYPTION_KEY on veloryn-api)`}`;
 							setYoutubeInlineMsg(msg);
 							setFeedback({ message: msg, type: "error" });
 							return;
@@ -2462,7 +2489,7 @@ export const App: React.FC = () => {
 								nonce: startData.nonce,
 								socialAccountId: targetAcc?.id,
 								businessUnitId: "MAYURIX",
-								platform: "youtube",
+								platform,
 								redirectUri,
 							})
 						);
@@ -2472,7 +2499,8 @@ export const App: React.FC = () => {
 						setYoutubeInlineMsg(msg);
 						setFeedback({ message: msg, type: "error" });
 					} finally {
-						setConnectingYouTube(false);
+						if (isTikTok) setConnectingTikTok(false);
+						else setConnectingYouTube(false);
 					}
 				};
 
@@ -2528,7 +2556,7 @@ export const App: React.FC = () => {
 						<div className="card">
 							<div className="card-header">
 								<div>
-									<h3 className="card-title">Connected Platform Accounts (G5.3A — Mayurix YouTube)</h3>
+									<h3 className="card-title">Connected Platform Accounts (G5.3A YouTube &amp; G5.3B TikTok)</h3>
 									<div className="notice">
 										OAuth 2.0 PKCE + AES-256-GCM encrypted vault. All newly connected accounts default to <code>publishing_mode = disabled</code>.
 									</div>
@@ -2537,13 +2565,24 @@ export const App: React.FC = () => {
 									<span className={`badge ${g5YoutubeStatus?.configured ? "badge-green" : "badge-amber"}`}>
 										YouTube Secrets: {g5YoutubeStatus?.configured ? "Configured" : `Pending (ID:${g5YoutubeStatus?.hasClientId ? "Y" : "N"} SEC:${g5YoutubeStatus?.hasClientSecret ? "Y" : "N"} KEY:${g5YoutubeStatus?.hasEncryptionKey ? "Y" : "N"})`}
 									</span>
+									<span className={`badge ${g5TiktokStatus?.configured ? "badge-green" : "badge-amber"}`}>
+										TikTok Secrets: {g5TiktokStatus?.configured ? "Configured (Inbox/Draft)" : `Pending (KEY:${g5TiktokStatus?.hasClientKey ? "Y" : "N"} SEC:${g5TiktokStatus?.hasClientSecret ? "Y" : "N"} ENC:${g5TiktokStatus?.hasEncryptionKey ? "Y" : "N"})`}
+									</span>
 									<button
 										type="button"
 										className="btn btn-primary btn-sm"
 										disabled={connectingYouTube}
-										onClick={handleConnectMayurixYouTube}
+										onClick={() => handleConnectMayurixPlatform("youtube")}
 									>
 										{connectingYouTube ? "Connecting to Google..." : "Connect Mayurix YouTube (@MayurixWorlds)"}
+									</button>
+									<button
+										type="button"
+										className="btn btn-primary btn-sm"
+										disabled={connectingTikTok}
+										onClick={() => handleConnectMayurixPlatform("tiktok")}
+									>
+										{connectingTikTok ? "Connecting to TikTok..." : "Connect Mayurix TikTok (@mayurixworlds)"}
 									</button>
 								</div>
 							</div>
