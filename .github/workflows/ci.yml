@@ -61,7 +61,17 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Step 8: Execute Unit & Runtime Integration Tests
+      # Step 9: Ensure FFmpeg & ffprobe Available for G4.3 Render Verification
+      - name: Ensure FFmpeg & ffprobe Available for G4.3 Render Verification
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=3 update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+
+      # Step 10: Execute Unit & Runtime Integration Tests
       - name: Execute Live Local HTTP & Security Test Suite
         run: node ./scripts/test_live_http_endpoints.js
 
