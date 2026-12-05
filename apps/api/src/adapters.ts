@@ -609,3 +609,63 @@ export function buildTikTokInboxDraftInitRequest(input: {
 		},
 	};
 }
+
+export interface ShopeeManualHandoffPackage {
+	adapterMode: 'ManualHandoffAdapter';
+	platform: 'affiliate';
+	network: 'shopee_my';
+	businessUnitId: 'SKANDORA';
+	productDossierId: string;
+	destinationUrl: string;
+	subId: string;
+	disclosureText: string;
+	sanitizedTitle: string;
+	handoffSteps: string[];
+}
+
+/**
+ * G5.3D-1: Shopee Affiliate Malaysia ManualHandoffAdapter.
+ * Open API (`open-api.affiliate.shopee.com.my/graphql`) requires separate partner
+ * approval; until approved, AG-AFF-001 prepares verified SKANDORA product dossiers
+ * and sanitized Custom Link handoff instructions without scraping or anti-bot bypass.
+ */
+export function buildShopeeManualHandoffPackage(input: {
+	businessUnitId: 'HQ' | 'MAYURIX' | 'SKANDORA';
+	productDossierId: string;
+	title: string;
+	destinationUrl: string;
+	subId: string;
+	disclosureText: string;
+}): ShopeeManualHandoffPackage {
+	if (input.businessUnitId !== 'SKANDORA') {
+		throw new Error(`BUSINESS_UNIT_ISOLATION_VIOLATION: Shopee affiliate handoff is scoped to SKANDORA, got ${input.businessUnitId}.`);
+	}
+	if (!input.destinationUrl.startsWith('https://')) {
+		throw new Error('INVALID_SHOPEE_DESTINATION_URL: Must be an https:// URL.');
+	}
+	if (!input.disclosureText || input.disclosureText.trim().length < 10) {
+		throw new Error('MISSING_AFFILIATE_DISCLOSURE: Mandatory disclosure text required.');
+	}
+	const sanitized = sanitizeExternalMetadata({
+		title: input.title,
+		description: input.disclosureText,
+		channelName: '@skandorapicks',
+		tags: ['skandora', 'shopee_my', 'manual_handoff'],
+	});
+	return {
+		adapterMode: 'ManualHandoffAdapter',
+		platform: 'affiliate',
+		network: 'shopee_my',
+		businessUnitId: 'SKANDORA',
+		productDossierId: input.productDossierId,
+		destinationUrl: input.destinationUrl,
+		subId: input.subId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'skandora_tiktok',
+		disclosureText: input.disclosureText.trim(),
+		sanitizedTitle: String(sanitized.data.title || input.title).slice(0, 140),
+		handoffSteps: [
+			'1. Open affiliate.shopee.com.my -> Offer -> Custom Link (logged in as Skandora).',
+			'2. Paste the verified destinationUrl and set SubID to the generated subId.',
+			'3. Copy the official Shopee short link and attach the mandatory disclosureText.',
+		],
+	};
+}

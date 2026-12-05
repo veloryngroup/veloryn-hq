@@ -2511,6 +2511,50 @@ export const App: React.FC = () => {
 					}
 				};
 
+				const handleRegisterShopeeAffiliate = async () => {
+					setYoutubeInlineMsg(null);
+					setConnectingKey("SKANDORA:affiliate");
+					try {
+						const existing = g5SocialAccounts.find(
+							(a) => a.businessUnitId === "SKANDORA" && a.platform === "affiliate" && a.status !== "revoked"
+						);
+						if (existing) {
+							setFeedback({
+								message: `Shopee Affiliate MY already registered under SKANDORA (${existing.id}) in ManualHandoffAdapter mode`,
+								type: "info",
+							});
+							return;
+						}
+						const accRes = await authenticatedFetch("/api/v1/g5/social-accounts", {
+							method: "POST",
+							body: JSON.stringify({
+								businessUnitId: "SKANDORA",
+								platform: "affiliate",
+								opaqueAccountRef: "Shopee Affiliate MY (skandorapicks@gmail.com) [ManualHandoffAdapter]",
+								permissions: ["shopee.my.custom_link", "shopee.my.product_feed", "ag-aff-001"],
+							}),
+						});
+						const accData = await accRes.json().catch(() => ({}));
+						if (!accRes.ok || !accData.account) {
+							const msg = `Failed to register Shopee Affiliate MY (${accRes.status}): ${accData.error || "Unknown error"}`;
+							setYoutubeInlineMsg(msg);
+							setFeedback({ message: msg, type: "error" });
+							return;
+						}
+						setFeedback({
+							message: `Registered Shopee Affiliate MY (${accData.account.id}) under SKANDORA in ManualHandoffAdapter / disabled mode`,
+							type: "success",
+						});
+						await loadDashboardData();
+					} catch (err: unknown) {
+						const msg = `Shopee Affiliate registration error: ${(err as Error).message}`;
+						setYoutubeInlineMsg(msg);
+						setFeedback({ message: msg, type: "error" });
+					} finally {
+						setConnectingKey(null);
+					}
+				};
+
 				const handleRevokeSocialAccount = async (acc: G5SocialAccount) => {
 					setYoutubeInlineMsg(null);
 					setRevokingAccountId(acc.id);
@@ -2563,9 +2607,9 @@ export const App: React.FC = () => {
 						<div className="card">
 							<div className="card-header">
 								<div>
-									<h3 className="card-title">Connected Platform Accounts (G5.3A–G5.3C)</h3>
+									<h3 className="card-title">Connected Platform Accounts (G5.3A–G5.3D-1)</h3>
 									<div className="notice">
-										OAuth 2.0 PKCE + AES-256-GCM encrypted vault. All newly connected accounts default to <code>publishing_mode = disabled</code>.
+										OAuth 2.0 PKCE + AES-256-GCM encrypted vault &amp; ManualHandoffAdapter records. All newly connected accounts default to <code>publishing_mode = disabled</code>.
 									</div>
 								</div>
 								<div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -2598,6 +2642,14 @@ export const App: React.FC = () => {
 										onClick={() => handleConnectPlatform("SKANDORA", "tiktok")}
 									>
 										{connectingKey === "SKANDORA:tiktok" ? "Connecting to TikTok..." : "Connect Skandora TikTok (@skandorapicks)"}
+									</button>
+									<button
+										type="button"
+										className="btn btn-primary btn-sm"
+										disabled={connectingKey !== null}
+										onClick={handleRegisterShopeeAffiliate}
+									>
+										{connectingKey === "SKANDORA:affiliate" ? "Registering Shopee MY..." : "Register Shopee Affiliate MY (Manual Handoff)"}
 									</button>
 								</div>
 							</div>

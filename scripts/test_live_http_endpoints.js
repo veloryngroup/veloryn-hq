@@ -4900,6 +4900,40 @@ async function runTestSuite() {
     delete currentEnv.TOKEN_ENCRYPTION_KEY;
   });
 
+  // T-G5-3D1-01: Skandora Shopee Affiliate MY ManualHandoffAdapter registration & isolation
+  await assertCase('T-G5-3D1-01: Skandora Shopee Affiliate MY account registration and MAYURIX isolation', async () => {
+    const skAffRes = await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        platform: 'affiliate',
+        opaqueAccountRef: 'Shopee Affiliate MY (skandorapicks@gmail.com) [ManualHandoffAdapter]',
+        permissions: ['shopee.my.custom_link', 'shopee.my.product_feed', 'ag-aff-001']
+      })
+    });
+    if (skAffRes.status !== 201) throw new Error(`Expected 201 registering SKANDORA Shopee affiliate, got ${skAffRes.status}`);
+    const skAff = (await skAffRes.json()).account;
+    if (skAff.businessUnitId !== 'SKANDORA' || skAff.platform !== 'affiliate' || skAff.publishingMode !== 'disabled') {
+      throw new Error(`Invalid SKANDORA affiliate account state: ${JSON.stringify(skAff)}`);
+    }
+
+    // Verify AG-AFF-001 link prep rejects MAYURIX cross-BU attempt
+    const badAffRes = await fetch(`${BASE_URL}/api/v1/g5/affiliate-links`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        productDossierId: 'DOS-SKANDORA-G45-01',
+        destinationUrl: 'https://shopee.com.my/product/123/456',
+        disclosureText: 'Affiliate link: Skandora Picks may earn a commission.'
+      })
+    });
+    if (badAffRes.status === 201) {
+      throw new Error('Expected MAYURIX affiliate-link prep to be blocked by BU isolation');
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);
