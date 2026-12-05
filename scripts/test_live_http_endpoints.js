@@ -4934,6 +4934,25 @@ async function runTestSuite() {
     }
   });
 
+  // T-G5-3D2-01: Skandora Lazada Affiliate MY ManualHandoffAdapter registration & isolation
+  await assertCase('T-G5-3D2-01: Skandora Lazada Affiliate MY account registration and MAYURIX isolation', async () => {
+    const lazAffRes = await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        platform: 'affiliate',
+        opaqueAccountRef: 'Lazada Affiliate MY (Member 237620573) [ManualHandoffAdapter]',
+        permissions: ['lazada.my.link_convertor', 'lazada.my.postback_deferred', 'ag-aff-001']
+      })
+    });
+    if (lazAffRes.status !== 201) throw new Error(`Expected 201 registering SKANDORA Lazada affiliate, got ${lazAffRes.status}`);
+    const lazAff = (await lazAffRes.json()).account;
+    if (lazAff.businessUnitId !== 'SKANDORA' || lazAff.platform !== 'affiliate' || lazAff.publishingMode !== 'disabled') {
+      throw new Error(`Invalid SKANDORA Lazada affiliate account state: ${JSON.stringify(lazAff)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);

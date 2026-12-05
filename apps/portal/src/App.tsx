@@ -2511,16 +2511,23 @@ export const App: React.FC = () => {
 					}
 				};
 
-				const handleRegisterShopeeAffiliate = async () => {
+				const handleRegisterManualAffiliate = async (network: "shopee_my" | "lazada_my") => {
 					setYoutubeInlineMsg(null);
-					setConnectingKey("SKANDORA:affiliate");
+					const isLazada = network === "lazada_my";
+					const label = isLazada ? "Lazada Affiliate MY" : "Shopee Affiliate MY";
+					const prefix = isLazada ? "Lazada Affiliate MY" : "Shopee Affiliate MY";
+					setConnectingKey(`SKANDORA:${network}`);
 					try {
 						const existing = g5SocialAccounts.find(
-							(a) => a.businessUnitId === "SKANDORA" && a.platform === "affiliate" && a.status !== "revoked"
+							(a) =>
+								a.businessUnitId === "SKANDORA" &&
+								a.platform === "affiliate" &&
+								a.status !== "revoked" &&
+								(a.opaqueAccountRef || "").includes(prefix)
 						);
 						if (existing) {
 							setFeedback({
-								message: `Shopee Affiliate MY already registered under SKANDORA (${existing.id}) in ManualHandoffAdapter mode`,
+								message: `${label} already registered under SKANDORA (${existing.id}) in ManualHandoffAdapter mode`,
 								type: "info",
 							});
 							return;
@@ -2530,24 +2537,28 @@ export const App: React.FC = () => {
 							body: JSON.stringify({
 								businessUnitId: "SKANDORA",
 								platform: "affiliate",
-								opaqueAccountRef: "Shopee Affiliate MY (skandorapicks@gmail.com) [ManualHandoffAdapter]",
-								permissions: ["shopee.my.custom_link", "shopee.my.product_feed", "ag-aff-001"],
+								opaqueAccountRef: isLazada
+									? "Lazada Affiliate MY (Member 237620573) [ManualHandoffAdapter]"
+									: "Shopee Affiliate MY (skandorapicks@gmail.com) [ManualHandoffAdapter]",
+								permissions: isLazada
+									? ["lazada.my.link_convertor", "lazada.my.postback_deferred", "ag-aff-001"]
+									: ["shopee.my.custom_link", "shopee.my.product_feed", "ag-aff-001"],
 							}),
 						});
 						const accData = await accRes.json().catch(() => ({}));
 						if (!accRes.ok || !accData.account) {
-							const msg = `Failed to register Shopee Affiliate MY (${accRes.status}): ${accData.error || "Unknown error"}`;
+							const msg = `Failed to register ${label} (${accRes.status}): ${accData.error || "Unknown error"}`;
 							setYoutubeInlineMsg(msg);
 							setFeedback({ message: msg, type: "error" });
 							return;
 						}
 						setFeedback({
-							message: `Registered Shopee Affiliate MY (${accData.account.id}) under SKANDORA in ManualHandoffAdapter / disabled mode`,
+							message: `Registered ${label} (${accData.account.id}) under SKANDORA in ManualHandoffAdapter / disabled mode`,
 							type: "success",
 						});
 						await loadDashboardData();
 					} catch (err: unknown) {
-						const msg = `Shopee Affiliate registration error: ${(err as Error).message}`;
+						const msg = `${label} registration error: ${(err as Error).message}`;
 						setYoutubeInlineMsg(msg);
 						setFeedback({ message: msg, type: "error" });
 					} finally {
@@ -2607,7 +2618,7 @@ export const App: React.FC = () => {
 						<div className="card">
 							<div className="card-header">
 								<div>
-									<h3 className="card-title">Connected Platform Accounts (G5.3A–G5.3D-1)</h3>
+									<h3 className="card-title">Connected Platform Accounts (G5.3A–G5.3D-2)</h3>
 									<div className="notice">
 										OAuth 2.0 PKCE + AES-256-GCM encrypted vault &amp; ManualHandoffAdapter records. All newly connected accounts default to <code>publishing_mode = disabled</code>.
 									</div>
@@ -2647,9 +2658,17 @@ export const App: React.FC = () => {
 										type="button"
 										className="btn btn-primary btn-sm"
 										disabled={connectingKey !== null}
-										onClick={handleRegisterShopeeAffiliate}
+										onClick={() => handleRegisterManualAffiliate("shopee_my")}
 									>
-										{connectingKey === "SKANDORA:affiliate" ? "Registering Shopee MY..." : "Register Shopee Affiliate MY (Manual Handoff)"}
+										{connectingKey === "SKANDORA:shopee_my" ? "Registering Shopee MY..." : "Register Shopee Affiliate MY (Manual Handoff)"}
+									</button>
+									<button
+										type="button"
+										className="btn btn-primary btn-sm"
+										disabled={connectingKey !== null}
+										onClick={() => handleRegisterManualAffiliate("lazada_my")}
+									>
+										{connectingKey === "SKANDORA:lazada_my" ? "Registering Lazada MY..." : "Register Lazada Affiliate MY (Manual Handoff)"}
 									</button>
 								</div>
 							</div>

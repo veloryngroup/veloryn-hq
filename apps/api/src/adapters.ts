@@ -610,10 +610,12 @@ export function buildTikTokInboxDraftInitRequest(input: {
 	};
 }
 
-export interface ShopeeManualHandoffPackage {
+export type AffiliateManualNetwork = 'shopee_my' | 'lazada_my';
+
+export interface AffiliateManualHandoffPackage {
 	adapterMode: 'ManualHandoffAdapter';
 	platform: 'affiliate';
-	network: 'shopee_my';
+	network: AffiliateManualNetwork;
 	businessUnitId: 'SKANDORA';
 	productDossierId: string;
 	destinationUrl: string;
@@ -623,25 +625,27 @@ export interface ShopeeManualHandoffPackage {
 	handoffSteps: string[];
 }
 
+export type ShopeeManualHandoffPackage = AffiliateManualHandoffPackage;
+
 /**
- * G5.3D-1: Shopee Affiliate Malaysia ManualHandoffAdapter.
- * Open API (`open-api.affiliate.shopee.com.my/graphql`) requires separate partner
- * approval; until approved, AG-AFF-001 prepares verified SKANDORA product dossiers
- * and sanitized Custom Link handoff instructions without scraping or anti-bot bypass.
+ * G5.3D-1 / G5.3D-2: Shared SKANDORA Affiliate ManualHandoffAdapter.
+ * Prepares verified SKANDORA product dossiers and sanitized manual link-converter
+ * handoff instructions for Shopee MY or Lazada MY without scraping or anti-bot bypass.
  */
-export function buildShopeeManualHandoffPackage(input: {
+export function buildAffiliateManualHandoffPackage(input: {
+	network: AffiliateManualNetwork;
 	businessUnitId: 'HQ' | 'MAYURIX' | 'SKANDORA';
 	productDossierId: string;
 	title: string;
 	destinationUrl: string;
 	subId: string;
 	disclosureText: string;
-}): ShopeeManualHandoffPackage {
+}): AffiliateManualHandoffPackage {
 	if (input.businessUnitId !== 'SKANDORA') {
-		throw new Error(`BUSINESS_UNIT_ISOLATION_VIOLATION: Shopee affiliate handoff is scoped to SKANDORA, got ${input.businessUnitId}.`);
+		throw new Error(`BUSINESS_UNIT_ISOLATION_VIOLATION: Affiliate handoff is scoped to SKANDORA, got ${input.businessUnitId}.`);
 	}
 	if (!input.destinationUrl.startsWith('https://')) {
-		throw new Error('INVALID_SHOPEE_DESTINATION_URL: Must be an https:// URL.');
+		throw new Error('INVALID_AFFILIATE_DESTINATION_URL: Must be an https:// URL.');
 	}
 	if (!input.disclosureText || input.disclosureText.trim().length < 10) {
 		throw new Error('MISSING_AFFILIATE_DISCLOSURE: Mandatory disclosure text required.');
@@ -650,22 +654,53 @@ export function buildShopeeManualHandoffPackage(input: {
 		title: input.title,
 		description: input.disclosureText,
 		channelName: '@skandorapicks',
-		tags: ['skandora', 'shopee_my', 'manual_handoff'],
+		tags: ['skandora', input.network, 'manual_handoff'],
 	});
+	const safeSubId = input.subId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'skandora_tiktok';
+	const handoffSteps =
+		input.network === 'lazada_my'
+			? [
+					'1. Open adsense.lazada.com.my -> Link Convertor (logged in as Skandora Member 237620573).',
+					`2. Paste the verified destinationUrl and append sub_aff_id=${safeSubId} (or sub_id1).`,
+					'3. Copy the official Lazada tracking link and attach the mandatory disclosureText.',
+				]
+			: [
+					'1. Open affiliate.shopee.com.my -> Offer -> Custom Link (logged in as Skandora).',
+					`2. Paste the verified destinationUrl and set SubID to ${safeSubId}.`,
+					'3. Copy the official Shopee short link and attach the mandatory disclosureText.',
+				];
 	return {
 		adapterMode: 'ManualHandoffAdapter',
 		platform: 'affiliate',
-		network: 'shopee_my',
+		network: input.network,
 		businessUnitId: 'SKANDORA',
 		productDossierId: input.productDossierId,
 		destinationUrl: input.destinationUrl,
-		subId: input.subId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'skandora_tiktok',
+		subId: safeSubId,
 		disclosureText: input.disclosureText.trim(),
 		sanitizedTitle: String(sanitized.data.title || input.title).slice(0, 140),
-		handoffSteps: [
-			'1. Open affiliate.shopee.com.my -> Offer -> Custom Link (logged in as Skandora).',
-			'2. Paste the verified destinationUrl and set SubID to the generated subId.',
-			'3. Copy the official Shopee short link and attach the mandatory disclosureText.',
-		],
+		handoffSteps,
 	};
+}
+
+export function buildShopeeManualHandoffPackage(input: {
+	businessUnitId: 'HQ' | 'MAYURIX' | 'SKANDORA';
+	productDossierId: string;
+	title: string;
+	destinationUrl: string;
+	subId: string;
+	disclosureText: string;
+}): AffiliateManualHandoffPackage {
+	return buildAffiliateManualHandoffPackage({ ...input, network: 'shopee_my' });
+}
+
+export function buildLazadaManualHandoffPackage(input: {
+	businessUnitId: 'HQ' | 'MAYURIX' | 'SKANDORA';
+	productDossierId: string;
+	title: string;
+	destinationUrl: string;
+	subId: string;
+	disclosureText: string;
+}): AffiliateManualHandoffPackage {
+	return buildAffiliateManualHandoffPackage({ ...input, network: 'lazada_my' });
 }
