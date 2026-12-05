@@ -1,9 +1,11 @@
 /**
- * Stage G5.5: Normalized Analytics & Revenue Foundation
+ * Stage G5.5: Normalized Analytics & Revenue Foundation (R2 Remediated)
  *
  * - MAYURIX: channel/content performance (views, watchTimeSec, retentionPct, distribution status)
  * - SKANDORA: affiliate clicks, conversions, commission_myr_sen, merchant/platform, SubID attribution
- * - Strictly sanitized external inputs (no scraping, no fabricated metrics, Involve Asia deferred).
+ * - R2-01: Independent BU ownership validation on optional socialAccountId, affiliateLinkId, contentId
+ * - R2-02: Full-dataset SQL aggregation separated from bounded recent-history display
+ * - R2-03: Dependency-free RFC-4180 CSV parser (quoted commas, escaped quotes, empty fields, CRLF)
  */
 
 import { type D1Database, prepareAuditEventStatement } from './db.js';
@@ -15,6 +17,83 @@ export type AnalyticsSourceMode = 'official_api' | 'verified_csv_import' | 'manu
 function stripCsvFormulaPrefix(raw: string): string {
 	const trimmed = raw.trim();
 	return /^[=+\-@\t\r]/.test(trimmed) ? trimmed.replace(/^[=+\-@\t\r]+/, '') : trimmed;
+}
+
+/**
+ * Dependency-free RFC-4180 CSV parser supporting quoted commas, escaped quotes (""),
+ * empty quoted fields, and CRLF/LF line endings. Fails closed on unclosed quotes.
+ */
+export function parseCsvRecords(csvText: string): string[][] {
+	const rows: string[][] = [];
+	let currentRow: string[] = [];
+	let currentField = '';
+	let inQuotes = false;
+
+	for (let i = 0; i < csvText.length; i++) {
+		const ch = csvText[i] ?? '';
+		if (inQuotes) {
+			if (ch === '"') {
+				if (csvText[i + 1] === '"') {
+					currentField += '"';
+					i++;
+				} else {
+					inQuotes = false;
+				}
+			} else {
+				currentField += ch;
+			}
+		} else if (ch === '"') {
+			inQuotes = true;
+		} else if (ch === ',') {
+			currentRow.push(currentField);
+			currentField = '';
+		} else if (ch === '\r' || ch === '\n') {
+			if (ch === '\r' && csvText[i + 1] === '\n') i++;
+			currentRow.push(currentField);
+			currentField = '';
+			if (currentRow.some((cell) => cell.length > 0)) {
+				rows.push(currentRow);
+			}
+			currentRow = [];
+		} else {
+			currentField += ch;
+		}
+	}
+
+	if (inQuotes) {
+		throw new Error('INVALID_CSV: Unclosed quoted field.');
+	}
+	if (currentField.length > 0 || currentRow.length > 0) {
+		currentRow.push(currentField);
+		if (currentRow.some((cell) => cell.length > 0)) {
+			rows.push(currentRow);
+		}
+	}
+	return rows;
+}
+
+async function verifySkandoraEntityOwnership(
+	db: D1Database,
+	table: 'social_accounts' | 'affiliate_links' | 'content_items',
+	id: string,
+	notFoundCode: string,
+	label: string
+): Promise<{ valid: true } | { valid: false; httpStatus: number; error: string }> {
+	const row = await db
+		.prepare(`SELECT id, business_unit_id FROM ${table} WHERE id = ? LIMIT 1`)
+		.bind(id)
+		.first<{ id: string; business_unit_id: string }>();
+	if (!row) {
+		return { valid: false, httpStatus: 404, error: `${notFoundCode}: ${id}` };
+	}
+	if (row.business_unit_id !== 'SKANDORA') {
+		return {
+			valid: false,
+			httpStatus: 403,
+			error: `BUSINESS_UNIT_ISOLATION_VIOLATION: ${label} ${id} belongs to ${row.business_unit_id}, expected SKANDORA.`,
+		};
+	}
+	return { valid: true };
 }
 
 export async function ingestChannelMetricSnapshotInD1(
@@ -148,6 +227,38 @@ export async function ingestAffiliateAnalyticsInD1(
 		};
 	}
 
+	// R2-01: Independently verify optional referenced entities belong to SKANDORA
+	if (params.socialAccountId) {
+		const chk = await verifySkandoraEntityOwnership(
+			db,
+			'social_accounts',
+			params.socialAccountId,
+			'SOCIAL_ACCOUNT_NOT_FOUND',
+			'socialAccountId'
+		);
+		if (!chk.valid) return { success: false, httpStatus: chk.httpStatus, error: chk.error };
+	}
+	if (params.affiliateLinkId) {
+		const chk = await verifySkandoraEntityOwnership(
+			db,
+			'affiliate_links',
+			params.affiliateLinkId,
+			'AFFILIATE_LINK_NOT_FOUND',
+			'affiliateLinkId'
+		);
+		if (!chk.valid) return { success: false, httpStatus: chk.httpStatus, error: chk.error };
+	}
+	if (params.contentId) {
+		const chk = await verifySkandoraEntityOwnership(
+			db,
+			'content_items',
+			params.contentId,
+			'CONTENT_NOT_FOUND',
+			'contentId'
+		);
+		if (!chk.valid) return { success: false, httpStatus: chk.httpStatus, error: chk.error };
+	}
+
 	const sanitized = sanitizeExternalAnalytics({
 		views: 0,
 		watchTimeSec: 0,
@@ -244,19 +355,23 @@ export async function importAffiliateCsvInD1(
 	if (params.businessUnitId !== 'SKANDORA') {
 		return { success: false, httpStatus: 403, error: 'BUSINESS_UNIT_ISOLATION_VIOLATION: CSV import scoped to SKANDORA.' };
 	}
-	const lines = params.csvText
-		.split(/\r?\n/)
-		.map((l) => l.trim())
-		.filter(Boolean);
-	if (lines.length < 2) {
+
+	let rows: string[][];
+	try {
+		rows = parseCsvRecords(params.csvText);
+	} catch (err) {
+		return { success: false, httpStatus: 400, error: (err as Error).message };
+	}
+
+	if (rows.length < 2) {
 		return { success: false, httpStatus: 400, error: 'INVALID_CSV: Expected header row + at least 1 data row.' };
 	}
 
-	const headerLine = lines[0];
-	if (!headerLine) {
+	const headerRow = rows[0];
+	if (!headerRow) {
 		return { success: false, httpStatus: 400, error: 'INVALID_CSV: Missing header row.' };
 	}
-	const headerCols = headerLine.split(',').map((h) => stripCsvFormulaPrefix(h).toLowerCase());
+	const headerCols = headerRow.map((h) => stripCsvFormulaPrefix(h).toLowerCase());
 	const idxSubId = headerCols.indexOf('sub_id');
 	const idxClicks = headerCols.indexOf('clicks');
 	const idxConv = headerCols.indexOf('conversions');
@@ -275,14 +390,13 @@ export async function importAffiliateCsvInD1(
 
 	const entryIds: string[] = [];
 	const fallbackDate = new Date().toISOString();
-	for (let i = 1; i < lines.length; i++) {
-		const rowLine = lines[i];
-		if (!rowLine) continue;
-		const cols = rowLine.split(',');
-		const clicks = Number(stripCsvFormulaPrefix(cols[idxClicks] || ''));
-		const conversions = Number(stripCsvFormulaPrefix(cols[idxConv] || ''));
-		const commissionMyrSen = Number(stripCsvFormulaPrefix(cols[idxCommSen] || ''));
-		const rawStatus = idxStatus >= 0 ? stripCsvFormulaPrefix(cols[idxStatus] || 'pending') : 'pending';
+	for (let i = 1; i < rows.length; i++) {
+		const cols = rows[i];
+		if (!cols) continue;
+		const clicks = Number(stripCsvFormulaPrefix(cols[idxClicks] ?? ''));
+		const conversions = Number(stripCsvFormulaPrefix(cols[idxConv] ?? ''));
+		const commissionMyrSen = Number(stripCsvFormulaPrefix(cols[idxCommSen] ?? ''));
+		const rawStatus = idxStatus >= 0 ? stripCsvFormulaPrefix(cols[idxStatus] ?? 'pending') : 'pending';
 		const commissionStatus: 'pending' | 'confirmed' | 'rejected' =
 			rawStatus === 'confirmed' || rawStatus === 'rejected' ? rawStatus : 'pending';
 
@@ -291,8 +405,8 @@ export async function importAffiliateCsvInD1(
 			merchantPlatform: params.merchantPlatform,
 			sourceMode: 'verified_csv_import',
 			subId: idxSubId >= 0 ? cols[idxSubId] : undefined,
-			windowStartUtc: idxStart >= 0 && cols[idxStart] ? stripCsvFormulaPrefix(cols[idxStart]) : fallbackDate,
-			windowEndUtc: idxEnd >= 0 && cols[idxEnd] ? stripCsvFormulaPrefix(cols[idxEnd]) : fallbackDate,
+			windowStartUtc: idxStart >= 0 && cols[idxStart] ? stripCsvFormulaPrefix(cols[idxStart] ?? '') : fallbackDate,
+			windowEndUtc: idxEnd >= 0 && cols[idxEnd] ? stripCsvFormulaPrefix(cols[idxEnd] ?? '') : fallbackDate,
 			clicks,
 			conversions,
 			commissionMyrSen,
@@ -330,6 +444,25 @@ export async function getFounderAnalyticsSummaryFromD1(db: D1Database): Promise<
 	};
 	integrationCheckpoints: Array<Record<string, unknown>>;
 }> {
+	// R2-02: Full-dataset SQL aggregation for MAYURIX totals (independent of LIMIT 20 display)
+	const mayurixAgg = await db
+		.prepare(
+			`SELECT COUNT(*) AS total_snapshots,
+			        COALESCE(SUM(CAST(json_extract(m.metrics_json, '$.views') AS INTEGER)), 0) AS total_views,
+			        COALESCE(SUM(CAST(json_extract(m.metrics_json, '$.watchTimeSec') AS INTEGER)), 0) AS total_watch_time_sec,
+			        COALESCE(AVG(CAST(json_extract(m.metrics_json, '$.retentionPct') AS REAL)), 0) AS avg_retention_pct
+			 FROM metric_snapshots m
+			 JOIN publications p ON m.publication_id = p.id
+			 JOIN content_items c ON p.content_id = c.id
+			 WHERE c.business_unit_id = 'MAYURIX'`
+		)
+		.first<{
+			total_snapshots: number;
+			total_views: number;
+			total_watch_time_sec: number;
+			avg_retention_pct: number;
+		}>();
+
 	const mayurixSnaps = await db
 		.prepare(
 			`SELECT m.id, m.publication_id, m.observed_or_estimated, m.metrics_json, m.source_ref, m.fetched_at_utc,
@@ -342,26 +475,17 @@ export async function getFounderAnalyticsSummaryFromD1(db: D1Database): Promise<
 		)
 		.all<Record<string, unknown>>();
 
-	let totalViews = 0;
-	let totalWatchTimeSec = 0;
-	let retentionSum = 0;
 	const recentSnapshots = (mayurixSnaps.results || []).map((r) => {
 		const parsed = JSON.parse(String(r.metrics_json || '{}')) as Record<string, number>;
-		const views = Number(parsed.views || 0);
-		const watchTimeSec = Number(parsed.watchTimeSec || 0);
-		const retentionPct = Number(parsed.retentionPct || 0);
-		totalViews += views;
-		totalWatchTimeSec += watchTimeSec;
-		retentionSum += retentionPct;
 		return {
 			id: r.id,
 			publicationId: r.publication_id,
 			contentTitle: r.content_title,
 			publicationStatus: r.publication_status,
 			observedOrEstimated: r.observed_or_estimated,
-			views,
-			watchTimeSec,
-			retentionPct,
+			views: Number(parsed.views || 0),
+			watchTimeSec: Number(parsed.watchTimeSec || 0),
+			retentionPct: Number(parsed.retentionPct || 0),
 			sourceRef: r.source_ref,
 			fetchedAtUtc: r.fetched_at_utc,
 		};
@@ -381,6 +505,53 @@ export async function getFounderAnalyticsSummaryFromD1(db: D1Database): Promise<
 		distributionCounts[String(row.status)] = Number(row.cnt || 0);
 	}
 
+	// R2-02: Full-dataset SQL aggregation for SKANDORA totals (independent of LIMIT 50 display)
+	const skAggRes = await db
+		.prepare(
+			`SELECT merchant_platform,
+			        commission_status,
+			        COUNT(*) AS entry_count,
+			        COALESCE(SUM(clicks), 0) AS sum_clicks,
+			        COALESCE(SUM(conversions), 0) AS sum_conversions,
+			        COALESCE(SUM(commission_myr_sen), 0) AS sum_commission_myr_sen
+			 FROM affiliate_analytics_entries
+			 WHERE business_unit_id = 'SKANDORA'
+			 GROUP BY merchant_platform, commission_status`
+		)
+		.all<{
+			merchant_platform: string;
+			commission_status: string;
+			entry_count: number;
+			sum_clicks: number;
+			sum_conversions: number;
+			sum_commission_myr_sen: number;
+		}>();
+
+	let totalEntries = 0;
+	let totalClicks = 0;
+	let totalConversions = 0;
+	let pendingCommissionMyrSen = 0;
+	let confirmedCommissionMyrSen = 0;
+	const byMerchantPlatform: Record<string, { clicks: number; conversions: number; commissionMyrSen: number }> = {};
+
+	for (const row of skAggRes.results || []) {
+		const count = Number(row.entry_count || 0);
+		const clicks = Number(row.sum_clicks || 0);
+		const conversions = Number(row.sum_conversions || 0);
+		const commSen = Number(row.sum_commission_myr_sen || 0);
+		const mp = String(row.merchant_platform || 'unknown');
+		totalEntries += count;
+		totalClicks += clicks;
+		totalConversions += conversions;
+		if (row.commission_status === 'confirmed') confirmedCommissionMyrSen += commSen;
+		else if (row.commission_status === 'pending') pendingCommissionMyrSen += commSen;
+
+		if (!byMerchantPlatform[mp]) byMerchantPlatform[mp] = { clicks: 0, conversions: 0, commissionMyrSen: 0 };
+		byMerchantPlatform[mp].clicks += clicks;
+		byMerchantPlatform[mp].conversions += conversions;
+		byMerchantPlatform[mp].commissionMyrSen += commSen;
+	}
+
 	const skEntriesRes = await db
 		.prepare(
 			`SELECT id, merchant_platform, source_mode, sub_id, clicks, conversions,
@@ -391,43 +562,21 @@ export async function getFounderAnalyticsSummaryFromD1(db: D1Database): Promise<
 		)
 		.all<Record<string, unknown>>();
 
-	let totalClicks = 0;
-	let totalConversions = 0;
-	let pendingCommissionMyrSen = 0;
-	let confirmedCommissionMyrSen = 0;
-	const byMerchantPlatform: Record<string, { clicks: number; conversions: number; commissionMyrSen: number }> = {};
-
-	for (const r of skEntriesRes.results || []) {
-		const clicks = Number(r.clicks || 0);
-		const conversions = Number(r.conversions || 0);
-		const commSen = Number(r.commission_myr_sen || 0);
-		const mp = String(r.merchant_platform || 'unknown');
-		totalClicks += clicks;
-		totalConversions += conversions;
-		if (r.commission_status === 'confirmed') confirmedCommissionMyrSen += commSen;
-		else if (r.commission_status === 'pending') pendingCommissionMyrSen += commSen;
-
-		if (!byMerchantPlatform[mp]) byMerchantPlatform[mp] = { clicks: 0, conversions: 0, commissionMyrSen: 0 };
-		byMerchantPlatform[mp].clicks += clicks;
-		byMerchantPlatform[mp].conversions += conversions;
-		byMerchantPlatform[mp].commissionMyrSen += commSen;
-	}
-
 	const checkpointsRes = await db
 		.prepare('SELECT id, stage, business_unit_id, integration_key, status, notes, updated_at_utc FROM external_integration_checkpoints ORDER BY stage ASC')
 		.all<Record<string, unknown>>();
 
 	return {
 		mayurix: {
-			totalSnapshots: recentSnapshots.length,
-			totalViews,
-			totalWatchTimeSec,
-			avgRetentionPct: recentSnapshots.length > 0 ? Number((retentionSum / recentSnapshots.length).toFixed(2)) : 0,
+			totalSnapshots: Number(mayurixAgg?.total_snapshots || 0),
+			totalViews: Number(mayurixAgg?.total_views || 0),
+			totalWatchTimeSec: Number(mayurixAgg?.total_watch_time_sec || 0),
+			avgRetentionPct: Number(Number(mayurixAgg?.avg_retention_pct || 0).toFixed(2)),
 			distributionCounts,
 			recentSnapshots,
 		},
 		skandora: {
-			totalEntries: (skEntriesRes.results || []).length,
+			totalEntries,
 			totalClicks,
 			totalConversions,
 			pendingCommissionMyrSen,

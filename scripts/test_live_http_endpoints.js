@@ -5116,6 +5116,154 @@ async function runTestSuite() {
     }
   });
 
+  // T-G5-R2-01: R2-01 Cross-BU reference validation on optional socialAccountId, affiliateLinkId, contentId
+  await assertCase('T-G5-R2-01: Affiliate analytics rejects MAYURIX socialAccountId, contentId, and invalid affiliateLinkId with zero rows', async () => {
+    const beforeCount = sqliteDb.prepare("SELECT COUNT(*) AS cnt FROM affiliate_analytics_entries").get().cnt;
+    const mayAccRes = await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', platform: 'youtube', opaqueAccountRef: '@MayurixWorlds' })
+    });
+    const mayAccId = (await mayAccRes.json()).account.id;
+
+    // 1. MAYURIX socialAccountId attached to SKANDORA affiliate analytics -> 403
+    const r1 = await fetch(`${BASE_URL}/api/v1/g5/analytics/affiliate-entry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        merchantPlatform: 'shopee_my',
+        sourceMode: 'manual_entry',
+        socialAccountId: mayAccId,
+        clicks: 10,
+        conversions: 1,
+        commissionMyrSen: 100
+      })
+    });
+    const d1 = await r1.json();
+    if (r1.status !== 403 || !String(d1.error || '').includes('BUSINESS_UNIT_ISOLATION_VIOLATION')) {
+      throw new Error(`Expected 403 BUSINESS_UNIT_ISOLATION_VIOLATION for MAYURIX socialAccountId, got ${r1.status}: ${JSON.stringify(d1)}`);
+    }
+
+    // 2. MAYURIX contentId attached to SKANDORA affiliate analytics -> 403
+    const r2 = await fetch(`${BASE_URL}/api/v1/g5/analytics/affiliate-entry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        merchantPlatform: 'lazada_my',
+        sourceMode: 'manual_entry',
+        contentId: 'CNT-MAYURIX-G45-01',
+        clicks: 10,
+        conversions: 1,
+        commissionMyrSen: 100
+      })
+    });
+    const d2 = await r2.json();
+    if (r2.status !== 403 || !String(d2.error || '').includes('BUSINESS_UNIT_ISOLATION_VIOLATION')) {
+      throw new Error(`Expected 403 BUSINESS_UNIT_ISOLATION_VIOLATION for MAYURIX contentId, got ${r2.status}: ${JSON.stringify(d2)}`);
+    }
+
+    // 3. Non-existent affiliateLinkId -> 404
+    const r3 = await fetch(`${BASE_URL}/api/v1/g5/analytics/affiliate-entry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        merchantPlatform: 'shopee_my',
+        sourceMode: 'manual_entry',
+        affiliateLinkId: 'AFF-NONEXISTENT-999',
+        clicks: 5,
+        conversions: 0,
+        commissionMyrSen: 0
+      })
+    });
+    if (r3.status !== 404) {
+      throw new Error(`Expected 404 for non-existent affiliateLinkId, got ${r3.status}`);
+    }
+
+    const afterCount = sqliteDb.prepare("SELECT COUNT(*) AS cnt FROM affiliate_analytics_entries").get().cnt;
+    if (afterCount !== beforeCount) {
+      throw new Error(`Expected zero new rows after rejected R2-01 attempts, before=${beforeCount}, after=${afterCount}`);
+    }
+  });
+
+  // T-G5-R2-03: R2-03 Robust RFC-4180 CSV Parsing (quoted commas, escaped quotes, empty quoted fields, CRLF)
+  await assertCase('T-G5-R2-03: RFC-4180 CSV import handles quoted commas, escaped quotes, empty fields, and CRLF', async () => {
+    const csvPayload = [
+      '"sub_id","notes","clicks","conversions","commission_myr_sen","commission_status"',
+      '"skandora,gan_01","GaN ""65W"" Charger, MY",40,2,500,"confirmed"',
+      '"","Empty sub_id, CRLF",15,1,200,"pending"'
+    ].join('\r\n');
+    const csvRes = await fetch(`${BASE_URL}/api/v1/g5/analytics/affiliate-csv-import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        merchantPlatform: 'lazada_my',
+        sourceRef: 'lazada_rfc4180_export.csv',
+        csvText: csvPayload
+      })
+    });
+    const csvData = await csvRes.json();
+    if (csvRes.status !== 201 || csvData.importedCount !== 2) {
+      throw new Error(`Expected 201 importing 2 RFC-4180 rows, got ${csvRes.status}: ${JSON.stringify(csvData)}`);
+    }
+  });
+
+  // T-G5-R2-02: R2-02 True Founder Analytics Totals across >20 snapshots and >50 affiliate entries
+  await assertCase('T-G5-R2-02: Founder analytics summary computes true full-dataset totals beyond LIMIT 20 and LIMIT 50', async () => {
+    const pubRow = sqliteDb.prepare("SELECT p.id FROM publications p JOIN content_items c ON p.content_id = c.id WHERE c.business_unit_id = 'MAYURIX' LIMIT 1").get();
+    const beforeSum = await (await fetch(`${BASE_URL}/api/v1/g5/analytics/summary`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    })).json();
+
+    // Insert 22 MAYURIX snapshots (exceeding LIMIT 20)
+    const now = new Date().toISOString();
+    const snapStmt = sqliteDb.prepare(
+      "INSERT INTO metric_snapshots (id, publication_id, observed_or_estimated, fetched_at_utc, window_start_utc, window_end_utc, metrics_json, source_ref) VALUES (?, ?, 'observed', ?, ?, ?, ?, 'r2_scale_test')"
+    );
+    for (let i = 0; i < 22; i++) {
+      snapStmt.run(
+        `SNAP-R2-${i}-${Date.now()}`,
+        pubRow.id,
+        now,
+        now,
+        now,
+        JSON.stringify({ views: 100, watchTimeSec: 500, retentionPct: 50, clicks: 0, conversions: 0, revenueMyrSen: 0, observedOrEstimated: 'observed' })
+      );
+    }
+
+    // Insert 52 SKANDORA affiliate entries (exceeding LIMIT 50)
+    const affStmt = sqliteDb.prepare(
+      "INSERT INTO affiliate_analytics_entries (id, business_unit_id, merchant_platform, source_mode, sub_id, clicks, conversions, commission_myr_sen, commission_status, observed_or_estimated, window_start_utc, window_end_utc, source_ref, imported_by_actor_id, created_at_utc) VALUES (?, 'SKANDORA', 'shopee_my', 'verified_csv_import', ?, 10, 1, 250, 'confirmed', 'observed', ?, ?, 'r2_scale_test', 'founder', ?)"
+    );
+    for (let i = 0; i < 52; i++) {
+      affStmt.run(`AFF-R2-${i}-${Date.now()}`, `r2_sub_${i}`, now, now, now);
+    }
+
+    const afterSum = await (await fetch(`${BASE_URL}/api/v1/g5/analytics/summary`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    })).json();
+
+    if (
+      afterSum.mayurix.totalSnapshots !== beforeSum.mayurix.totalSnapshots + 22 ||
+      afterSum.mayurix.totalViews !== beforeSum.mayurix.totalViews + 2200 ||
+      afterSum.mayurix.recentSnapshots.length !== 20
+    ) {
+      throw new Error(`MAYURIX full-dataset totals mismatch: before=${JSON.stringify(beforeSum.mayurix)}, after=${JSON.stringify(afterSum.mayurix)}`);
+    }
+
+    if (
+      afterSum.skandora.totalEntries !== beforeSum.skandora.totalEntries + 52 ||
+      afterSum.skandora.totalClicks !== beforeSum.skandora.totalClicks + 520 ||
+      afterSum.skandora.confirmedCommissionMyrSen !== beforeSum.skandora.confirmedCommissionMyrSen + 52 * 250 ||
+      afterSum.skandora.recentEntries.length !== 50
+    ) {
+      throw new Error(`SKANDORA full-dataset totals mismatch: before=${JSON.stringify(beforeSum.skandora)}, after=${JSON.stringify(afterSum.skandora)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);
