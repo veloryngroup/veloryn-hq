@@ -344,6 +344,31 @@ export const App: React.FC = () => {
 		publishingEnabled: boolean;
 		workflowMode?: string;
 	} | null>(null);
+	const [g5AnalyticsSummary, setG5AnalyticsSummary] = useState<{
+		mayurix: {
+			totalSnapshots: number;
+			totalViews: number;
+			totalWatchTimeSec: number;
+			avgRetentionPct: number;
+			distributionCounts: Record<string, number>;
+		};
+		skandora: {
+			totalEntries: number;
+			totalClicks: number;
+			totalConversions: number;
+			pendingCommissionMyrSen: number;
+			confirmedCommissionMyrSen: number;
+			byMerchantPlatform: Record<string, { clicks: number; conversions: number; commissionMyrSen: number }>;
+		};
+		integrationCheckpoints: Array<{
+			id: string;
+			stage: string;
+			business_unit_id: string;
+			integration_key: string;
+			status: string;
+			notes: string;
+		}>;
+	} | null>(null);
 	const [connectingKey, setConnectingKey] = useState<string | null>(null);
 	const [revokingAccountId, setRevokingAccountId] = useState<string | null>(null);
 	const [youtubeInlineMsg, setYoutubeInlineMsg] = useState<string | null>(null);
@@ -441,6 +466,7 @@ export const App: React.FC = () => {
 				g5AccRes,
 				g5YtRes,
 				g5TtRes,
+				g5AnalyticsRes,
 			] = await Promise.all([
 				authenticatedFetch("/api/v1/finance/summary"),
 				authenticatedFetch("/api/v1/workforce/agents"),
@@ -463,6 +489,7 @@ export const App: React.FC = () => {
 				authenticatedFetch("/api/v1/g5/social-accounts"),
 				authenticatedFetch("/api/v1/g5/youtube/status"),
 				authenticatedFetch("/api/v1/g5/tiktok/status"),
+				authenticatedFetch("/api/v1/g5/analytics/summary"),
 			]);
 
 			if (finRes.ok) setFinance(await finRes.json());
@@ -568,6 +595,9 @@ export const App: React.FC = () => {
 					publishingEnabled: Boolean(d.publishingEnabled),
 					workflowMode: d.workflowMode ? String(d.workflowMode) : "inbox_draft",
 				});
+			}
+			if (g5AnalyticsRes.ok) {
+				setG5AnalyticsSummary(await g5AnalyticsRes.json());
 			}
 		} catch (err) {
 			console.warn("Dashboard background fetch error:", err);
@@ -1762,6 +1792,53 @@ export const App: React.FC = () => {
 
 						<div className="card">
 							<div className="card-header">
+								<div>
+									<h3 className="card-title">G5.5 Analytics &amp; Revenue Foundation + G5.3 Closure Checkpoints</h3>
+									<div className="notice">
+										Normalized MAYURIX channel telemetry &amp; SKANDORA affiliate attribution (official APIs or verified CSV/manual imports only; zero scraping or fabricated metrics).
+									</div>
+								</div>
+								<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+									<span className="badge badge-cyan">MAYURIX Views: {g5AnalyticsSummary?.mayurix.totalViews ?? 0}</span>
+									<span className="badge badge-purple">SKANDORA Clicks: {g5AnalyticsSummary?.skandora.totalClicks ?? 0}</span>
+									<span className="badge badge-green">
+										Confirmed Comm: RM {(((g5AnalyticsSummary?.skandora.confirmedCommissionMyrSen ?? 0) / 100)).toFixed(2)}
+									</span>
+									<span className="badge badge-amber">
+										Pending Comm: RM {(((g5AnalyticsSummary?.skandora.pendingCommissionMyrSen ?? 0) / 100)).toFixed(2)}
+									</span>
+								</div>
+							</div>
+							{g5AnalyticsSummary && g5AnalyticsSummary.integrationCheckpoints.length > 0 && (
+								<div className="table-container">
+									<table>
+										<thead>
+											<tr>
+												<th>Stage</th>
+												<th>Unit</th>
+												<th>Integration</th>
+												<th>Status</th>
+												<th>Governance Notes</th>
+											</tr>
+										</thead>
+										<tbody>
+											{g5AnalyticsSummary.integrationCheckpoints.map((chk) => (
+												<tr key={chk.id}>
+													<td><code>{chk.stage}</code></td>
+													<td><span className="badge badge-purple">{chk.business_unit_id}</span></td>
+													<td><code>{chk.integration_key}</code></td>
+													<td><span className="badge badge-amber">{chk.status}</span></td>
+													<td style={{ fontSize: 12, color: "var(--text-muted)" }}>{chk.notes}</td>
+												</tr>
+											))}
+										</tbody>
+									</table>
+								</div>
+							)}
+						</div>
+
+						<div className="card">
+							<div className="card-header">
 								<h3 className="card-title">Dispatch New Task</h3>
 								<span className="badge badge-cyan">D1 Record</span>
 							</div>
@@ -2197,6 +2274,53 @@ export const App: React.FC = () => {
 									</tbody>
 								</table>
 							</div>
+						</div>
+
+						<div className="card">
+							<div className="card-header">
+								<div>
+									<h3 className="card-title">G5.5 Analytics &amp; Revenue Foundation + G5.3 Closure Checkpoints</h3>
+									<div className="notice">
+										Normalized MAYURIX channel telemetry &amp; SKANDORA affiliate attribution (official APIs or verified CSV/manual imports only; zero scraping or fabricated metrics).
+									</div>
+								</div>
+								<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+									<span className="badge badge-cyan">MAYURIX Views: {g5AnalyticsSummary?.mayurix.totalViews ?? 0}</span>
+									<span className="badge badge-purple">SKANDORA Clicks: {g5AnalyticsSummary?.skandora.totalClicks ?? 0}</span>
+									<span className="badge badge-green">
+										Confirmed Comm: RM {(((g5AnalyticsSummary?.skandora.confirmedCommissionMyrSen ?? 0) / 100)).toFixed(2)}
+									</span>
+									<span className="badge badge-amber">
+										Pending Comm: RM {(((g5AnalyticsSummary?.skandora.pendingCommissionMyrSen ?? 0) / 100)).toFixed(2)}
+									</span>
+								</div>
+							</div>
+							{g5AnalyticsSummary && g5AnalyticsSummary.integrationCheckpoints.length > 0 && (
+								<div className="table-container">
+									<table>
+										<thead>
+											<tr>
+												<th>Stage</th>
+												<th>Unit</th>
+												<th>Integration</th>
+												<th>Status</th>
+												<th>Governance Notes</th>
+											</tr>
+										</thead>
+										<tbody>
+											{g5AnalyticsSummary.integrationCheckpoints.map((chk) => (
+												<tr key={chk.id}>
+													<td><code>{chk.stage}</code></td>
+													<td><span className="badge badge-purple">{chk.business_unit_id}</span></td>
+													<td><code>{chk.integration_key}</code></td>
+													<td><span className="badge badge-amber">{chk.status}</span></td>
+													<td style={{ fontSize: 12, color: "var(--text-muted)" }}>{chk.notes}</td>
+												</tr>
+											))}
+										</tbody>
+									</table>
+								</div>
+							)}
 						</div>
 
 						{/* Split Creative Workspace: Left Inspector + Right 9:16 Video Preview */}
@@ -2730,6 +2854,53 @@ export const App: React.FC = () => {
 
 						<div className="card">
 							<div className="card-header">
+								<div>
+									<h3 className="card-title">G5.5 Analytics &amp; Revenue Foundation + G5.3 Closure Checkpoints</h3>
+									<div className="notice">
+										Normalized MAYURIX channel telemetry &amp; SKANDORA affiliate attribution (official APIs or verified CSV/manual imports only; zero scraping or fabricated metrics).
+									</div>
+								</div>
+								<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+									<span className="badge badge-cyan">MAYURIX Views: {g5AnalyticsSummary?.mayurix.totalViews ?? 0}</span>
+									<span className="badge badge-purple">SKANDORA Clicks: {g5AnalyticsSummary?.skandora.totalClicks ?? 0}</span>
+									<span className="badge badge-green">
+										Confirmed Comm: RM {(((g5AnalyticsSummary?.skandora.confirmedCommissionMyrSen ?? 0) / 100)).toFixed(2)}
+									</span>
+									<span className="badge badge-amber">
+										Pending Comm: RM {(((g5AnalyticsSummary?.skandora.pendingCommissionMyrSen ?? 0) / 100)).toFixed(2)}
+									</span>
+								</div>
+							</div>
+							{g5AnalyticsSummary && g5AnalyticsSummary.integrationCheckpoints.length > 0 && (
+								<div className="table-container">
+									<table>
+										<thead>
+											<tr>
+												<th>Stage</th>
+												<th>Unit</th>
+												<th>Integration</th>
+												<th>Status</th>
+												<th>Governance Notes</th>
+											</tr>
+										</thead>
+										<tbody>
+											{g5AnalyticsSummary.integrationCheckpoints.map((chk) => (
+												<tr key={chk.id}>
+													<td><code>{chk.stage}</code></td>
+													<td><span className="badge badge-purple">{chk.business_unit_id}</span></td>
+													<td><code>{chk.integration_key}</code></td>
+													<td><span className="badge badge-amber">{chk.status}</span></td>
+													<td style={{ fontSize: 12, color: "var(--text-muted)" }}>{chk.notes}</td>
+												</tr>
+											))}
+										</tbody>
+									</table>
+								</div>
+							)}
+						</div>
+
+						<div className="card">
+							<div className="card-header">
 								<h3 className="card-title">Approved Content Eligible for Distribution Prep</h3>
 								<span className="badge badge-green">{readyContent.length} Ready</span>
 							</div>
@@ -2778,6 +2949,53 @@ export const App: React.FC = () => {
 
 						<div className="card">
 							<div className="card-header">
+								<div>
+									<h3 className="card-title">G5.5 Analytics &amp; Revenue Foundation + G5.3 Closure Checkpoints</h3>
+									<div className="notice">
+										Normalized MAYURIX channel telemetry &amp; SKANDORA affiliate attribution (official APIs or verified CSV/manual imports only; zero scraping or fabricated metrics).
+									</div>
+								</div>
+								<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+									<span className="badge badge-cyan">MAYURIX Views: {g5AnalyticsSummary?.mayurix.totalViews ?? 0}</span>
+									<span className="badge badge-purple">SKANDORA Clicks: {g5AnalyticsSummary?.skandora.totalClicks ?? 0}</span>
+									<span className="badge badge-green">
+										Confirmed Comm: RM {(((g5AnalyticsSummary?.skandora.confirmedCommissionMyrSen ?? 0) / 100)).toFixed(2)}
+									</span>
+									<span className="badge badge-amber">
+										Pending Comm: RM {(((g5AnalyticsSummary?.skandora.pendingCommissionMyrSen ?? 0) / 100)).toFixed(2)}
+									</span>
+								</div>
+							</div>
+							{g5AnalyticsSummary && g5AnalyticsSummary.integrationCheckpoints.length > 0 && (
+								<div className="table-container">
+									<table>
+										<thead>
+											<tr>
+												<th>Stage</th>
+												<th>Unit</th>
+												<th>Integration</th>
+												<th>Status</th>
+												<th>Governance Notes</th>
+											</tr>
+										</thead>
+										<tbody>
+											{g5AnalyticsSummary.integrationCheckpoints.map((chk) => (
+												<tr key={chk.id}>
+													<td><code>{chk.stage}</code></td>
+													<td><span className="badge badge-purple">{chk.business_unit_id}</span></td>
+													<td><code>{chk.integration_key}</code></td>
+													<td><span className="badge badge-amber">{chk.status}</span></td>
+													<td style={{ fontSize: 12, color: "var(--text-muted)" }}>{chk.notes}</td>
+												</tr>
+											))}
+										</tbody>
+									</table>
+								</div>
+							)}
+						</div>
+
+						<div className="card">
+							<div className="card-header">
 								<h3 className="card-title">Prepared Distribution Packages Queue</h3>
 								<span className="badge badge-cyan">{g5DistributionPackages.length} Packages</span>
 							</div>
@@ -2815,6 +3033,53 @@ export const App: React.FC = () => {
 									</tbody>
 								</table>
 							</div>
+						</div>
+
+						<div className="card">
+							<div className="card-header">
+								<div>
+									<h3 className="card-title">G5.5 Analytics &amp; Revenue Foundation + G5.3 Closure Checkpoints</h3>
+									<div className="notice">
+										Normalized MAYURIX channel telemetry &amp; SKANDORA affiliate attribution (official APIs or verified CSV/manual imports only; zero scraping or fabricated metrics).
+									</div>
+								</div>
+								<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+									<span className="badge badge-cyan">MAYURIX Views: {g5AnalyticsSummary?.mayurix.totalViews ?? 0}</span>
+									<span className="badge badge-purple">SKANDORA Clicks: {g5AnalyticsSummary?.skandora.totalClicks ?? 0}</span>
+									<span className="badge badge-green">
+										Confirmed Comm: RM {(((g5AnalyticsSummary?.skandora.confirmedCommissionMyrSen ?? 0) / 100)).toFixed(2)}
+									</span>
+									<span className="badge badge-amber">
+										Pending Comm: RM {(((g5AnalyticsSummary?.skandora.pendingCommissionMyrSen ?? 0) / 100)).toFixed(2)}
+									</span>
+								</div>
+							</div>
+							{g5AnalyticsSummary && g5AnalyticsSummary.integrationCheckpoints.length > 0 && (
+								<div className="table-container">
+									<table>
+										<thead>
+											<tr>
+												<th>Stage</th>
+												<th>Unit</th>
+												<th>Integration</th>
+												<th>Status</th>
+												<th>Governance Notes</th>
+											</tr>
+										</thead>
+										<tbody>
+											{g5AnalyticsSummary.integrationCheckpoints.map((chk) => (
+												<tr key={chk.id}>
+													<td><code>{chk.stage}</code></td>
+													<td><span className="badge badge-purple">{chk.business_unit_id}</span></td>
+													<td><code>{chk.integration_key}</code></td>
+													<td><span className="badge badge-amber">{chk.status}</span></td>
+													<td style={{ fontSize: 12, color: "var(--text-muted)" }}>{chk.notes}</td>
+												</tr>
+											))}
+										</tbody>
+									</table>
+								</div>
+							)}
 						</div>
 
 						<div className="grid-2">

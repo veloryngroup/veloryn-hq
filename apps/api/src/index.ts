@@ -103,6 +103,14 @@ import {
 	storeEncryptedTokenInD1,
 	verifyAndConsumeOAuthCallbackInD1,
 } from "./token_vault.js";
+import {
+	type AnalyticsSourceMode,
+	getFounderAnalyticsSummaryFromD1,
+	importAffiliateCsvInD1,
+	ingestAffiliateAnalyticsInD1,
+	ingestChannelMetricSnapshotInD1,
+	type MerchantPlatform,
+} from "./analytics.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -2140,6 +2148,91 @@ export default {
 				isPublicPublish: Boolean(body.isPublicPublish),
 				isPaidOperation: Boolean(body.isPaidOperation),
 				actorId: auth.actorId || "AG-DIST-001",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		// Stage G5.5: Normalized Analytics & Revenue Foundation
+		if (path === "/api/v1/g5/analytics/summary" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const summary = await getFounderAnalyticsSummaryFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify(summary), { headers });
+		}
+
+		if (path === "/api/v1/g5/analytics/channel-snapshot" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			const bu = String(body?.businessUnitId || "");
+			if (!["MAYURIX", "SKANDORA"].includes(bu) || !body?.publicationId || !body?.rawMetrics) {
+				return new Response(JSON.stringify({ error: "MISSING_CHANNEL_SNAPSHOT_FIELDS" }), { status: 400, headers });
+			}
+			const res = await ingestChannelMetricSnapshotInD1(env.DB as D1Database, {
+				businessUnitId: bu as "MAYURIX" | "SKANDORA",
+				publicationId: String(body.publicationId),
+				windowStartUtc: String(body.windowStartUtc || new Date().toISOString()),
+				windowEndUtc: String(body.windowEndUtc || new Date().toISOString()),
+				rawMetrics: (body.rawMetrics as Record<string, unknown>) || {},
+				sourceRef: body.sourceRef ? String(body.sourceRef) : undefined,
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/g5/analytics/affiliate-entry" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			const bu = String(body?.businessUnitId || "");
+			const mp = String(body?.merchantPlatform || "");
+			const sm = String(body?.sourceMode || "manual_entry");
+			if (
+				!["HQ", "MAYURIX", "SKANDORA"].includes(bu) ||
+				!["shopee_my", "lazada_my", "involve_asia", "tiktok_shop"].includes(mp) ||
+				!["official_api", "verified_csv_import", "manual_entry"].includes(sm)
+			) {
+				return new Response(JSON.stringify({ error: "INVALID_AFFILIATE_ANALYTICS_FIELDS" }), { status: 400, headers });
+			}
+			const res = await ingestAffiliateAnalyticsInD1(env.DB as D1Database, {
+				businessUnitId: bu as "HQ" | "MAYURIX" | "SKANDORA",
+				merchantPlatform: mp as MerchantPlatform,
+				sourceMode: sm as AnalyticsSourceMode,
+				socialAccountId: body?.socialAccountId ? String(body.socialAccountId) : undefined,
+				affiliateLinkId: body?.affiliateLinkId ? String(body.affiliateLinkId) : undefined,
+				contentId: body?.contentId ? String(body.contentId) : undefined,
+				subId: body?.subId ? String(body.subId) : undefined,
+				windowStartUtc: String(body?.windowStartUtc || new Date().toISOString()),
+				windowEndUtc: String(body?.windowEndUtc || new Date().toISOString()),
+				clicks: body?.clicks,
+				conversions: body?.conversions,
+				commissionMyrSen: body?.commissionMyrSen,
+				commissionStatus:
+					body?.commissionStatus === "confirmed" || body?.commissionStatus === "rejected"
+						? body.commissionStatus
+						: "pending",
+				observedOrEstimated: body?.observedOrEstimated === "estimated" ? "estimated" : "observed",
+				sourceRef: body?.sourceRef ? String(body.sourceRef) : undefined,
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/g5/analytics/affiliate-csv-import" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			const bu = String(body?.businessUnitId || "");
+			const mp = String(body?.merchantPlatform || "");
+			if (
+				!["HQ", "MAYURIX", "SKANDORA"].includes(bu) ||
+				!["shopee_my", "lazada_my", "involve_asia", "tiktok_shop"].includes(mp) ||
+				typeof body?.csvText !== "string"
+			) {
+				return new Response(JSON.stringify({ error: "INVALID_AFFILIATE_CSV_FIELDS" }), { status: 400, headers });
+			}
+			const res = await importAffiliateCsvInD1(env.DB as D1Database, {
+				businessUnitId: bu as "HQ" | "MAYURIX" | "SKANDORA",
+				merchantPlatform: mp as MerchantPlatform,
+				csvText: body.csvText,
+				sourceRef: body.sourceRef ? String(body.sourceRef) : undefined,
+				actorId: auth.actorId || "founder",
 			});
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}

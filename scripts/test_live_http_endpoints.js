@@ -4953,6 +4953,169 @@ async function runTestSuite() {
     }
   });
 
+  // T-G5-4-01: MAYURIX End-to-End Distribution Verification (safe/draft/idempotency/revoked/kill-switch/public-block)
+  await assertCase('T-G5-4-01: MAYURIX E2E distribution, safe mock-draft, idempotency, revoke, and kill-switch', async () => {
+    const prepRes = await fetch(`${BASE_URL}/api/v1/g5/distribution/prepare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: 'CNT-MAYURIX-G45-01',
+        businessUnitId: 'MAYURIX',
+        targetPlatforms: ['youtube', 'tiktok'],
+        disclosureText: 'AI-assisted micro-drama by Mayurix Worlds.'
+      })
+    });
+    if (prepRes.status !== 200 && prepRes.status !== 201) {
+      throw new Error(`Expected 200/201 preparing MAYURIX distribution package, got ${prepRes.status}: ${await prepRes.text()}`);
+    }
+    const pkgId = (await prepRes.json()).distributionPackageId;
+
+    const accRes = await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', platform: 'tiktok', opaqueAccountRef: '@mayurixworlds' })
+    });
+    const accId = (await accRes.json()).account.id;
+
+    // Newly created account defaults to publishing_mode='disabled' -> mock-draft must fail closed
+    const disabledDraft = await fetch(`${BASE_URL}/api/v1/g5/publications/mock-draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ distributionPackageId: pkgId, socialAccountId: accId, businessUnitId: 'MAYURIX' })
+    });
+    if (disabledDraft.status !== 403) {
+      throw new Error(`Expected 403 when publishing_mode=disabled, got ${disabledDraft.status}`);
+    }
+
+    // Enable manual mock mode in test DB, verify public publish still blocked, then succeed safe mock-draft
+    sqliteDb.prepare("UPDATE social_accounts SET publishing_mode = 'manual' WHERE id = ?").run(accId);
+    const pubBlocked = await fetch(`${BASE_URL}/api/v1/g5/publications/mock-draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ distributionPackageId: pkgId, socialAccountId: accId, businessUnitId: 'MAYURIX', isPublicPublish: true })
+    });
+    if (pubBlocked.status !== 403) throw new Error(`Expected 403 blocking public publish, got ${pubBlocked.status}`);
+
+    const okDraft = await fetch(`${BASE_URL}/api/v1/g5/publications/mock-draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        distributionPackageId: pkgId,
+        socialAccountId: accId,
+        businessUnitId: 'MAYURIX',
+        idempotencyKey: `IDEM-G54-${pkgId}`
+      })
+    });
+    if (okDraft.status !== 201) throw new Error(`Expected 201 on safe mock-draft, got ${okDraft.status}: ${await okDraft.text()}`);
+    const okData = await okDraft.json();
+    if (!okData.publicationId || okData.status !== 'mock_draft_verified') {
+      throw new Error(`Unexpected mock-draft response: ${JSON.stringify(okData)}`);
+    }
+
+    // Idempotent replay returns existing publication without duplicating
+    const replayDraft = await fetch(`${BASE_URL}/api/v1/g5/publications/mock-draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        distributionPackageId: pkgId,
+        socialAccountId: accId,
+        businessUnitId: 'MAYURIX',
+        idempotencyKey: `IDEM-G54-${pkgId}`
+      })
+    });
+    const replayData = await replayDraft.json();
+    if (!replayData.idempotentReplay || replayData.publicationId !== okData.publicationId) {
+      throw new Error(`Expected idempotentReplay for duplicate mock-draft: ${JSON.stringify(replayData)}`);
+    }
+
+    // Revoke blocks further usage
+    await fetch(`${BASE_URL}/api/v1/g5/social-accounts/${accId}/revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', reason: 'G5.4 revoke test' })
+    });
+    const revDraft = await fetch(`${BASE_URL}/api/v1/g5/publications/mock-draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ distributionPackageId: pkgId, socialAccountId: accId, businessUnitId: 'MAYURIX' })
+    });
+    if (revDraft.status !== 403) throw new Error(`Expected 403 on revoked account, got ${revDraft.status}`);
+  });
+
+  // T-G5-5-01: G5.5 Normalized Analytics & Revenue Foundation + G5.3 Checkpoints
+  await assertCase('T-G5-5-01: G5.5 normalized analytics, CSV import, BU isolation, deferred Involve Asia, and summary', async () => {
+    const pubRow = sqliteDb.prepare("SELECT p.id FROM publications p JOIN content_items c ON p.content_id = c.id WHERE c.business_unit_id = 'MAYURIX' LIMIT 1").get();
+    if (!pubRow?.id) throw new Error('Expected at least 1 MAYURIX mock publication from G5.2/G5.4 tests');
+
+    // Cross-BU snapshot must fail closed
+    const badSnap = await fetch(`${BASE_URL}/api/v1/g5/analytics/channel-snapshot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        publicationId: pubRow.id,
+        rawMetrics: { views: 100, watchTimeSec: 500, retentionPct: 60, clicks: 0, conversions: 0, revenueMyrSen: 0 }
+      })
+    });
+    if (badSnap.status !== 403) throw new Error(`Expected 403 on cross-BU channel snapshot, got ${badSnap.status}`);
+
+    // Valid MAYURIX snapshot succeeds
+    const okSnap = await fetch(`${BASE_URL}/api/v1/g5/analytics/channel-snapshot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        publicationId: pubRow.id,
+        sourceRef: 'youtube_analytics_api_verified',
+        rawMetrics: { views: 1250, watchTimeSec: 18400, retentionPct: 64.5, clicks: 0, conversions: 0, revenueMyrSen: 0, observedOrEstimated: 'observed' }
+      })
+    });
+    if (okSnap.status !== 201) throw new Error(`Expected 201 on MAYURIX channel snapshot, got ${okSnap.status}: ${await okSnap.text()}`);
+
+    // Involve Asia official_api must fail closed with INTEGRATION_DEFERRED_ELIGIBILITY
+    const iaRes = await fetch(`${BASE_URL}/api/v1/g5/analytics/affiliate-entry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        merchantPlatform: 'involve_asia',
+        sourceMode: 'official_api',
+        clicks: 10,
+        conversions: 1,
+        commissionMyrSen: 500
+      })
+    });
+    if (iaRes.status !== 403 || !(await iaRes.json()).error?.includes('INTEGRATION_DEFERRED_ELIGIBILITY')) {
+      throw new Error('Expected 403 INTEGRATION_DEFERRED_ELIGIBILITY for involve_asia official_api');
+    }
+
+    // Verified CSV import for SKANDORA Shopee MY & Lazada MY
+    const csvRes = await fetch(`${BASE_URL}/api/v1/g5/analytics/affiliate-csv-import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        merchantPlatform: 'shopee_my',
+        sourceRef: 'shopee_my_conversion_report.csv',
+        csvText: 'sub_id,clicks,conversions,commission_myr_sen,commission_status\n=skandora_gan_01,120,4,1850,confirmed\nskan_tray_02,80,2,650,pending'
+      })
+    });
+    if (csvRes.status !== 201) throw new Error(`Expected 201 on SKANDORA CSV import, got ${csvRes.status}: ${await csvRes.text()}`);
+
+    const sumRes = await fetch(`${BASE_URL}/api/v1/g5/analytics/summary`, {
+      headers: { 'Authorization': `Bearer ${validFounderToken}` }
+    });
+    if (sumRes.status !== 200) throw new Error(`Expected 200 on analytics summary, got ${sumRes.status}`);
+    const summary = await sumRes.json();
+    if (summary.mayurix.totalViews < 1250 || summary.skandora.totalClicks < 200 || summary.skandora.confirmedCommissionMyrSen < 1850) {
+      throw new Error(`Unexpected analytics summary totals: ${JSON.stringify(summary)}`);
+    }
+    const iaChk = (summary.integrationCheckpoints || []).find((c) => c.integration_key === 'involve_asia');
+    if (!iaChk || iaChk.status !== 'DEFERRED_ELIGIBILITY') {
+      throw new Error(`Expected involve_asia DEFERRED_ELIGIBILITY checkpoint, got: ${JSON.stringify(iaChk)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);
