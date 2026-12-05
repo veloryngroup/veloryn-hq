@@ -3636,7 +3636,8 @@ async function runTestSuite() {
       headers: { 'Authorization': `Bearer ${validFounderToken}` }
     })).json();
 
-    // Create a test reservation on ALW-TEST-001 via normal reserve API
+    // Ensure test fixture allowance is not expired relative to wall clock, then reserve on ALW-TEST-001
+    sqliteDb.prepare("UPDATE allowances SET period_end_utc = ? WHERE id = 'ALW-TEST-001'").run(new Date(Date.now() + 86400 * 1000).toISOString());
     const resReq = await fetch(`${BASE_URL}/api/v1/finance/reservations`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
@@ -4830,6 +4831,69 @@ async function runTestSuite() {
     });
     if (cbFailRes.status !== 500 || !(await cbFailRes.json()).error?.includes('TIKTOK_OAUTH_CREDENTIALS_MISSING')) {
       throw new Error('Expected 500 TIKTOK_OAUTH_CREDENTIALS_MISSING when TIKTOK_CLIENT_SECRET absent');
+    }
+
+    delete currentEnv.TIKTOK_CLIENT_KEY;
+    delete currentEnv.TOKEN_ENCRYPTION_KEY;
+  });
+
+  // T-G5-3C-01: Skandora Picks TikTok onboarding isolation (SKANDORA <-> MAYURIX)
+  await assertCase('T-G5-3C-01: Skandora TikTok account, OAuth PKCE start, and strict MAYURIX isolation', async () => {
+    currentEnv.TOKEN_ENCRYPTION_KEY = g52TestKey;
+    currentEnv.TIKTOK_CLIENT_KEY = 'test-tt-client-key';
+
+    const mayAccRes = await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', platform: 'tiktok', opaqueAccountRef: '@mayurixworlds' })
+    });
+    const mayAccId = (await mayAccRes.json()).account.id;
+
+    const skAccRes = await fetch(`${BASE_URL}/api/v1/g5/social-accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        platform: 'tiktok',
+        opaqueAccountRef: '@skandorapicks',
+        permissions: ['user.info.basic', 'video.upload']
+      })
+    });
+    if (skAccRes.status !== 201) throw new Error(`Expected 201 creating SKANDORA tiktok account, got ${skAccRes.status}`);
+    const skAcc = (await skAccRes.json()).account;
+    if (skAcc.businessUnitId !== 'SKANDORA' || skAcc.platform !== 'tiktok' || skAcc.publishingMode !== 'disabled' || skAcc.id === mayAccId) {
+      throw new Error(`Invalid SKANDORA account isolation: ${JSON.stringify(skAcc)}`);
+    }
+
+    const startRes = await fetch(`${BASE_URL}/api/v1/g5/oauth/pkce/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        platform: 'tiktok',
+        accountId: skAcc.id,
+        redirectUri: 'https://veloryn-portal.pages.dev/oauth/callback'
+      })
+    });
+    if (startRes.status !== 201) throw new Error(`Expected 201 on SKANDORA TikTok PKCE start, got ${startRes.status}`);
+    const startData = await startRes.json();
+    if (!startData.authorizeUrl || !startData.authorizeUrl.includes('www.tiktok.com/v2/auth/authorize')) {
+      throw new Error(`Missing SKANDORA TikTok authorizeUrl: ${JSON.stringify(startData)}`);
+    }
+
+    // Cross-BU hijack attempt: using SKANDORA OAuth state against MAYURIX account must fail closed
+    const crossBuRes = await fetch(`${BASE_URL}/api/v1/g5/oauth/pkce/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        state: startData.state,
+        businessUnitId: 'SKANDORA',
+        platform: 'tiktok',
+        socialAccountId: mayAccId
+      })
+    });
+    if (crossBuRes.status !== 400) {
+      throw new Error(`Expected 400 rejecting SKANDORA callback against MAYURIX account, got ${crossBuRes.status}`);
     }
 
     delete currentEnv.TIKTOK_CLIENT_KEY;
