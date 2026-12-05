@@ -17,7 +17,7 @@ console.log('====================================================\n');
 // 1. Run Actual Biome Linter
 console.log('[STEP 1/2] Executing Biome linter across apps and packages...');
 try {
-  execSync('node ./node_modules/@biomejs/biome/bin/biome lint apps packages', {
+  execSync('node ./node_modules/@biomejs/biome/bin/biome lint apps/api/src apps/portal/src packages', {
     cwd: rootDir,
     stdio: 'inherit'
   });

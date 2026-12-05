@@ -1,19 +1,122 @@
 {
   "schemaVersion": "1.0",
-  "stage": "G6.2",
+  "stage": "G6.2-FOUNDER-OFFICE-PILOT",
   "costTotalMyr": 0,
+  "pilotRoom": {
+    "id": "founder_office",
+    "name": "Veloryn Founder Executive Office",
+    "blendSource": "blender_assets/founder_office/founder_office_source.blend",
+    "blendSizeBytes": 24261617,
+    "glbOutput": "veloryn-hq/apps/portal/public/assets/rooms/founder_office.glb",
+    "glbSizeBytes": 4400672,
+    "compression": "Draco level 6 + WebP 82%",
+    "triangles": 580269,
+    "vertices": 505718,
+    "materials": 40,
+    "textures": 31
+  },
   "assets": [
+    {
+      "id": "founder_office_glb",
+      "category": "pilot_room_glb",
+      "source": "Assembled in Blender 5.3.0 from Poly Haven CC0 1.0 assets + bespoke architectural geometry",
+      "license": "CC0-1.0",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "format": "glb (Draco + WebP)",
+      "sizeBytes": 4400672,
+      "estimatedTriangles": 580269
+    },
+    {
+      "id": "modern_arm_chair_01",
+      "category": "furniture",
+      "source": "https://polyhaven.com/a/modern_arm_chair_01",
+      "license": "CC0-1.0",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "format": "gltf (1k)",
+      "costMyr": 0
+    },
+    {
+      "id": "mid_century_lounge_chair",
+      "category": "furniture",
+      "source": "https://polyhaven.com/a/mid_century_lounge_chair",
+      "license": "CC0-1.0",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "format": "gltf (1k)",
+      "costMyr": 0
+    },
+    {
+      "id": "calathea_orbifolia_01",
+      "category": "foliage",
+      "source": "https://polyhaven.com/a/calathea_orbifolia_01",
+      "license": "CC0-1.0",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "format": "gltf (1k)",
+      "costMyr": 0
+    },
+    {
+      "id": "book_encyclopedia_set_01",
+      "category": "props",
+      "source": "https://polyhaven.com/a/book_encyclopedia_set_01",
+      "license": "CC0-1.0",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "format": "gltf (1k)",
+      "costMyr": 0
+    },
+    {
+      "id": "binder_notebook",
+      "category": "props",
+      "source": "https://polyhaven.com/a/binder_notebook",
+      "license": "CC0-1.0",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "format": "gltf (1k)",
+      "costMyr": 0
+    },
+    {
+      "id": "brass_vase_01",
+      "category": "props",
+      "source": "https://polyhaven.com/a/brass_vase_01",
+      "license": "CC0-1.0",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "format": "gltf (1k)",
+      "costMyr": 0
+    },
+    {
+      "id": "diagonal_parquet",
+      "category": "pbr_texture",
+      "source": "https://polyhaven.com/a/diagonal_parquet",
+      "license": "CC0-1.0",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "format": "jpg/png (1k Diffuse/Rough/Normal)",
+      "costMyr": 0
+    },
+    {
+      "id": "american_walnut_veneer",
+      "category": "pbr_texture",
+      "source": "https://polyhaven.com/a/american_walnut_veneer",
+      "license": "CC0-1.0",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "format": "jpg/png (1k Diffuse/Rough/Normal)",
+      "costMyr": 0
+    },
     {
       "id": "veloryn-hq-architectural-shell",
       "category": "architecture_furniture",
-      "source": "Internal procedural Three.js geometry & canvas textures",
+      "source": "Internal procedural Three.js geometry & canvas textures (remaining 10 rooms pending post-pilot authorization)",
       "license": "Proprietary-Internal",
       "commercialUse": true,
       "attributionRequired": false,
-      "redistributionNotes": "Generated procedurally at runtime; zero external download.",
       "format": "procedural",
       "sizeBytes": 0,
-      "estimatedTriangles": 28500
+      "estimatedTriangles": 24000
     },
     {
       "id": "founder-avatar-slot-placeholder",
@@ -22,7 +125,6 @@
       "license": "Proprietary-Internal",
       "commercialUse": true,
       "attributionRequired": false,
-      "redistributionNotes": "Temporary G6.2 marker only; replaced by FounderAvatarSlot GLB in G6.3.",
       "format": "procedural",
       "sizeBytes": 0,
       "estimatedTriangles": 420

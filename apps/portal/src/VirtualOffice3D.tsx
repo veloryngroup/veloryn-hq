@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import {
 	OFFICE_ZONES,
 	OVERVIEW_CAMERA,
@@ -397,7 +399,6 @@ export default function VirtualOffice3D({
 		const slateWoodMat = track(new THREE.MeshStandardMaterial({ color: "#334155", roughness: 0.55, metalness: 0.15 }));
 		const walnutMat = track(new THREE.MeshStandardMaterial({ color: "#6b4c35", roughness: 0.5, metalness: 0.08 }));
 		const creamFabricMat = track(new THREE.MeshStandardMaterial({ color: "#e2e8f0", roughness: 0.78 }));
-		const taupeFabricMat = track(new THREE.MeshStandardMaterial({ color: "#786258", roughness: 0.78 }));
 		const violetCoveMat = track(new THREE.MeshStandardMaterial({ color: "#4c1d95", roughness: 0.5 }));
 		const lilacWallMat = track(new THREE.MeshStandardMaterial({ color: "#d8cce8", roughness: 0.55 }));
 		const brassMat = track(new THREE.MeshStandardMaterial({ color: "#d4af37", roughness: 0.25, metalness: 0.8 }));
@@ -577,45 +578,83 @@ export default function VirtualOffice3D({
 		holoGroup.add(holoRing2);
 		scene.add(holoGroup);
 
-		// B. FOUNDER EXECUTIVE OFFICE (media_1796455557265_d582f83d.jpg)
-		// Slate-blue bookcase wall with warm backlit shelves
-		const bookcase = new THREE.Mesh(track(new THREE.BoxGeometry(6.8, 3.2, 0.5)), slateWoodMat);
-		bookcase.position.set(-14.5, 1.6, -13.1);
-		bookcase.castShadow = true;
-		scene.add(bookcase);
-		for (let s = 0; s < 3; s++) {
-			const shelfLight = new THREE.Mesh(
-				track(new THREE.BoxGeometry(1.85, 0.06, 0.42)),
-				track(new THREE.MeshBasicMaterial({ color: "#fde68a" }))
-			);
-			shelfLight.position.set(-16.7 + s * 2.2, 2.2, -12.82);
-			scene.add(shelfLight);
-		}
-		addDesk(-14.5, 0, -10.4, 0, "#ca8a04", "FOUNDER CONSOLE", true);
-		// Warm taupe armchairs + brass coffee table
-		const coffeeTbl = new THREE.Mesh(track(new THREE.CylinderGeometry(0.65, 0.45, 0.46, 20)), brassMat);
-		coffeeTbl.position.set(-17.8, 0.23, -8.3);
-		scene.add(coffeeTbl);
-		const chair1 = new THREE.Mesh(track(new THREE.BoxGeometry(0.85, 0.72, 0.82)), taupeFabricMat);
-		chair1.position.set(-18.7, 0.36, -9.4);
-		chair1.rotation.y = 0.5;
-		scene.add(chair1);
-		const chair2 = new THREE.Mesh(track(new THREE.BoxGeometry(0.85, 0.72, 0.82)), taupeFabricMat);
-		chair2.position.set(-16.9, 0.36, -7.2);
-		chair2.rotation.y = -0.8;
-		scene.add(chair2);
-		addPlant(-18.8, 0, -12.4);
-		// Temporary FounderAvatarSlot marker (canonical green-jacket silhouette)
-		const founderBase = new THREE.Mesh(track(new THREE.CylinderGeometry(0.55, 0.62, 0.08, 24)), brassMat);
-		founderBase.position.set(-14.5, 0.09, -9.4);
-		scene.add(founderBase);
+		// B. FOUNDER EXECUTIVE OFFICE (Blender 5.3.0 + Curated CC0 PBR GLB Pilot)
+		const founderFallbackGroup = new THREE.Group();
+		scene.add(founderFallbackGroup);
+
+		// Swappable FounderAvatarSlot marker (canonical green-jacket silhouette until G6.3)
+		const founderSlotGroup = new THREE.Group();
+		founderSlotGroup.position.set(-14.5, 0.08, -12.05);
+		const founderBase = new THREE.Mesh(track(new THREE.CylinderGeometry(0.5, 0.56, 0.06, 24)), brassMat);
+		founderSlotGroup.add(founderBase);
 		const founderBody = new THREE.Mesh(
-			track(new THREE.CapsuleGeometry(0.26, 0.7, 6, 12)),
+			track(new THREE.CapsuleGeometry(0.24, 0.65, 6, 12)),
 			track(new THREE.MeshStandardMaterial({ color: "#43533d", roughness: 0.48 }))
 		);
-		founderBody.position.set(-14.5, 0.88, -9.4);
-		founderBody.castShadow = true;
-		scene.add(founderBody);
+		founderBody.position.y = 0.78;
+		founderBody.castShadow = !isLowPower;
+		founderSlotGroup.add(founderBody);
+		scene.add(founderSlotGroup);
+
+		// Warm executive key light for the Founder Office PBR materials
+		const founderInteriorLight = new THREE.PointLight("#ffe6bf", 18, 15, 1.5);
+		founderInteriorLight.position.set(-14.5, 2.95, -9.5);
+		scene.add(founderInteriorLight);
+
+		let disposed = false;
+		const dracoLoader = track(new DRACOLoader());
+		dracoLoader.setDecoderPath("/draco/");
+		const gltfLoader = new GLTFLoader();
+		gltfLoader.setDRACOLoader(dracoLoader);
+
+		gltfLoader.load(
+			"/assets/rooms/founder_office.glb",
+			(gltf) => {
+				if (disposed) return;
+				const roomRoot = gltf.scene;
+				roomRoot.position.set(-14.5, 0.08, -9.5);
+
+				roomRoot.traverse((child) => {
+					if (child.name === "FOUNDER_AVATAR_SLOT") {
+						const wp = new THREE.Vector3();
+						child.getWorldPosition(wp);
+						founderSlotGroup.position.set(wp.x, 0.08, wp.z);
+					}
+					if (child.name === "Ceiling_Slab" || child.name === "Skyline_Backdrop") {
+						child.visible = false;
+					}
+					if ((child as THREE.Mesh).isMesh) {
+						const mesh = child as THREE.Mesh;
+						mesh.userData = { ...mesh.userData, zoneId: "founder_office" as const };
+						const isGlass = mesh.name.includes("Glass");
+						mesh.castShadow = !isLowPower && !isGlass;
+						mesh.receiveShadow = true;
+						interactiveMeshes.push(mesh);
+
+						if (mesh.geometry) track(mesh.geometry);
+						const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+						for (const m of mats) {
+							if (!m) continue;
+							track(m);
+							const std = m as THREE.MeshStandardMaterial;
+							if (std.map) track(std.map);
+							if (std.roughnessMap) track(std.roughnessMap);
+							if (std.normalMap) track(std.normalMap);
+						}
+					}
+				});
+
+				scene.add(roomRoot);
+			},
+			undefined,
+			(err) => {
+				console.warn("Founder Office GLB load failed; using minimal fallback:", err);
+				const fbBookcase = new THREE.Mesh(track(new THREE.BoxGeometry(6.8, 3.2, 0.5)), slateWoodMat);
+				fbBookcase.position.set(-14.5, 1.6, -13.1);
+				founderFallbackGroup.add(fbBookcase);
+				addDesk(-14.5, 0, -10.4, 0, "#ca8a04", "FOUNDER CONSOLE", true);
+			}
+		);
 
 		// C. MAYURIX WORLDS CREATIVE STUDIO (media_1796455557269_7765a4fe.png)
 		const mayCoveWall = new THREE.Mesh(
@@ -833,6 +872,7 @@ export default function VirtualOffice3D({
 		animId = requestAnimationFrame(animate);
 
 		return () => {
+			disposed = true;
 			cancelAnimationFrame(animId);
 			window.removeEventListener("resize", onResize);
 			renderer.domElement.removeEventListener("webglcontextlost", handleContextLost);
