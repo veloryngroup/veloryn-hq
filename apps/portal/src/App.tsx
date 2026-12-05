@@ -1,5 +1,8 @@
 import type React from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { OFFICE_ZONES, type OfficeZoneId } from "./officeConfig";
+
+const VirtualOffice3D = lazy(() => import("./VirtualOffice3D"));
 
 // Live Worker API Base URL
 const API_BASE = 'https://veloryn-api.veloryn-hq.workers.dev';
@@ -387,6 +390,30 @@ export const App: React.FC = () => {
 		pausePaidActive: false,
 		pausePublishingActive: false,
 	});
+	const [viewMode, setViewMode] = useState<"3d" | "2d">(() => {
+		try {
+			const saved = localStorage.getItem("veloryn_portal_view_mode");
+			return saved === "2d" ? "2d" : "3d";
+		} catch {
+			return "3d";
+		}
+	});
+	const [selectedOfficeZone, setSelectedOfficeZone] = useState<OfficeZoneId>("overview");
+	const [webglFallbackReason, setWebglFallbackReason] = useState<string | null>(null);
+
+	const handleSwitchViewMode = useCallback((mode: "3d" | "2d") => {
+		setViewMode(mode);
+		try {
+			localStorage.setItem("veloryn_portal_view_mode", mode);
+		} catch {
+			// Ignore storage errors in restricted environments
+		}
+	}, []);
+
+	const handleWebGLUnavailable = useCallback((reason: string) => {
+		setWebglFallbackReason(reason);
+		setViewMode("2d");
+	}, []);
 	const [chainStatus, setChainStatus] = useState<string>(
 		"Chain Verified Intact",
 	);
@@ -1197,6 +1224,24 @@ export const App: React.FC = () => {
 							<div id="google-signin-btn" />
 						</div>
 					)}
+					<div style={{ display: "inline-flex", background: "rgba(15, 23, 42, 0.9)", border: "1px solid rgba(148, 163, 184, 0.25)", borderRadius: 8, padding: 2 }}>
+						<button
+							type="button"
+							className={`btn btn-sm ${viewMode === "3d" ? "btn-primary" : "btn-secondary"}`}
+							style={{ border: "none", padding: "4px 10px" }}
+							onClick={() => handleSwitchViewMode("3d")}
+						>
+							3D Virtual HQ
+						</button>
+						<button
+							type="button"
+							className={`btn btn-sm ${viewMode === "2d" ? "btn-primary" : "btn-secondary"}`}
+							style={{ border: "none", padding: "4px 10px" }}
+							onClick={() => handleSwitchViewMode("2d")}
+						>
+							2D Console
+						</button>
+					</div>
 					<button
 						type="button"
 						className="btn btn-primary btn-sm"
@@ -1257,6 +1302,19 @@ export const App: React.FC = () => {
 			</section>
 
 			{/* Global Feedback Banner */}
+			{webglFallbackReason && (
+				<div style={{
+					padding: "10px 16px",
+					borderRadius: 6,
+					marginBottom: 12,
+					fontSize: 13,
+					background: "rgba(245,158,11,0.14)",
+					border: "1px solid rgba(245,158,11,0.45)",
+					color: "#FCD34D",
+				}}>
+					{webglFallbackReason}
+				</div>
+			)}
 			{feedback && (
 				<div style={{
 					padding: '10px 16px',
@@ -1271,6 +1329,145 @@ export const App: React.FC = () => {
 				</div>
 			)}
 
+			{viewMode === "3d" && (
+				<section style={{ marginBottom: 20 }}>
+					{/* Zone Quick-Jump Bar */}
+					<div
+						style={{
+							display: "flex",
+							gap: 6,
+							flexWrap: "wrap",
+							alignItems: "center",
+							marginBottom: 10,
+							padding: "8px 10px",
+							borderRadius: 10,
+							background: "rgba(15, 23, 42, 0.85)",
+							border: "1px solid rgba(148, 163, 184, 0.2)",
+						}}
+					>
+						<button
+							type="button"
+							className={`btn btn-sm ${selectedOfficeZone === "overview" ? "btn-primary" : "btn-secondary"}`}
+							onClick={() => setSelectedOfficeZone("overview")}
+						>
+							HQ Overview
+						</button>
+						{OFFICE_ZONES.map((z) => (
+							<button
+								key={z.id}
+								type="button"
+								className={`btn btn-sm ${selectedOfficeZone === z.id ? "btn-primary" : "btn-secondary"}`}
+								onClick={() => setSelectedOfficeZone(z.id)}
+							>
+								{z.shortName}
+							</button>
+						))}
+					</div>
+
+					<div style={{ display: "grid", gridTemplateColumns: selectedOfficeZone !== "overview" ? "minmax(0, 1fr) 360px" : "1fr", gap: 14, alignItems: "stretch" }}>
+						<div style={{ height: 580, borderRadius: 12, border: "1px solid rgba(56, 189, 248, 0.25)", overflow: "hidden" }}>
+							<Suspense
+								fallback={
+									<div style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center", background: "#0B1020", color: "#94A3B8" }}>
+										Loading Veloryn 3D Virtual HQ...
+									</div>
+								}
+							>
+								<VirtualOffice3D
+									selectedZone={selectedOfficeZone}
+									onSelectZone={setSelectedOfficeZone}
+									onWebGLUnavailable={handleWebGLUnavailable}
+									metrics={{
+										totalCapitalMyr: `RM ${(finance ? finance.totalCapitalMyrSen / 100 : 200).toFixed(0)}`,
+										activeReservationsMyr: `RM ${(finance ? finance.reservedMyrSen / 100 : 0).toFixed(2)}`,
+										pendingApprovals: approvals.filter((a) => a.status === "pending").length,
+										activeTasks: tasks.filter((t) => t.status !== "completed" && t.status !== "cancelled").length,
+										activeMeetings: meetings.length,
+										agentCount: agents.length || 15,
+										publishingEnabled: false,
+										killSwitchActive: emergency.killSwitchActive || emergency.pausePublishingActive,
+										mayurixViews: g5AnalyticsSummary?.mayurix.totalViews ?? 0,
+										skandoraClicks: g5AnalyticsSummary?.skandora.totalClicks ?? 0,
+									}}
+								/>
+							</Suspense>
+						</div>
+
+						{selectedOfficeZone !== "overview" && (() => {
+							const zone = OFFICE_ZONES.find((z) => z.id === selectedOfficeZone);
+							if (!zone) return null;
+							return (
+								<aside
+									className="card"
+									style={{
+										margin: 0,
+										display: "flex",
+										flexDirection: "column",
+										justifyContent: "space-between",
+										gap: 12,
+										borderColor: zone.accentHex,
+									}}
+								>
+									<div>
+										<div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+											<div>
+												<span className="badge badge-cyan" style={{ marginBottom: 6 }}>{zone.subtitle}</span>
+												<h3 className="card-title" style={{ margin: 0 }}>{zone.name}</h3>
+											</div>
+											<button
+												type="button"
+												className="btn btn-secondary btn-sm"
+												onClick={() => setSelectedOfficeZone("overview")}
+											>
+												×
+											</button>
+										</div>
+										<p style={{ fontSize: 13, color: "var(--text-muted)", marginTop: 10 }}>{zone.description}</p>
+										<div style={{ marginTop: 12 }}>
+											<div style={{ fontSize: 11, textTransform: "uppercase", color: "var(--text-muted)", marginBottom: 6 }}>
+												Assigned Roles
+											</div>
+											<div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+												{zone.primaryAgents.map((ag) => (
+													<span key={ag} className="badge badge-purple">{ag}</span>
+												))}
+											</div>
+										</div>
+										<div style={{ marginTop: 14, padding: 10, borderRadius: 8, background: "rgba(15, 23, 42, 0.7)", fontSize: 12 }}>
+											<div><strong>Capital Ceiling:</strong> RM {(finance ? finance.totalCapitalMyrSen / 100 : 200).toFixed(2)}</div>
+											<div><strong>Pending Approvals:</strong> {approvals.filter((a) => a.status === "pending").length}</div>
+											<div><strong>Active Tasks:</strong> {tasks.filter((t) => t.status !== "completed" && t.status !== "cancelled").length}</div>
+											<div><strong>Publishing:</strong> DISABLED (G5 Baseline)</div>
+										</div>
+									</div>
+									<div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+										<button
+											type="button"
+											className="btn btn-primary"
+											onClick={() => {
+												setActiveTab(zone.portalTab);
+												handleSwitchViewMode("2d");
+											}}
+										>
+											Open Full 2D View →
+										</button>
+										<button
+											type="button"
+											className="btn btn-secondary btn-sm"
+											onClick={() => setSelectedOfficeZone("overview")}
+										>
+											Return to HQ Overview
+										</button>
+									</div>
+								</aside>
+							);
+						})()}
+					</div>
+				</section>
+			)}
+
+			{viewMode === "2d" && (
+			<>
 			{/* Navigation Tabs */}
 			<nav className="tabs-nav">
 				<button
@@ -3748,6 +3945,8 @@ export const App: React.FC = () => {
 						</div>
 					</div>
 				</div>
+			)}
+			</>
 			)}
 		</div>
 	);

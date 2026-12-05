@@ -1,0 +1,31 @@
+{
+  "schemaVersion": "1.0",
+  "stage": "G6.2",
+  "costTotalMyr": 0,
+  "assets": [
+    {
+      "id": "veloryn-hq-architectural-shell",
+      "category": "architecture_furniture",
+      "source": "Internal procedural Three.js geometry & canvas textures",
+      "license": "Proprietary-Internal",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "redistributionNotes": "Generated procedurally at runtime; zero external download.",
+      "format": "procedural",
+      "sizeBytes": 0,
+      "estimatedTriangles": 28500
+    },
+    {
+      "id": "founder-avatar-slot-placeholder",
+      "category": "avatar_slot",
+      "source": "Internal swappable FounderAvatarSlot placeholder (pending G6.3 canonical GLB from Founder references)",
+      "license": "Proprietary-Internal",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "redistributionNotes": "Temporary G6.2 marker only; replaced by FounderAvatarSlot GLB in G6.3.",
+      "format": "procedural",
+      "sizeBytes": 0,
+      "estimatedTriangles": 420
+    }
+  ]
+}
