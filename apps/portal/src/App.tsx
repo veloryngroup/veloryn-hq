@@ -7,6 +7,12 @@ const VirtualOffice3D = lazy(() => import("./VirtualOffice3D"));
 // Live Worker API Base URL
 const API_BASE = 'https://veloryn-api.veloryn-hq.workers.dev';
 
+function formatMyrAmount(sen: unknown, fallbackSen = 0, decimals = 2): string {
+	const num = Number(sen);
+	const valid = Number.isFinite(num) ? num : fallbackSen;
+	return (valid / 100).toFixed(decimals);
+}
+
 interface FinancialSummary {
 	totalCapitalMyrSen: number;
 	spentMyrSen: number;
@@ -519,7 +525,12 @@ export const App: React.FC = () => {
 				authenticatedFetch("/api/v1/g5/analytics/summary"),
 			]);
 
-			if (finRes.ok) setFinance(await finRes.json());
+			if (finRes.ok) {
+				const finData = await finRes.json().catch(() => null);
+				if (finData && typeof finData.totalCapitalMyrSen === "number") {
+					setFinance(finData);
+				}
+			}
 			if (agentRes.ok) {
 				const d = await agentRes.json();
 				setAgents(d.agents || []);
@@ -1257,17 +1268,17 @@ export const App: React.FC = () => {
 				<div className="metric-card">
 					<div className="metric-label">Capital Hard Ceiling</div>
 					<div className="metric-value">
-						RM {(finance ? finance.totalCapitalMyrSen / 100 : 200).toFixed(2)}
+						RM {formatMyrAmount(finance?.totalCapitalMyrSen, 20000)}
 					</div>
 					<div className="metric-sub">Auto-Renew: RM0.00 (Permanent)</div>
 				</div>
 				<div className="metric-card">
 					<div className="metric-label">Active Reservations</div>
 					<div className="metric-value">
-						RM {(finance ? finance.reservedMyrSen / 100 : 0).toFixed(2)}
+						RM {formatMyrAmount(finance?.reservedMyrSen, 0)}
 					</div>
 					<div className="metric-sub">
-						{finance && finance.reservedMyrSen > 0
+						{Number(finance?.reservedMyrSen) > 0
 							? "Active hold pending reconciliation"
 							: "Released to RM0.00 (All Holds Cleared)"}
 					</div>
@@ -1275,14 +1286,14 @@ export const App: React.FC = () => {
 				<div className="metric-card">
 					<div className="metric-label">External Realized Spend</div>
 					<div className="metric-value">
-						RM {(finance ? finance.spentMyrSen / 100 : 0).toFixed(2)}
+						RM {formatMyrAmount(finance?.spentMyrSen, 0)}
 					</div>
 					<div className="metric-sub">RM0.00 External Spend Maintained</div>
 				</div>
 				<div className="metric-card">
 					<div className="metric-label">Available Unallocated Cash</div>
 					<div className="metric-value" style={{ color: "#4ADE80" }}>
-						RM {(finance ? finance.availableCashMyrSen / 100 : 200).toFixed(2)}
+						RM {formatMyrAmount(finance?.availableCashMyrSen, 20000)}
 					</div>
 					<div className="metric-sub">100% Capital Restored</div>
 				</div>
@@ -1331,41 +1342,8 @@ export const App: React.FC = () => {
 
 			{viewMode === "3d" && (
 				<section style={{ marginBottom: 20 }}>
-					{/* Zone Quick-Jump Bar */}
-					<div
-						style={{
-							display: "flex",
-							gap: 6,
-							flexWrap: "wrap",
-							alignItems: "center",
-							marginBottom: 10,
-							padding: "8px 10px",
-							borderRadius: 10,
-							background: "rgba(15, 23, 42, 0.85)",
-							border: "1px solid rgba(148, 163, 184, 0.2)",
-						}}
-					>
-						<button
-							type="button"
-							className={`btn btn-sm ${selectedOfficeZone === "overview" ? "btn-primary" : "btn-secondary"}`}
-							onClick={() => setSelectedOfficeZone("overview")}
-						>
-							HQ Overview
-						</button>
-						{OFFICE_ZONES.map((z) => (
-							<button
-								key={z.id}
-								type="button"
-								className={`btn btn-sm ${selectedOfficeZone === z.id ? "btn-primary" : "btn-secondary"}`}
-								onClick={() => setSelectedOfficeZone(z.id)}
-							>
-								{z.shortName}
-							</button>
-						))}
-					</div>
-
 					<div style={{ display: "grid", gridTemplateColumns: selectedOfficeZone !== "overview" ? "minmax(0, 1fr) 360px" : "1fr", gap: 14, alignItems: "stretch" }}>
-						<div style={{ height: 580, borderRadius: 12, border: "1px solid rgba(56, 189, 248, 0.25)", overflow: "hidden" }}>
+						<div style={{ height: 600, borderRadius: 14, border: "1px solid rgba(56, 189, 248, 0.22)", overflow: "hidden" }}>
 							<Suspense
 								fallback={
 									<div style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center", background: "#0B1020", color: "#94A3B8" }}>
@@ -1378,8 +1356,8 @@ export const App: React.FC = () => {
 									onSelectZone={setSelectedOfficeZone}
 									onWebGLUnavailable={handleWebGLUnavailable}
 									metrics={{
-										totalCapitalMyr: `RM ${(finance ? finance.totalCapitalMyrSen / 100 : 200).toFixed(0)}`,
-										activeReservationsMyr: `RM ${(finance ? finance.reservedMyrSen / 100 : 0).toFixed(2)}`,
+										totalCapitalMyr: `RM ${formatMyrAmount(finance?.totalCapitalMyrSen, 20000, 0)}`,
+										activeReservationsMyr: `RM ${formatMyrAmount(finance?.reservedMyrSen, 0)}`,
 										pendingApprovals: approvals.filter((a) => a.status === "pending").length,
 										activeTasks: tasks.filter((t) => t.status !== "completed" && t.status !== "cancelled").length,
 										activeMeetings: meetings.length,
@@ -1434,7 +1412,7 @@ export const App: React.FC = () => {
 											</div>
 										</div>
 										<div style={{ marginTop: 14, padding: 10, borderRadius: 8, background: "rgba(15, 23, 42, 0.7)", fontSize: 12 }}>
-											<div><strong>Capital Ceiling:</strong> RM {(finance ? finance.totalCapitalMyrSen / 100 : 200).toFixed(2)}</div>
+											<div><strong>Capital Ceiling:</strong> RM {formatMyrAmount(finance?.totalCapitalMyrSen, 20000)}</div>
 											<div><strong>Pending Approvals:</strong> {approvals.filter((a) => a.status === "pending").length}</div>
 											<div><strong>Active Tasks:</strong> {tasks.filter((t) => t.status !== "completed" && t.status !== "cancelled").length}</div>
 											<div><strong>Publishing:</strong> DISABLED (G5 Baseline)</div>
@@ -1462,6 +1440,39 @@ export const App: React.FC = () => {
 								</aside>
 							);
 						})()}
+					</div>
+
+					{/* Compact Zone Quick-Jump Bar */}
+					<div
+						style={{
+							display: "flex",
+							gap: 6,
+							flexWrap: "wrap",
+							alignItems: "center",
+							marginTop: 10,
+							padding: "8px 10px",
+							borderRadius: 10,
+							background: "rgba(15, 23, 42, 0.85)",
+							border: "1px solid rgba(148, 163, 184, 0.2)",
+						}}
+					>
+						<button
+							type="button"
+							className={`btn btn-sm ${selectedOfficeZone === "overview" ? "btn-primary" : "btn-secondary"}`}
+							onClick={() => setSelectedOfficeZone("overview")}
+						>
+							HQ Overview
+						</button>
+						{OFFICE_ZONES.map((z) => (
+							<button
+								key={z.id}
+								type="button"
+								className={`btn btn-sm ${selectedOfficeZone === z.id ? "btn-primary" : "btn-secondary"}`}
+								onClick={() => setSelectedOfficeZone(z.id)}
+							>
+								{z.shortName}
+							</button>
+						))}
 					</div>
 				</section>
 			)}
