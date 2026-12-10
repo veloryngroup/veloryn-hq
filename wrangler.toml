@@ -79,7 +79,9 @@ binding = "AI"
 [[env.production.d1_databases]]
 binding = "DB"
 database_name = "veloryn-production-d1"
-database_id = "6440e805-ba09-4e41-b582-19cb65ec62dc"
+# UNVERIFIED / NOT CREATED YET: Do NOT reuse staging database_id.
+# Founder must run `wrangler d1 create veloryn-production-d1` and replace this placeholder before production deploy.
+database_id = "UNVERIFIED_CREATE_PRODUCTION_D1_BEFORE_DEPLOY"
 migrations_dir = "migrations"
 
 # [[env.production.r2_buckets]]

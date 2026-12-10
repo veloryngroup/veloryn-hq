@@ -4,8 +4,49 @@ import { OFFICE_ZONES, type OfficeZoneId } from "./officeConfig";
 
 const VirtualOffice3D = lazy(() => import("./VirtualOffice3D"));
 
-// Live Worker API Base URL
-const API_BASE = 'https://veloryn-api.veloryn-hq.workers.dev';
+// Environment-aware Worker API Base URL (zero secrets; fails safely in production if misconfigured)
+const STAGING_API_BASE = "https://veloryn-api.veloryn-hq.workers.dev";
+
+function resolvePortalApiConfig(): {
+	apiBase: string;
+	environment: "staging" | "production";
+	error: string | null;
+} {
+	const configured = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
+	const mode = import.meta.env.MODE;
+	const isDevOrStaging = import.meta.env.DEV || mode === "staging";
+	const hostname = typeof window !== "undefined" ? window.location.hostname : "";
+	const isLocalOrStagingHost =
+		hostname === "localhost" ||
+		hostname === "127.0.0.1" ||
+		hostname === "staging.veloryn.pages.dev";
+
+	if (isDevOrStaging || isLocalOrStagingHost) {
+		return {
+			apiBase: configured || STAGING_API_BASE,
+			environment: "staging",
+			error: null,
+		};
+	}
+
+	if (!configured || !configured.startsWith("https://") || configured === STAGING_API_BASE) {
+		return {
+			apiBase: "",
+			environment: "production",
+			error:
+				"PRODUCTION_API_CONFIG_MISSING: VITE_API_BASE_URL must be configured to the production Worker HTTPS URL.",
+		};
+	}
+
+	return {
+		apiBase: configured,
+		environment: "production",
+		error: null,
+	};
+}
+
+const PORTAL_API_CONFIG = resolvePortalApiConfig();
+const API_BASE = PORTAL_API_CONFIG.apiBase;
 
 function formatMyrAmount(sen: unknown, fallbackSen = 0, decimals = 2): string {
 	const num = Number(sen);
@@ -471,6 +512,9 @@ export const App: React.FC = () => {
 		const nonce = sessionStorage.getItem('veloryn_auth_nonce');
 		if (nonce) {
 			headers.set('X-Session-Nonce', nonce);
+		}
+		if (PORTAL_API_CONFIG.error || !API_BASE) {
+			return Promise.reject(new Error(PORTAL_API_CONFIG.error || "API_BASE_UNCONFIGURED"));
 		}
 		return fetch(`${API_BASE}${path}`, { ...options, headers });
 	}, [authToken]);
@@ -1313,6 +1357,19 @@ export const App: React.FC = () => {
 			</section>
 
 			{/* Global Feedback Banner */}
+			{PORTAL_API_CONFIG.error && (
+				<div style={{
+					padding: "10px 16px",
+					borderRadius: 6,
+					marginBottom: 12,
+					fontSize: 13,
+					background: "rgba(239,68,68,0.18)",
+					border: "1px solid #EF4444",
+					color: "#FCA5A5",
+				}}>
+					{PORTAL_API_CONFIG.error}
+				</div>
+			)}
 			{webglFallbackReason && (
 				<div style={{
 					padding: "10px 16px",
