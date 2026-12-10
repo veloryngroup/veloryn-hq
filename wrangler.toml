@@ -54,4 +54,52 @@ crons = [
 ]
 
 [env.production]
-vars = { ENVIRONMENT = "production", EXTERNAL_PAID_APIS_ENABLED = "false", PUBLISHING_ENABLED = "false" }
+name = "veloryn-api-production"
+
+[env.production.vars]
+STAGE = "MVP-1"
+ENVIRONMENT = "production"
+BUSINESS_UNIT_DEFAULT = "HQ"
+MAX_CUMULATIVE_CAPITAL_MYR_SEN = 20000
+EXTERNAL_PAID_APIS_ENABLED = "false"
+PUBLISHING_ENABLED = "false"
+ALLOWED_FOUNDER_EMAILS = "veloryngroup@gmail.com"
+ALLOWED_FOUNDER_SUBJECT_IDS = "116134220914639576427"
+GOOGLE_CLIENT_ID = "1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com"
+ALLOWED_ORIGINS = "https://veloryn-portal.pages.dev,https://veloryn.pages.dev"
+AI_DAILY_NEURON_LIMIT = 10000
+WORKERS_AI_MODEL_DEFAULT = "@cf/meta/llama-3.2-3b-instruct"
+WORKERS_AI_MODEL_CREATIVE = "@cf/mistral/mistral-7b-instruct-v0.1"
+WORKERS_AI_MODEL_FAST = "@cf/meta/llama-3.2-3b-instruct"
+WORKERS_AI_MODEL_MULTILINGUAL = "@cf/qwen/qwen1.5-7b-chat"
+
+[env.production.ai]
+binding = "AI"
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "veloryn-production-d1"
+database_id = "6440e805-ba09-4e41-b582-19cb65ec62dc"
+migrations_dir = "migrations"
+
+# [[env.production.r2_buckets]]
+# binding = "ASSETS"
+# bucket_name = "veloryn-production-assets"
+
+[[env.production.queues.producers]]
+binding = "VELORYN_JOBS"
+queue = "veloryn-production-jobs"
+
+[[env.production.queues.consumers]]
+queue = "veloryn-production-jobs"
+max_batch_size = 5
+max_batch_timeout = 10
+max_retries = 3
+dead_letter_queue = "veloryn-production-jobs-dlq"
+
+[env.production.triggers]
+crons = [
+  "0 16 * * *",   # 00:00 MYT (Daily Health Probe)
+  "0 0 * * 1",    # 08:00 MYT (Weekly Monday Executive Board Pack)
+  "0 0 1 * *"     # 08:00 MYT (Monthly Financial Pack)
+]

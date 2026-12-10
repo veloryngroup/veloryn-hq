@@ -399,9 +399,9 @@ export const App: React.FC = () => {
 	const [viewMode, setViewMode] = useState<"3d" | "2d">(() => {
 		try {
 			const saved = localStorage.getItem("veloryn_portal_view_mode");
-			return saved === "2d" ? "2d" : "3d";
+			return saved === "3d" ? "3d" : "2d";
 		} catch {
-			return "3d";
+			return "2d";
 		}
 	});
 	const [selectedOfficeZone, setSelectedOfficeZone] = useState<OfficeZoneId>("overview");
