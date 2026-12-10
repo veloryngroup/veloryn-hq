@@ -67,6 +67,10 @@ ALLOWED_FOUNDER_EMAILS = "veloryngroup@gmail.com"
 ALLOWED_FOUNDER_SUBJECT_IDS = "116134220914639576427"
 GOOGLE_CLIENT_ID = "1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com"
 ALLOWED_ORIGINS = "https://veloryn-portal.pages.dev,https://veloryn.pages.dev"
+# Cloudflare Access is inactive for MVP (Google OIDC is the active production auth path);
+# explicit empty values cause auth.ts to fail closed on any Access token while clearing Wrangler's var-inheritance warning.
+CLOUDFLARE_ACCESS_TEAM_DOMAIN = ""
+CLOUDFLARE_ACCESS_AUD = ""
 AI_DAILY_NEURON_LIMIT = 10000
 WORKERS_AI_MODEL_DEFAULT = "@cf/meta/llama-3.2-3b-instruct"
 WORKERS_AI_MODEL_CREATIVE = "@cf/mistral/mistral-7b-instruct-v0.1"
