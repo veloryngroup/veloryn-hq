@@ -20,6 +20,13 @@ import { getPromptTemplateFromD1, listActivePromptsFromD1, G4_CANONICAL_PROMPT_I
 import { ZeroCostMediaProviderAdapter, PortableMediaStorageAdapter } from '../dist/apps/api/src/media_engine.js';
 import { encryptAesGcm, decryptAesGcm, retrieveDecryptedTokenFromD1, storeEncryptedTokenInD1 } from '../dist/apps/api/src/token_vault.js';
 import { getMockPlatformAdapter } from '../dist/apps/api/src/adapters.js';
+import {
+  signRenderHmacRequest,
+  generateSecureNonce,
+  validateExternalAssetInput,
+  validateRenderManifestServerSide,
+  recoverStalledRenderJobsInD1,
+} from '../dist/apps/api/src/render_jobs.js';
 import { FfmpegTier1RenderAdapter, probeMediaWithFfprobe } from './ffmpeg_renderer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -5261,6 +5268,336 @@ async function runTestSuite() {
       afterSum.skandora.recentEntries.length !== 50
     ) {
       throw new Error(`SKANDORA full-dataset totals mismatch: before=${JSON.stringify(beforeSum.skandora)}, after=${JSON.stringify(afterSum.skandora)}`);
+    }
+  });
+
+  // ======================================================================
+  // STAGE MVP-2A: SECURE MEDIA FOUNDATION TESTS (12 FOCUSED SECURITY/STATE TESTS)
+  // ======================================================================
+  const mvp2aSecret = 'test-render-hmac-secret-mvp2a-only';
+  const mvp2aScriptSha = 'a'.repeat(64);
+  const mvp2aShotSha = 'b'.repeat(64);
+  const mvp2aAssetSha = 'c'.repeat(64);
+  const mvp2aMasterSha = 'd'.repeat(64);
+  const mvp2aContentId = `CNT-MAYURIX-MVP2A-${Date.now()}`;
+  const mvp2aRmId = `RM-MAYURIX-MVP2A-${Date.now()}`;
+  let mvp2aJobId = '';
+
+  await assertCase('T-MVP2A-01: Valid render-job creation and server-side manifest validation', async () => {
+    currentEnv.RENDER_CALLBACK_SECRET = mvp2aSecret;
+    const now = new Date().toISOString();
+    sqliteDb.prepare(
+      "INSERT INTO rights_manifests (id, business_unit_id, subject_type, license_type, source_url, author_or_licensor, commercial_use_allowed, sha256_digest, verification_status, verified_by_agent_id, created_at_utc, updated_at_utc, provider_name, retrieval_timestamp_utc, original_filename, attribution_required) VALUES (?, 'MAYURIX', 'content_item', 'CC0-1.0', 'https://images.pexels.com/photos/123/pexels-photo-123.jpeg', 'Pexels Creator', 1, ?, 'verified', 'AG-QA-001', ?, ?, 'pexels', ?, 'scene_bg_01.jpg', 0)"
+    ).run(mvp2aRmId, mvp2aAssetSha, now, now, now);
+
+    sqliteDb.prepare(
+      "INSERT INTO content_items (id, business_unit_id, format, title, status, rights_manifest_ref, qa_state, created_at_utc, updated_at_utc) VALUES (?, 'MAYURIX', 'vertical_9_16_short', 'MVP-2A Folklore Pilot', 'shot_plan_ready', ?, 'passed', ?, ?)"
+    ).run(mvp2aContentId, mvp2aRmId, now, now);
+
+    const res = await fetch(`${BASE_URL}/api/v1/g4/render/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: mvp2aContentId,
+        businessUnitId: 'MAYURIX',
+        scriptSha256: mvp2aScriptSha,
+        shotPlanSha256: mvp2aShotSha,
+        requireExternalProvenance: true,
+        scenes: [{ sceneIndex: 1, durationSec: 5, visualType: 'external_asset', narrationText: 'In ancient Malacca...', captionText: 'In ancient Malacca', transition: 'fade' }],
+        assetRequirements: [{
+          sourceUrl: 'https://images.pexels.com/photos/123/pexels-photo-123.jpeg',
+          provider: 'pexels',
+          licenseType: 'Pexels-Free',
+          retrievalTimestampUtc: now,
+          originalFilename: 'scene_bg_01.jpg',
+          sha256Digest: mvp2aAssetSha,
+          mimeType: 'image/jpeg',
+          byteSize: 204800,
+          attributionRequired: false,
+          commercialUseAllowed: true,
+        }],
+      }),
+    });
+    const data = await res.json();
+    if (res.status !== 201 || !data.success || !data.job?.id || data.job.status !== 'render_queued') {
+      throw new Error(`Expected 201 render_queued job, got ${res.status}: ${JSON.stringify(data)}`);
+    }
+    mvp2aJobId = data.job.id;
+  });
+
+  await assertCase('T-MVP2A-02: Duplicate/idempotent render-job request returns existing job without duplicate row', async () => {
+    const beforeCount = sqliteDb.prepare('SELECT COUNT(*) AS cnt FROM render_jobs WHERE content_id = ?').get(mvp2aContentId).cnt;
+    const res = await fetch(`${BASE_URL}/api/v1/g4/render/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: mvp2aContentId,
+        businessUnitId: 'MAYURIX',
+        scriptSha256: mvp2aScriptSha,
+        shotPlanSha256: mvp2aShotSha,
+        scenes: [{ sceneIndex: 1, durationSec: 5, visualType: 'internal_procedural', narrationText: 'In ancient Malacca...', captionText: 'In ancient Malacca' }],
+      }),
+    });
+    const data = await res.json();
+    const afterCount = sqliteDb.prepare('SELECT COUNT(*) AS cnt FROM render_jobs WHERE content_id = ?').get(mvp2aContentId).cnt;
+    if (res.status !== 200 || !data.idempotentReplay || data.job?.id !== mvp2aJobId || afterCount !== beforeCount) {
+      throw new Error(`Idempotent replay failed: status=${res.status}, before=${beforeCount}, after=${afterCount}`);
+    }
+  });
+
+  await assertCase('T-MVP2A-03: Invalid state transition fails closed with 422', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/g4/render/jobs/${mvp2aJobId}/transition`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', toStatus: 'awaiting_founder_approval' }),
+    });
+    const data = await res.json();
+    if (res.status !== 422 || !String(data.error || '').includes('INVALID_RENDER_STATE_TRANSITION')) {
+      throw new Error(`Expected 422 INVALID_RENDER_STATE_TRANSITION, got ${res.status}: ${JSON.stringify(data)}`);
+    }
+  });
+
+  await assertCase('T-MVP2A-04: Cross-BU access to render job fails closed with 403', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/g4/render/jobs/${mvp2aJobId}/transition`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'SKANDORA', toStatus: 'render_failed' }),
+    });
+    const data = await res.json();
+    if (res.status !== 403 || !String(data.error || '').includes('BUSINESS_UNIT_ISOLATION_VIOLATION')) {
+      throw new Error(`Expected 403 BUSINESS_UNIT_ISOLATION_VIOLATION, got ${res.status}: ${JSON.stringify(data)}`);
+    }
+  });
+
+  await assertCase('T-MVP2A-05: Unauthorized manifest retrieval without HMAC headers fails closed (401)', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/g4/render/jobs/${mvp2aJobId}/manifest`);
+    if (res.status !== 401) throw new Error(`Expected 401, got ${res.status}`);
+  });
+
+  await assertCase('T-MVP2A-06: Invalid HMAC signature fails closed with 401', async () => {
+    const pathUrl = `/api/v1/g4/render/jobs/${mvp2aJobId}/manifest`;
+    const ts = Math.floor(Date.now() / 1000);
+    const nonce = generateSecureNonce();
+    const res = await fetch(`${BASE_URL}${pathUrl}`, {
+      headers: {
+        'X-Veloryn-Timestamp': String(ts),
+        'X-Veloryn-Nonce': nonce,
+        'X-Veloryn-Signature': '0'.repeat(64),
+      },
+    });
+    if (res.status !== 401) throw new Error(`Expected 401 on invalid HMAC, got ${res.status}`);
+  });
+
+  await assertCase('T-MVP2A-07: Expired HMAC timestamp fails closed with 401', async () => {
+    const pathUrl = `/api/v1/g4/render/jobs/${mvp2aJobId}/manifest`;
+    const expiredTs = Math.floor(Date.now() / 1000) - 900;
+    const nonce = generateSecureNonce();
+    const sig = await signRenderHmacRequest({
+      secret: mvp2aSecret,
+      method: 'GET',
+      path: pathUrl,
+      jobId: mvp2aJobId,
+      timestampSec: expiredTs,
+      nonce,
+      bodyText: '',
+    });
+    const res = await fetch(`${BASE_URL}${pathUrl}`, {
+      headers: {
+        'X-Veloryn-Timestamp': String(expiredTs),
+        'X-Veloryn-Nonce': nonce,
+        'X-Veloryn-Signature': sig,
+      },
+    });
+    const data = await res.json();
+    if (res.status !== 401 || data.error !== 'RENDER_HMAC_TIMESTAMP_EXPIRED') {
+      throw new Error(`Expected 401 RENDER_HMAC_TIMESTAMP_EXPIRED, got ${res.status}: ${JSON.stringify(data)}`);
+    }
+  });
+
+  await assertCase('T-MVP2A-08: Mismatched job/signature fails closed with 401', async () => {
+    const wrongJobId = 'RND-MAYURIX-OTHER-999';
+    const actualPath = `/api/v1/g4/render/jobs/${mvp2aJobId}/manifest`;
+    const ts = Math.floor(Date.now() / 1000);
+    const nonce = generateSecureNonce();
+    const sigForWrongJob = await signRenderHmacRequest({
+      secret: mvp2aSecret,
+      method: 'GET',
+      path: `/api/v1/g4/render/jobs/${wrongJobId}/manifest`,
+      jobId: wrongJobId,
+      timestampSec: ts,
+      nonce,
+      bodyText: '',
+    });
+    const res = await fetch(`${BASE_URL}${actualPath}`, {
+      headers: {
+        'X-Veloryn-Timestamp': String(ts),
+        'X-Veloryn-Nonce': nonce,
+        'X-Veloryn-Signature': sigForWrongJob,
+      },
+    });
+    if (res.status !== 401) throw new Error(`Expected 401 on mismatched job signature, got ${res.status}`);
+  });
+
+  await assertCase('T-MVP2A-09: Valid HMAC claims manifest (-> render_running) and replayed nonce is rejected', async () => {
+    const pathUrl = `/api/v1/g4/render/jobs/${mvp2aJobId}/manifest`;
+    const ts = Math.floor(Date.now() / 1000);
+    const nonce = generateSecureNonce();
+    const sig = await signRenderHmacRequest({
+      secret: mvp2aSecret,
+      method: 'GET',
+      path: pathUrl,
+      jobId: mvp2aJobId,
+      timestampSec: ts,
+      nonce,
+      bodyText: '',
+    });
+    const res1 = await fetch(`${BASE_URL}${pathUrl}`, {
+      headers: { 'X-Veloryn-Timestamp': String(ts), 'X-Veloryn-Nonce': nonce, 'X-Veloryn-Signature': sig },
+    });
+    const d1 = await res1.json();
+    if (res1.status !== 200 || !d1.manifest || d1.job?.status !== 'render_running') {
+      throw new Error(`Expected 200 render_running manifest, got ${res1.status}: ${JSON.stringify(d1)}`);
+    }
+
+    // Replay same nonce + signature -> must reject
+    const res2 = await fetch(`${BASE_URL}${pathUrl}`, {
+      headers: { 'X-Veloryn-Timestamp': String(ts), 'X-Veloryn-Nonce': nonce, 'X-Veloryn-Signature': sig },
+    });
+    const d2 = await res2.json();
+    if (res2.status !== 401 || d2.error !== 'RENDER_NONCE_REPLAY_REJECTED') {
+      throw new Error(`Expected 401 RENDER_NONCE_REPLAY_REJECTED, got ${res2.status}: ${JSON.stringify(d2)}`);
+    }
+  });
+
+  await assertCase('T-MVP2A-10: Incomplete rights provenance fails closed (422)', async () => {
+    const now = new Date().toISOString();
+    const badRmId = `RM-INCOMPLETE-${Date.now()}`;
+    const badContentId = `CNT-INCOMPLETE-${Date.now()}`;
+    sqliteDb.prepare(
+      "INSERT INTO rights_manifests (id, business_unit_id, subject_type, license_type, source_url, author_or_licensor, commercial_use_allowed, sha256_digest, verification_status, verified_by_agent_id, created_at_utc, updated_at_utc) VALUES (?, 'MAYURIX', 'content_item', 'CC0-1.0', 'https://images.pexels.com/photos/123/a.jpg', 'Author', 1, ?, 'verified', 'AG-QA-001', ?, ?)"
+    ).run(badRmId, mvp2aAssetSha, now, now);
+    sqliteDb.prepare(
+      "INSERT INTO content_items (id, business_unit_id, format, title, status, rights_manifest_ref, qa_state, created_at_utc, updated_at_utc) VALUES (?, 'MAYURIX', 'vertical_9_16_short', 'Incomplete Provenance Item', 'shot_plan_ready', ?, 'passed', ?, ?)"
+    ).run(badContentId, badRmId, now, now);
+
+    const res = await fetch(`${BASE_URL}/api/v1/g4/render/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: badContentId,
+        businessUnitId: 'MAYURIX',
+        scriptSha256: 'e'.repeat(64),
+        shotPlanSha256: 'f'.repeat(64),
+        requireExternalProvenance: true,
+        scenes: [{ sceneIndex: 1, durationSec: 4, visualType: 'internal_procedural', narrationText: 'Hi', captionText: 'Hi' }],
+      }),
+    });
+    const data = await res.json();
+    if (res.status !== 422 || !String(data.error || '').includes('MISSING_PROVIDER_NAME')) {
+      throw new Error(`Expected 422 MISSING_PROVIDER_NAME, got ${res.status}: ${JSON.stringify(data)}`);
+    }
+  });
+
+  await assertCase('T-MVP2A-11: Malformed render manifest & SSRF external input contracts fail closed', async () => {
+    const ssrfCheck = validateExternalAssetInput({
+      sourceUrl: 'http://169.254.169.254/latest/meta-data',
+      provider: 'unknown',
+      licenseType: 'CC0',
+      retrievalTimestampUtc: new Date().toISOString(),
+      originalFilename: '../evil.png',
+      sha256Digest: 'bad',
+      mimeType: 'application/x-sh',
+      byteSize: 999999999,
+      attributionRequired: true,
+      commercialUseAllowed: false,
+    });
+    if (ssrfCheck.valid || ssrfCheck.defects.length < 6) {
+      throw new Error(`Expected multiple SSRF/input defects, got ${JSON.stringify(ssrfCheck)}`);
+    }
+
+    const secretManifestCheck = validateRenderManifestServerSide({
+      manifestVersion: '1.0',
+      jobId: 'RND-1',
+      contentId: 'CNT-1',
+      businessUnitId: 'SKANDORA',
+      scriptSha256: mvp2aScriptSha,
+      shotPlanSha256: mvp2aShotSha,
+      brandTemplate: 'skandora_vertical_v1',
+      scenes: [{ sceneIndex: 1, durationSec: 5, visualType: 'internal_procedural', narrationText: 'ok', captionText: 'ok' }],
+      assetRequirements: [],
+      narration: { voiceProfile: 'en_US-amy-medium', language: 'en' },
+      captions: { safeAreaOnly: true, segments: [{ startSec: 0, endSec: 5, text: 'ok' }] },
+      disclosureText: '',
+      expectedOutputSpec: { widthPx: 1080, heightPx: 1920, codecVideo: 'h264', codecAudio: 'aac', fps: 24 },
+      ...({ access_token: 'leaked' }),
+    });
+    if (secretManifestCheck.valid || !secretManifestCheck.defects.some(d => d.includes('SECRET_CONTAMINATION_BLOCKED'))) {
+      throw new Error(`Expected SECRET_CONTAMINATION_BLOCKED, got ${JSON.stringify(secretManifestCheck)}`);
+    }
+  });
+
+  await assertCase('T-MVP2A-12: Valid HMAC callback completes job and idempotent callback retry creates zero duplicate media_assets', async () => {
+    const cbPath = `/api/v1/g4/render/jobs/${mvp2aJobId}/callback`;
+    const cbBody = JSON.stringify({
+      businessUnitId: 'MAYURIX',
+      outcome: 'complete',
+      storageBackend: 'external_signed_ref',
+      storageRef: 'gh-release://veloryngroup/veloryn-hq/mvp2a-test.mp4',
+      sha256Digest: mvp2aMasterSha,
+      byteSize: 1048576,
+      sourceProvider: 'github_actions_render_worker',
+      technicalMetadata: {
+        codecVideo: 'h264',
+        codecAudio: 'aac',
+        widthPx: 1080,
+        heightPx: 1920,
+        fps: 24,
+        durationMs: 5000,
+        captionPlacementMode: 'renderer_safe_area_generated',
+        structuralValidationPassed: true,
+      },
+    });
+
+    const ts1 = Math.floor(Date.now() / 1000);
+    const n1 = generateSecureNonce();
+    const s1 = await signRenderHmacRequest({ secret: mvp2aSecret, method: 'POST', path: cbPath, jobId: mvp2aJobId, timestampSec: ts1, nonce: n1, bodyText: cbBody });
+    const r1 = await fetch(`${BASE_URL}${cbPath}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Veloryn-Timestamp': String(ts1), 'X-Veloryn-Nonce': n1, 'X-Veloryn-Signature': s1 },
+      body: cbBody,
+    });
+    const d1 = await r1.json();
+    if (r1.status !== 200 || !d1.success || d1.job?.status !== 'awaiting_visual_qa' || !d1.assetId) {
+      throw new Error(`Expected awaiting_visual_qa callback success, got ${r1.status}: ${JSON.stringify(d1)}`);
+    }
+
+    const assetsBefore = sqliteDb.prepare("SELECT COUNT(*) AS cnt FROM media_assets WHERE content_id = ? AND asset_type = 'master_mp4'").get(mvp2aContentId).cnt;
+
+    const ts2 = Math.floor(Date.now() / 1000);
+    const n2 = generateSecureNonce();
+    const s2 = await signRenderHmacRequest({ secret: mvp2aSecret, method: 'POST', path: cbPath, jobId: mvp2aJobId, timestampSec: ts2, nonce: n2, bodyText: cbBody });
+    const r2 = await fetch(`${BASE_URL}${cbPath}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Veloryn-Timestamp': String(ts2), 'X-Veloryn-Nonce': n2, 'X-Veloryn-Signature': s2 },
+      body: cbBody,
+    });
+    const d2 = await r2.json();
+    const assetsAfter = sqliteDb.prepare("SELECT COUNT(*) AS cnt FROM media_assets WHERE content_id = ? AND asset_type = 'master_mp4'").get(mvp2aContentId).cnt;
+    if (r2.status !== 200 || !d2.idempotentReplay || assetsAfter !== assetsBefore) {
+      throw new Error(`Callback replay created duplicate media_assets: before=${assetsBefore}, after=${assetsAfter}`);
+    }
+
+    // Also verify stalled job recovery marks old running jobs as render_retryable without duplicates
+    const staleJobId = `RND-MAYURIX-STALE-${Date.now()}`;
+    const oldTime = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    sqliteDb.prepare(
+      "INSERT INTO render_jobs (id, business_unit_id, content_id, idempotency_key, script_sha256, shot_plan_sha256, brand_template, status, manifest_json, manifest_sha256, attempt_count, max_attempts, created_by_actor_id, created_at_utc, started_at_utc, updated_at_utc) VALUES (?, 'MAYURIX', ?, ?, ?, ?, 'mayurix_vertical_v1', 'render_running', '{}', ?, 1, 3, 'founder', ?, ?, ?)"
+    ).run(staleJobId, mvp2aContentId, `STALE-KEY-${Date.now()}`, mvp2aScriptSha, mvp2aShotSha, mvp2aAssetSha, oldTime, oldTime, oldTime);
+
+    const rec = await recoverStalledRenderJobsInD1(d1Adapter);
+    const staleRow = sqliteDb.prepare('SELECT status FROM render_jobs WHERE id = ?').get(staleJobId);
+    if (rec.retryableCount < 1 || staleRow.status !== 'render_retryable') {
+      throw new Error(`Expected stalled job recovery to render_retryable, got ${JSON.stringify(rec)}, status=${staleRow?.status}`);
     }
   });
 

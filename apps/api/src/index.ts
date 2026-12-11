@@ -111,6 +111,18 @@ import {
 	ingestChannelMetricSnapshotInD1,
 	type MerchantPlatform,
 } from "./analytics.js";
+import {
+	createOrGetRenderJobInD1,
+	type ExternalAssetInput,
+	getAuthorizedRenderManifestInD1,
+	listRenderJobsFromD1,
+	processRenderCallbackInD1,
+	recoverStalledRenderJobsInD1,
+	type RenderJobStatus,
+	type RenderSceneSpec,
+	transitionRenderJobInD1,
+	verifyRenderHmacRequest,
+} from "./render_jobs.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -134,6 +146,7 @@ export interface Env extends AuthEnv, MonitoringEnv {
 	YOUTUBE_CLIENT_SECRET?: string;
 	TIKTOK_CLIENT_KEY?: string;
 	TIKTOK_CLIENT_SECRET?: string;
+	RENDER_CALLBACK_SECRET?: string;
 	PUBLISHING_ENABLED?: string;
 	DB: unknown;
 	ASSETS: unknown;
@@ -309,6 +322,70 @@ export default {
 					{ status: 503, headers },
 				);
 			}
+		}
+
+		// 3b. MVP-2A HMAC-Authenticated Render Worker Routes (manifest retrieval & callback)
+		const renderManifestMatch = /^\/api\/v1\/g4\/render\/jobs\/([^/]+)\/manifest$/.exec(path);
+		if (renderManifestMatch && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const jobId = decodeURIComponent(renderManifestMatch[1] || "");
+			const hmacCheck = await verifyRenderHmacRequest(env.DB as D1Database, {
+				secret: env.RENDER_CALLBACK_SECRET,
+				method: "GET",
+				path,
+				jobId,
+				timestampHeader: request.headers.get("X-Veloryn-Timestamp"),
+				nonceHeader: request.headers.get("X-Veloryn-Nonce"),
+				signatureHeader: request.headers.get("X-Veloryn-Signature"),
+				bodyText: "",
+			});
+			if (!hmacCheck.valid) {
+				return new Response(JSON.stringify({ error: hmacCheck.errorCode }), { status: hmacCheck.httpStatus, headers });
+			}
+			const res = await getAuthorizedRenderManifestInD1(env.DB as D1Database, jobId);
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		const renderCallbackMatch = /^\/api\/v1\/g4\/render\/jobs\/([^/]+)\/callback$/.exec(path);
+		if (renderCallbackMatch && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const jobId = decodeURIComponent(renderCallbackMatch[1] || "");
+			const bodyText = await request.text();
+			const hmacCheck = await verifyRenderHmacRequest(env.DB as D1Database, {
+				secret: env.RENDER_CALLBACK_SECRET,
+				method: "POST",
+				path,
+				jobId,
+				timestampHeader: request.headers.get("X-Veloryn-Timestamp"),
+				nonceHeader: request.headers.get("X-Veloryn-Nonce"),
+				signatureHeader: request.headers.get("X-Veloryn-Signature"),
+				bodyText,
+			});
+			if (!hmacCheck.valid) {
+				return new Response(JSON.stringify({ error: hmacCheck.errorCode }), { status: hmacCheck.httpStatus, headers });
+			}
+			let parsed: Record<string, unknown> | null = null;
+			try {
+				parsed = JSON.parse(bodyText) as Record<string, unknown>;
+			} catch {
+				return new Response(JSON.stringify({ error: "INVALID_CALLBACK_JSON" }), { status: 400, headers });
+			}
+			if (!parsed?.businessUnitId || !parsed?.outcome) {
+				return new Response(JSON.stringify({ error: "MISSING_CALLBACK_FIELDS" }), { status: 400, headers });
+			}
+			const res = await processRenderCallbackInD1(env.DB as D1Database, {
+				jobId,
+				businessUnitId: parsed.businessUnitId as "MAYURIX" | "SKANDORA",
+				outcome: parsed.outcome as "complete" | "failed",
+				storageBackend: parsed.storageBackend as "local_ci_artifact" | "r2_bucket" | "cloud_render_worker" | "external_signed_ref" | undefined,
+				storageRef: parsed.storageRef ? String(parsed.storageRef) : undefined,
+				sha256Digest: parsed.sha256Digest ? String(parsed.sha256Digest) : undefined,
+				byteSize: typeof parsed.byteSize === "number" ? parsed.byteSize : undefined,
+				sourceProvider: parsed.sourceProvider ? String(parsed.sourceProvider) : undefined,
+				technicalMetadata: parsed.technicalMetadata as MediaRenderResult["technicalMetadata"],
+				errorMessage: parsed.errorMessage ? String(parsed.errorMessage) : undefined,
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}
 
 		// 4. Cryptographic Authentication & Authorization Gate
@@ -1626,6 +1703,53 @@ export default {
 			return new Response(JSON.stringify(result), { status: result.success ? 201 : 422, headers });
 		}
 
+		// MVP-2A: Founder-Authenticated Persistent Render Jobs
+		if (path === "/api/v1/g4/render/jobs" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ renderJobs: [] }), { headers });
+			const jobs = await listRenderJobsFromD1(env.DB as D1Database);
+			return new Response(JSON.stringify({ renderJobs: jobs, count: jobs.length }), { headers });
+		}
+
+		if (path === "/api/v1/g4/render/jobs" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.contentId || !body?.businessUnitId || !body?.scriptSha256 || !body?.shotPlanSha256 || !Array.isArray(body?.scenes)) {
+				return new Response(JSON.stringify({ error: "MISSING_RENDER_JOB_FIELDS" }), { status: 400, headers });
+			}
+			const result = await createOrGetRenderJobInD1(env.DB as D1Database, {
+				contentId: String(body.contentId),
+				businessUnitId: body.businessUnitId as "MAYURIX" | "SKANDORA",
+				scriptSha256: String(body.scriptSha256),
+				shotPlanSha256: String(body.shotPlanSha256),
+				scenes: body.scenes as RenderSceneSpec[],
+				assetRequirements: Array.isArray(body.assetRequirements) ? (body.assetRequirements as ExternalAssetInput[]) : undefined,
+				voiceProfile: body.voiceProfile ? String(body.voiceProfile) : undefined,
+				language: body.language ? String(body.language) : undefined,
+				disclosureText: body.disclosureText ? String(body.disclosureText) : undefined,
+				requireExternalProvenance: Boolean(body.requireExternalProvenance),
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify(result), { status: result.httpStatus, headers });
+		}
+
+		const renderTransitionMatch = /^\/api\/v1\/g4\/render\/jobs\/([^/]+)\/transition$/.exec(path);
+		if (renderTransitionMatch && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const jobId = decodeURIComponent(renderTransitionMatch[1] || "");
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.businessUnitId || !body?.toStatus) {
+				return new Response(JSON.stringify({ error: "MISSING_RENDER_TRANSITION_FIELDS" }), { status: 400, headers });
+			}
+			const result = await transitionRenderJobInD1(env.DB as D1Database, {
+				jobId,
+				businessUnitId: body.businessUnitId as "MAYURIX" | "SKANDORA",
+				toStatus: body.toStatus as RenderJobStatus,
+				actorId: auth.actorId || "founder",
+				errorReason: body.errorReason ? String(body.errorReason) : undefined,
+			});
+			return new Response(JSON.stringify(result), { status: result.httpStatus, headers });
+		}
+
 		// Stage G4.4: Founder Hash-Bound Approval, Integrity Check & G4 Queue Dispatch
 		if (
 			path.startsWith("/api/v1/g4/content-items/") &&
@@ -2511,6 +2635,13 @@ export default {
 				const infRecovery = await recoverAbandonedInferenceReservationsInD1(env.DB as D1Database);
 				if (infRecovery.recoveredCount > 0) {
 					console.log(`[CRON_RECOVERY] Recovered ${infRecovery.recoveredCount} abandoned inference reservations`);
+				}
+				// Recover stalled MVP-2A render jobs
+				const renderRecovery = await recoverStalledRenderJobsInD1(env.DB as D1Database);
+				if (renderRecovery.retryableCount > 0 || renderRecovery.failedCount > 0) {
+					console.log(
+						`[CRON_RENDER_RECOVERY] Retryable: ${renderRecovery.retryableCount}, Terminal Failed: ${renderRecovery.failedCount}`,
+					);
 				}
 			} catch (err) {
 				console.warn("[CRON_DB_WARN]", err);
