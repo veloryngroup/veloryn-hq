@@ -69,6 +69,15 @@ import {
   CLOUDFLARE_IMAGE_MODELS,
 } from '../dist/apps/api/src/media_providers.js';
 import {
+  initOrTransitionEpisodeRemediation,
+  persistCanonAsset,
+  persistProductionKeyframe,
+  evaluateShotContinuityQa,
+  evaluateCrossShotContinuity,
+  buildCinematicGenerationRequestV2,
+  MAX_AUTONOMOUS_ASSET_REGEN_ATTEMPTS,
+} from '../dist/apps/api/src/visual_continuity.js';
+import {
   buildMayurixCinematicShotPlan,
   buildMayurixVisualPrompt,
 } from '../dist/apps/api/src/shot_planner.js';
@@ -8329,6 +8338,290 @@ async function runTestSuite() {
       !runRes.escalationId
     ) {
       throw new Error(`Expected bounded QA escalation after ${MAX_AUTONOMOUS_REVISION_ROUNDS} rounds, got: ${JSON.stringify(runRes)}`);
+    }
+  });
+
+  await assertCase('T-MVP4-R2-01: Character/Object/World canon persistence, SHA-256 & bounded regeneration', async () => {
+    const epId = 'MAYURIX-EP001-TEST';
+    const initRes = await initOrTransitionEpisodeRemediation(d1Adapter, {
+      episodeId: epId,
+      targetStatus: 'VISUAL_REMEDIATION_REQUIRED',
+      visualStyleSpec: {
+        visual_style_id: 'STYLE-EP001-V1',
+        cinematic_language: '24fps anamorphic fantasy realism',
+        lighting_language: 'warm amber lantern key + cool cyan crystal fill',
+        colour_language: 'deep slate teal, warm mahogany, bioluminescent cyan',
+        contrast: 'high chiaroscuro',
+        lens_language: '35mm/50mm shallow prime',
+        depth_of_field: 'shallow f/2.0',
+        texture_style: 'fine film grain, tactile parchment and wood',
+        realism_level: 'stylized cinematic realism',
+        character_rendering_style: 'consistent facial structure, natural skin texture',
+        environment_rendering_style: 'architectural library vaults',
+        negative_style_constraints: ['no text', 'no watermark'],
+      },
+    });
+    if (!initRes.success) throw new Error(`Init failed: ${JSON.stringify(initRes)}`);
+
+    await persistCanonAsset(d1Adapter, {
+      assetId: 'CANON-EMMA-01',
+      episodeId: epId,
+      businessUnitId: 'MAYURIX',
+      assetRole: 'CHARACTER_CANON_REFERENCE',
+      subjectName: 'Emma',
+      fileName: 'MAYURIX-EP001_REF_EMMA_CANON.jpg',
+      provider: 'cloudflare_workers_ai',
+      model: '@cf/black-forest-labs/flux-2-klein-4b',
+      prompt: 'Emma canonical sheet',
+      negativeConstraints: 'no text',
+      width: 576,
+      height: 1024,
+      neuronsUsed: 79,
+      outputSha256: 'a'.repeat(64),
+      attemptNumber: 1,
+      qaStatus: 'CHARACTER_CANON_APPROVED',
+    });
+    await persistCanonAsset(d1Adapter, {
+      assetId: 'CANON-CRYSTAL-01',
+      episodeId: epId,
+      businessUnitId: 'MAYURIX',
+      assetRole: 'OBJECT_CANON_REFERENCE',
+      subjectName: 'Echo Crystal',
+      fileName: 'MAYURIX-EP001_REF_ECHO_CRYSTAL_CANON.jpg',
+      provider: 'cloudflare_workers_ai',
+      model: '@cf/black-forest-labs/flux-2-klein-4b',
+      prompt: 'Echo crystal canon',
+      negativeConstraints: 'no text',
+      width: 576,
+      height: 1024,
+      neuronsUsed: 79,
+      outputSha256: 'b'.repeat(64),
+      attemptNumber: 1,
+      qaStatus: 'OBJECT_CANON_APPROVED',
+    });
+    await persistCanonAsset(d1Adapter, {
+      assetId: 'CANON-WORLD-01',
+      episodeId: epId,
+      businessUnitId: 'MAYURIX',
+      assetRole: 'WORLD_CANON_REFERENCE',
+      subjectName: 'Elyria Library',
+      fileName: 'MAYURIX-EP001_REF_WORLD_CANON.jpg',
+      provider: 'cloudflare_workers_ai',
+      model: '@cf/black-forest-labs/flux-2-klein-4b',
+      prompt: 'Elyria library canon',
+      negativeConstraints: 'no text',
+      width: 576,
+      height: 1024,
+      neuronsUsed: 79,
+      outputSha256: 'c'.repeat(64),
+      attemptNumber: 1,
+      qaStatus: 'WORLD_CANON_APPROVED',
+    });
+
+    let regenBlocked = false;
+    try {
+      await persistCanonAsset(d1Adapter, {
+        assetId: 'CANON-EMMA-01',
+        episodeId: epId,
+        businessUnitId: 'MAYURIX',
+        assetRole: 'CHARACTER_CANON_REFERENCE',
+        subjectName: 'Emma',
+        fileName: 'MAYURIX-EP001_REF_EMMA_CANON.jpg',
+        provider: 'cloudflare_workers_ai',
+        model: '@cf/black-forest-labs/flux-2-klein-4b',
+        prompt: 'Emma canonical sheet',
+        negativeConstraints: 'no text',
+        width: 576,
+        height: 1024,
+        neuronsUsed: 79,
+        outputSha256: 'a'.repeat(64),
+        attemptNumber: MAX_AUTONOMOUS_ASSET_REGEN_ATTEMPTS + 1,
+        qaStatus: 'REVISION_REQUIRED',
+      });
+    } catch {
+      regenBlocked = true;
+    }
+    if (!regenBlocked) throw new Error('Expected bounded regeneration limit to block attempt > 2');
+  });
+
+  await assertCase('T-MVP4-R2-02: Reference SHA provenance & critical character identity QA fail-closed', async () => {
+    const epId = 'MAYURIX-EP001-TEST';
+    let missingRefRejected = false;
+    try {
+      await persistProductionKeyframe(d1Adapter, {
+        imageAssetId: 'KF-BAD-01',
+        episodeId: epId,
+        businessUnitId: 'MAYURIX',
+        shotId: 'SH-01',
+        fileName: 'bad.jpg',
+        provider: 'cloudflare_workers_ai',
+        model: '@cf/black-forest-labs/flux-2-klein-4b',
+        generationTimestamp: new Date().toISOString(),
+        prompt: 'shot',
+        negativeConstraints: 'no text',
+        width: 576,
+        height: 1024,
+        neuronsUsed: 79,
+        referenceAssetIds: ['CANON-EMMA-01'],
+        referenceSha256Values: [],
+        multiReferenceLimitationNote: 'none',
+        outputSha256: 'd'.repeat(64),
+        generationAttempt: 1,
+        qaStatus: 'PENDING',
+      });
+    } catch {
+      missingRefRejected = true;
+    }
+    if (!missingRefRejected) throw new Error('Expected empty referenceSha256Values to be rejected');
+
+    const badCharQa = evaluateShotContinuityQa({
+      shotId: 'SH-03',
+      keyframe: {
+        imageAssetId: 'KF-03',
+        episodeId: epId,
+        businessUnitId: 'MAYURIX',
+        shotId: 'SH-03',
+        fileName: 'sh03.jpg',
+        provider: 'cloudflare_workers_ai',
+        model: '@cf/black-forest-labs/flux-2-klein-4b',
+        generationTimestamp: new Date().toISOString(),
+        prompt: 'shot 3',
+        negativeConstraints: 'no text',
+        width: 576,
+        height: 1024,
+        neuronsUsed: 79,
+        referenceAssetIds: ['CANON-EMMA-01', 'CANON-CRYSTAL-01'],
+        referenceSha256Values: ['a'.repeat(64), 'b'.repeat(64)],
+        multiReferenceLimitationNote: 'Sent input_image_0=Emma, input_image_1=Crystal',
+        outputSha256: 'e'.repeat(64),
+        generationAttempt: 1,
+        qaStatus: 'PENDING',
+      },
+      scores: {
+        characterIdentityConsistency: 4, // critical failure despite high other scores!
+        characterWardrobeConsistency: 9,
+        objectIdentityConsistency: 9,
+        environmentConsistency: 9,
+        storyShotAlignment: 9,
+        composition: 9,
+        visualDefects: 9,
+        cinematicQuality: 9,
+        referenceAdherence: 9,
+      },
+      notes: 'Face does not match Emma canon',
+    });
+    if (badCharQa.passed || !String(badCharQa.criticalFailureReason).includes('CRITICAL_CHARACTER_IDENTITY_FAILURE')) {
+      throw new Error(`Expected critical character identity failure to fail shot despite high average: ${JSON.stringify(badCharQa)}`);
+    }
+  });
+
+  await assertCase('T-MVP4-R2-03: Cross-shot continuity & Founder approval gate before paid-media readiness', async () => {
+    const epId = 'MAYURIX-EP001-TEST';
+    await initOrTransitionEpisodeRemediation(d1Adapter, { episodeId: epId, targetStatus: 'CANON_READY' });
+    await initOrTransitionEpisodeRemediation(d1Adapter, { episodeId: epId, targetStatus: 'KEYFRAMES_REGENERATED' });
+
+    const makeKf = (shotId) => ({
+      imageAssetId: `KF-${shotId}`,
+      episodeId: epId,
+      businessUnitId: 'MAYURIX',
+      shotId,
+      fileName: `${shotId}.jpg`,
+      provider: 'cloudflare_workers_ai',
+      model: '@cf/black-forest-labs/flux-2-klein-4b',
+      generationTimestamp: new Date().toISOString(),
+      prompt: `prompt ${shotId}`,
+      negativeConstraints: 'no text',
+      width: 576,
+      height: 1024,
+      neuronsUsed: 79,
+      referenceAssetIds: ['CANON-EMMA-01', 'CANON-WORLD-01'],
+      referenceSha256Values: ['a'.repeat(64), 'c'.repeat(64)],
+      multiReferenceLimitationNote: 'Sent input_image_0=Emma, input_image_1=World',
+      outputSha256: 'f'.repeat(64),
+      generationAttempt: 1,
+      qaStatus: 'PASS',
+    });
+
+    const passScores = {
+      characterIdentityConsistency: 8,
+      characterWardrobeConsistency: 8,
+      objectIdentityConsistency: 8,
+      environmentConsistency: 9,
+      storyShotAlignment: 9,
+      composition: 8,
+      visualDefects: 9,
+      cinematicQuality: 8,
+      referenceAdherence: 8,
+    };
+    const r1 = evaluateShotContinuityQa({ shotId: 'SH-01', keyframe: makeKf('SH-01'), scores: passScores, notes: 'ok' });
+    const r2 = evaluateShotContinuityQa({ shotId: 'SH-02', keyframe: makeKf('SH-02'), scores: passScores, notes: 'ok' });
+    const r3Fail = evaluateShotContinuityQa({ shotId: 'SH-03', keyframe: makeKf('SH-03'), scores: { ...passScores, objectIdentityConsistency: 5 }, notes: 'crystal mismatch' });
+    const r4 = evaluateShotContinuityQa({ shotId: 'SH-04', keyframe: makeKf('SH-04'), scores: passScores, notes: 'ok' });
+
+    const crossFail = evaluateCrossShotContinuity([r1, r2, r3Fail, r4], true, 'SH-03 crystal mismatch');
+    if (crossFail.status !== 'CROSS_SHOT_CONTINUITY_FAIL' || crossFail.failedShotIds.length !== 1 || crossFail.failedShotIds[0] !== 'SH-03') {
+      throw new Error(`Expected targeted failure on SH-03 only: ${JSON.stringify(crossFail)}`);
+    }
+
+    // Cannot skip straight to READY_FOR_PAID_MEDIA_DECISION
+    const skipAttempt = await initOrTransitionEpisodeRemediation(d1Adapter, { episodeId: epId, targetStatus: 'READY_FOR_PAID_MEDIA_DECISION', founderActorId: 'veloryngroup@gmail.com' });
+    if (skipAttempt.success) throw new Error('Should not jump from KEYFRAMES_REGENERATED to READY_FOR_PAID_MEDIA_DECISION');
+
+    // Pass all 4 -> CROSS_SHOT_CONTINUITY_PASS -> READY_FOR_FOUNDER_VISUAL_REVIEW
+    const r3Pass = evaluateShotContinuityQa({ shotId: 'SH-03', keyframe: makeKf('SH-03'), scores: passScores, notes: 'ok' });
+    const crossPass = evaluateCrossShotContinuity([r1, r2, r3Pass, r4], true, 'All 4 shots match canon');
+    await initOrTransitionEpisodeRemediation(d1Adapter, { episodeId: epId, targetStatus: 'CROSS_SHOT_CONTINUITY_PASS', crossShotResult: crossPass });
+    await initOrTransitionEpisodeRemediation(d1Adapter, { episodeId: epId, targetStatus: 'READY_FOR_FOUNDER_VISUAL_REVIEW' });
+
+    // Without founderActorId, READY_FOR_PAID_MEDIA_DECISION fails closed
+    const noFounder = await initOrTransitionEpisodeRemediation(d1Adapter, { episodeId: epId, targetStatus: 'READY_FOR_PAID_MEDIA_DECISION' });
+    if (noFounder.success) throw new Error('Expected Founder approval requirement to fail closed');
+  });
+
+  await assertCase('T-MVP4-R2-04: CinematicGenerationRequestV2 requires approved source SHA & preserves RM0', async () => {
+    const req = buildCinematicGenerationRequestV2({
+      episodeId: 'MAYURIX-EP001-TEST',
+      shotId: 'SH-01',
+      approvedKeyframe: {
+        imageAssetId: 'KF-SH-01',
+        episodeId: 'MAYURIX-EP001-TEST',
+        businessUnitId: 'MAYURIX',
+        shotId: 'SH-01',
+        fileName: 'MAYURIX-EP001_SH-01.jpg',
+        provider: 'cloudflare_workers_ai',
+        model: '@cf/black-forest-labs/flux-2-klein-4b',
+        generationTimestamp: new Date().toISOString(),
+        prompt: 'shot 1',
+        negativeConstraints: 'no text',
+        width: 576,
+        height: 1024,
+        neuronsUsed: 79,
+        referenceAssetIds: ['CANON-EMMA-01', 'CANON-WORLD-01'],
+        referenceSha256Values: ['a'.repeat(64), 'c'.repeat(64)],
+        multiReferenceLimitationNote: 'input_image_0=Emma, input_image_1=World',
+        outputSha256: 'f'.repeat(64),
+        generationAttempt: 1,
+        qaStatus: 'PASS',
+      },
+      visualStyleId: 'STYLE-EP001-V1',
+      durationSec: 6,
+      cameraMotion: 'slow dolly push-in',
+      characterMotion: 'Emma turns toward glowing shelf',
+      environmentMotion: 'floating dust motes in amber lantern light',
+      echoCrystalMotion: 'subtle cyan pulse',
+      visualComposition: 'Medium wide vertical 9:16',
+      emotionalIntent: 'wonder and mystery',
+      continuityInstructions: 'Keep Emma navy coat and cyan crystal identical',
+      characterNames: ['Emma'],
+      worldName: 'Elyria Library',
+    });
+    if (
+      req.sourceImageAssetId !== 'KF-SH-01' ||
+      req.sourceImageSha256 !== 'f'.repeat(64) ||
+      req.negativeMotionConstraints.length < 5 ||
+      req.requiresPaidImageToVideo !== true
+    ) {
+      throw new Error(`Invalid CinematicGenerationRequestV2: ${JSON.stringify(req)}`);
     }
   });
 
