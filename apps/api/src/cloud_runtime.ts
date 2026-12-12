@@ -708,11 +708,13 @@ export async function processMediaRunnerCallback(
 	if (existingJob.status === 'READY_FOR_REVIEW' || existingJob.status === 'COMPLETED') {
 		return { success: true, httpStatus: 200, deduplicated: true, job: mapJobRow(existingJob) };
 	}
-	// Stale callback rejection: if job was already cancelled or not in an active processing state
-	if (existingJob.status === 'CANCELLED') {
-		return { success: false, httpStatus: 409, error: 'STALE_CALLBACK_JOB_CANCELLED' };
+	// Stale callback rejection: only active waiting/processing/QA states may receive runner callbacks
+	const allowedCallbackStates: CloudJobStatus[] = ['WAITING_PROVIDER', 'PROCESSING_OUTPUT', 'QA_PENDING', 'QA_RUNNING'];
+	if (!allowedCallbackStates.includes(existingJob.status as CloudJobStatus)) {
+		return { success: false, httpStatus: 409, error: `STALE_CALLBACK_JOB_${String(existingJob.status)}` };
 	}
 
+	const now = new Date().toISOString();
 	if (parsed.status === 'succeeded' && parsed.outputUri && parsed.outputSha256) {
 		const store = new D1MetadataStagingAssetStore(db);
 		await store.put({
@@ -728,6 +730,44 @@ export async function processMediaRunnerCallback(
 			mimeType: 'video/mp4',
 			provenance: { runner: 'github_actions_media_runner', correlationId: parsed.correlationId },
 		});
+		await db
+			.prepare(
+				"UPDATE cloud_runner_dispatches SET status = 'completed', completed_at_utc = ?, artifact_ref = ?, output_sha256 = ? WHERE job_id = ?"
+			)
+			.bind(now, parsed.outputUri, parsed.outputSha256, parsed.jobId)
+			.run();
+
+		let curStatus = existingJob.status as CloudJobStatus;
+		if (curStatus === 'WAITING_PROVIDER') {
+			await advanceProductionJob(db, {
+				jobId: parsed.jobId,
+				toStatus: 'PROCESSING_OUTPUT',
+				completedCheckpoint: 'edit_ready',
+				checkpointOutputRef: parsed.outputUri,
+				nextStage: 'qa_ready',
+				actorId: 'github_media_runner',
+			});
+			curStatus = 'PROCESSING_OUTPUT';
+		}
+		if (curStatus === 'PROCESSING_OUTPUT') {
+			await advanceProductionJob(db, {
+				jobId: parsed.jobId,
+				toStatus: 'QA_PENDING',
+				nextStage: 'qa_running',
+				actorId: 'github_media_runner',
+			});
+			curStatus = 'QA_PENDING';
+		}
+		if (curStatus === 'QA_PENDING') {
+			await advanceProductionJob(db, {
+				jobId: parsed.jobId,
+				toStatus: 'QA_RUNNING',
+				completedCheckpoint: 'qa_ready',
+				nextStage: 'founder_review_ready',
+				actorId: 'github_media_runner',
+			});
+			curStatus = 'QA_RUNNING';
+		}
 		const adv = await advanceProductionJob(db, {
 			jobId: parsed.jobId,
 			toStatus: 'READY_FOR_REVIEW',
@@ -740,6 +780,10 @@ export async function processMediaRunnerCallback(
 		return { success: adv.success, httpStatus: adv.httpStatus, job: adv.job, error: adv.error };
 	}
 
+	await db
+		.prepare("UPDATE cloud_runner_dispatches SET status = 'failed', completed_at_utc = ? WHERE job_id = ?")
+		.bind(now, parsed.jobId)
+		.run();
 	const failRes = await handleProductionJobFailure(db, {
 		jobId: parsed.jobId,
 		errorClass: 'TRANSIENT',
@@ -750,36 +794,167 @@ export async function processMediaRunnerCallback(
 	return { success: false, httpStatus: 200, job: failRes.job };
 }
 
+export async function dispatchGitHubMediaRunner(params: {
+	githubToken?: string;
+	githubRepo: string;
+	githubRef?: string;
+	jobId: string;
+	businessUnitId: 'MAYURIX' | 'SKANDORA';
+	episodeId: string;
+	correlationId: string;
+	callbackUrl: string;
+	fetchImpl?: typeof fetch;
+}): Promise<{ dispatched: boolean; httpStatus?: number; errorClass?: 'TRANSIENT' | 'PERMANENT'; errorCode?: string; errorSummary?: string }> {
+	if (!params.githubToken?.trim()) {
+		return {
+			dispatched: false,
+			errorClass: 'PERMANENT',
+			errorCode: 'GITHUB_DISPATCH_TOKEN_MISSING',
+			errorSummary: 'GITHUB_DISPATCH_TOKEN secret is not configured in Cloudflare Worker.',
+		};
+	}
+	const fetcher = params.fetchImpl || fetch;
+	const url = `https://api.github.com/repos/${params.githubRepo}/actions/workflows/media_worker.yml/dispatches`;
+	try {
+		const res = await fetcher(url, {
+			method: 'POST',
+			headers: {
+				Accept: 'application/vnd.github+json',
+				Authorization: `Bearer ${params.githubToken}`,
+				'User-Agent': 'veloryn-hq-cloud-worker',
+				'X-GitHub-Api-Version': '2022-11-28',
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify({
+				ref: params.githubRef || 'main',
+				inputs: {
+					job_id: params.jobId,
+					business_unit_id: params.businessUnitId,
+					episode_id: params.episodeId,
+					correlation_id: params.correlationId,
+					callback_url: params.callbackUrl,
+				},
+			}),
+		});
+		if (res.status === 204 || res.ok) {
+			return { dispatched: true, httpStatus: res.status };
+		}
+		const isPerm = res.status === 401 || res.status === 403 || res.status === 404 || res.status === 422;
+		return {
+			dispatched: false,
+			httpStatus: res.status,
+			errorClass: isPerm ? 'PERMANENT' : 'TRANSIENT',
+			errorCode: isPerm ? `GITHUB_DISPATCH_HTTP_${res.status}` : `GITHUB_DISPATCH_TRANSIENT_${res.status}`,
+			errorSummary: `GitHub workflow_dispatch failed with HTTP ${res.status}`,
+		};
+	} catch (err) {
+		return {
+			dispatched: false,
+			errorClass: 'TRANSIENT',
+			errorCode: 'GITHUB_DISPATCH_NETWORK_ERROR',
+			errorSummary: err instanceof Error ? err.message : 'Network error during GitHub workflow_dispatch',
+		};
+	}
+}
+
 /**
  * Cloudflare Queue consumer handler for asynchronous cloud_production_job messages.
+ * Dispatches the off-laptop GitHub Actions media runner and waits for authenticated callback.
  */
 export async function processCloudProductionQueueMessage(
 	db: D1Database,
-	msg: { kind: string; jobId: string; businessUnitId: 'MAYURIX' | 'SKANDORA' },
-	options?: { killSwitchActive?: boolean; workerId?: string }
-): Promise<{ processed: boolean; action: string }> {
+	msg: { kind: string; jobId: string; businessUnitId: 'MAYURIX' | 'SKANDORA'; episodeId?: string; correlationId?: string },
+	options?: {
+		killSwitchActive?: boolean;
+		workerId?: string;
+		githubToken?: string;
+		githubRepo?: string;
+		callbackUrl?: string;
+		fetchImpl?: typeof fetch;
+		skipGitHubDispatch?: boolean;
+	}
+): Promise<{ processed: boolean; action: string; errorCode?: string }> {
 	if (options?.killSwitchActive) {
 		return { processed: false, action: 'SKIPPED_KILL_SWITCH_ACTIVE' };
 	}
+	const existingDispatch = await db
+		.prepare("SELECT dispatch_id FROM cloud_runner_dispatches WHERE job_id = ? AND status IN ('dispatched', 'running', 'completed')")
+		.bind(msg.jobId)
+		.first<{ dispatch_id: string }>();
+	if (existingDispatch) {
+		return { processed: false, action: 'SKIPPED_ALREADY_DISPATCHED' };
+	}
+
 	const claim = await claimProductionJobAtomically(db, msg.jobId, options?.workerId || 'cf_queue_worker');
 	if (!claim.claimed || !claim.job) {
 		return { processed: false, action: 'SKIPPED_ALREADY_CLAIMED_OR_DONE' };
 	}
+
 	await advanceProductionJob(db, {
 		jobId: msg.jobId,
 		toStatus: 'RUNNING',
 		completedCheckpoint: 'story_generated',
-		nextStage: 'edit_ready',
+		nextStage: 'dispatching_media_runner',
 		actorId: 'cf_queue_worker',
 	});
+
+	if (options?.skipGitHubDispatch) {
+		await advanceProductionJob(db, {
+			jobId: msg.jobId,
+			toStatus: 'WAITING_PROVIDER',
+			nextStage: 'awaiting_runner_callback',
+			actorId: 'cf_queue_worker',
+		});
+		return { processed: true, action: 'CLAIMED_AND_WAITING_CALLBACK' };
+	}
+
+	const dispatch = await dispatchGitHubMediaRunner({
+		githubToken: options?.githubToken,
+		githubRepo: options?.githubRepo || 'veloryngroup/veloryn-hq',
+		jobId: msg.jobId,
+		businessUnitId: msg.businessUnitId,
+		episodeId: msg.episodeId || claim.job.episodeId,
+		correlationId: msg.correlationId || claim.job.correlationId,
+		callbackUrl: options?.callbackUrl || 'https://veloryn-api.veloryn-hq.workers.dev/api/v1/cloud/runner/callback',
+		fetchImpl: options?.fetchImpl,
+	});
+
+	if (!dispatch.dispatched) {
+		await handleProductionJobFailure(db, {
+			jobId: msg.jobId,
+			errorClass: dispatch.errorClass || 'TRANSIENT',
+			errorCode: dispatch.errorCode || 'GITHUB_DISPATCH_FAILED',
+			errorSummary: dispatch.errorSummary || 'Failed to dispatch GitHub Actions media runner.',
+			actorId: 'cf_queue_worker',
+		});
+		return { processed: false, action: 'DISPATCH_FAILED_NO_FALSE_PROGRESS', errorCode: dispatch.errorCode };
+	}
+
+	const now = new Date().toISOString();
+	const dispatchId = `DSP-${msg.jobId}-${Date.now()}`;
+	await db.batch([
+		db
+			.prepare(
+				`INSERT INTO cloud_runner_dispatches (
+					dispatch_id, job_id, business_unit_id, runner_type, workflow_file, status, dispatched_at_utc
+				) VALUES (?, ?, ?, 'github_actions_media_runner', '.github/workflows/media_worker.yml', 'dispatched', ?)`
+			)
+			.bind(dispatchId, msg.jobId, msg.businessUnitId, now),
+		await buildCloudAuditStmt(db, 'MEDIA_RUNNER_DISPATCHED', 'cf_queue_worker', msg.businessUnitId, claim.job.correlationId, {
+			jobId: msg.jobId,
+			dispatchId,
+			workflow: '.github/workflows/media_worker.yml',
+		}),
+	]);
+
 	await advanceProductionJob(db, {
 		jobId: msg.jobId,
-		toStatus: 'PROCESSING_OUTPUT',
-		completedCheckpoint: 'edit_ready',
-		nextStage: 'founder_review_ready',
+		toStatus: 'WAITING_PROVIDER',
+		nextStage: 'awaiting_runner_callback',
 		actorId: 'cf_queue_worker',
 	});
-	return { processed: true, action: 'CLAIMED_AND_ADVANCED_IN_CLOUD_QUEUE' };
+
+	return { processed: true, action: 'DISPATCHED_TO_GITHUB_MEDIA_RUNNER' };
 }
 
 export function getProductionResourceManifest() {

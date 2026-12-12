@@ -186,6 +186,9 @@ export interface Env extends AuthEnv, MonitoringEnv {
 	TIKTOK_CLIENT_KEY?: string;
 	TIKTOK_CLIENT_SECRET?: string;
 	RENDER_CALLBACK_SECRET?: string;
+	GITHUB_DISPATCH_TOKEN?: string;
+	GITHUB_REPO?: string;
+	WORKER_PUBLIC_URL?: string;
 	PUBLISHING_ENABLED?: string;
 	DB: unknown;
 	ASSETS: unknown;
@@ -2779,10 +2782,22 @@ export default {
 				// MVP-2C: Asynchronous cloud_production_job processing
 				if (body && body.kind === "cloud_production_job" && body.jobId && body.businessUnitId) {
 					if (env.DB) {
+						const payload = body as unknown as {
+							kind: string;
+							jobId: string;
+							businessUnitId: "MAYURIX" | "SKANDORA";
+							episodeId?: string;
+							correlationId?: string;
+						};
 						await processCloudProductionQueueMessage(
 							env.DB as D1Database,
-							{ kind: body.kind, jobId: body.jobId, businessUnitId: body.businessUnitId },
-							{ killSwitchActive },
+							payload,
+							{
+								killSwitchActive,
+								githubToken: env.GITHUB_DISPATCH_TOKEN,
+								githubRepo: env.GITHUB_REPO || "veloryngroup/veloryn-hq",
+								callbackUrl: `${env.WORKER_PUBLIC_URL || "https://veloryn-api.veloryn-hq.workers.dev"}/api/v1/cloud/runner/callback`,
+							},
 						);
 					}
 					message.ack();

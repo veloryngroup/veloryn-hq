@@ -44,9 +44,11 @@ import {
   validateProductionVoiceArtifact,
 } from '../dist/apps/api/src/cinematic_engine.js';
 import {
+  createProductionJob,
   claimProductionJobAtomically,
   advanceProductionJob,
   handleProductionJobFailure,
+  processCloudProductionQueueMessage,
   D1MetadataStagingAssetStore,
 } from '../dist/apps/api/src/cloud_runtime.js';
 import {
@@ -7488,8 +7490,8 @@ async function runTestSuite() {
       headers: { Authorization: `Bearer ${validFounderToken}` },
     });
     const afterQBody = await afterQ.json();
-    if (!acked || afterQBody.job.status !== 'PROCESSING_OUTPUT' || !afterQBody.job.checkpoints?.edit_ready) {
-      throw new Error(`Queue consumer did not advance job checkpoints: acked=${acked}, job=${JSON.stringify(afterQBody)}`);
+    if (!acked || afterQBody.job.status !== 'FAILED' || afterQBody.job.errorCode !== 'GITHUB_DISPATCH_TOKEN_MISSING') {
+      throw new Error(`Expected missing GitHub token to fail closed without false progress: acked=${acked}, job=${JSON.stringify(afterQBody)}`);
     }
   });
 
@@ -7744,6 +7746,175 @@ async function runTestSuite() {
           throw new Error(`Local Windows path leaked into production API file: ${f}`);
         }
       }
+    }
+  });
+
+  // ======================================================================
+  // STAGE MVP-2C R2: CLOUDFLARE -> GITHUB MEDIA RUNNER ORCHESTRATION TESTS
+  // ======================================================================
+  await assertCase('T-MVP2C-R2-01: Queue consumer dispatches GitHub runner, deduplicates redelivery & waits for callback', async () => {
+    const enq = [];
+    const created = await createProductionJob(d1Adapter, { send: async (m) => enq.push(m) }, {
+      businessUnitId: 'MAYURIX',
+      projectId: 'PROJ-2CR2',
+      episodeId: 'EP-2CR2-01',
+      jobType: 'engineering_off_laptop_acceptance',
+      requestedByActorId: FOUNDER_EMAIL,
+    });
+    const r2JobId = created.job.jobId;
+    const r2CorrId = created.job.correlationId;
+
+    let dispatchCount = 0;
+    let capturedBody = null;
+    const okFetch = async (_url, init) => {
+      dispatchCount++;
+      capturedBody = JSON.parse(init.body);
+      return new Response(null, { status: 204 });
+    };
+
+    // 1 & 3 & 4: Queue consumer dispatches media runner and moves to WAITING_PROVIDER (NOT READY_FOR_REVIEW!)
+    const qRes1 = await processCloudProductionQueueMessage(d1Adapter, enq[0], {
+      githubToken: 'ghp_test_token',
+      githubRepo: 'veloryngroup/veloryn-hq',
+      callbackUrl: 'https://veloryn-api.veloryn-hq.workers.dev/api/v1/cloud/runner/callback',
+      fetchImpl: okFetch,
+    });
+    const afterDispatch = await fetch(`${BASE_URL}/api/v1/cloud/jobs/${r2JobId}`, {
+      headers: { Authorization: `Bearer ${validFounderToken}` },
+    });
+    const afterDispatchBody = await afterDispatch.json();
+    if (
+      !qRes1.processed ||
+      dispatchCount !== 1 ||
+      capturedBody?.inputs?.job_id !== r2JobId ||
+      afterDispatchBody.job?.status !== 'WAITING_PROVIDER'
+    ) {
+      throw new Error(`Expected WAITING_PROVIDER after dispatch, got qRes1=${JSON.stringify(qRes1)}, job=${JSON.stringify(afterDispatchBody)}`);
+    }
+
+    // 6. Duplicate queue delivery does NOT duplicate workflow_dispatch
+    const qDup = await processCloudProductionQueueMessage(d1Adapter, enq[0], {
+      githubToken: 'ghp_test_token',
+      githubRepo: 'veloryngroup/veloryn-hq',
+      fetchImpl: okFetch,
+    });
+    if (qDup.processed || qDup.action !== 'SKIPPED_ALREADY_DISPATCHED' || dispatchCount !== 1) {
+      throw new Error(`Duplicate queue delivery dispatched twice: ${JSON.stringify(qDup)}, count=${dispatchCount}`);
+    }
+
+    // 10 & 11. Wrong correlationId and wrong BU rejected on callback
+    const wrongCorrPayload = JSON.stringify({
+      jobId: r2JobId,
+      businessUnitId: 'MAYURIX',
+      correlationId: 'CORR-WRONG',
+      status: 'succeeded',
+    });
+    const wcTs = Math.floor(Date.now() / 1000);
+    const wcNonce = generateSecureNonce();
+    const wcSig = await signRenderHmacRequest({
+      secret: currentEnv.RENDER_CALLBACK_SECRET,
+      method: 'POST',
+      path: '/api/v1/cloud/runner/callback',
+      jobId: r2JobId,
+      bodyText: wrongCorrPayload,
+      timestampSec: wcTs,
+      nonce: wcNonce,
+    });
+    const wcRes = await fetch(`${BASE_URL}/api/v1/cloud/runner/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Veloryn-Timestamp': String(wcTs), 'X-Veloryn-Nonce': wcNonce, 'X-Veloryn-Signature': wcSig },
+      body: wrongCorrPayload,
+    });
+    if (wcRes.status !== 409) throw new Error(`Expected 409 on wrong correlation, got ${wcRes.status}`);
+
+    const wrongBuPayload = JSON.stringify({
+      jobId: r2JobId,
+      businessUnitId: 'SKANDORA',
+      correlationId: r2CorrId,
+      status: 'succeeded',
+    });
+    const wbTs = Math.floor(Date.now() / 1000);
+    const wbNonce = generateSecureNonce();
+    const wbSig = await signRenderHmacRequest({
+      secret: currentEnv.RENDER_CALLBACK_SECRET,
+      method: 'POST',
+      path: '/api/v1/cloud/runner/callback',
+      jobId: r2JobId,
+      bodyText: wrongBuPayload,
+      timestampSec: wbTs,
+      nonce: wbNonce,
+    });
+    const wbRes = await fetch(`${BASE_URL}/api/v1/cloud/runner/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Veloryn-Timestamp': String(wbTs), 'X-Veloryn-Nonce': wbNonce, 'X-Veloryn-Signature': wbSig },
+      body: wrongBuPayload,
+    });
+    if (wbRes.status !== 403) throw new Error(`Expected 403 on wrong BU, got ${wbRes.status}`);
+
+    // Valid callback advances WAITING_PROVIDER -> READY_FOR_REVIEW
+    const okPayload = JSON.stringify({
+      jobId: r2JobId,
+      businessUnitId: 'MAYURIX',
+      correlationId: r2CorrId,
+      status: 'succeeded',
+      outputUri: `github-artifact://veloryn-media-${r2JobId}/master.mp4`,
+      outputSha256: 'a'.repeat(64),
+      byteSize: 204800,
+    });
+    const okTs = Math.floor(Date.now() / 1000);
+    const okNonce = generateSecureNonce();
+    const okSig = await signRenderHmacRequest({
+      secret: currentEnv.RENDER_CALLBACK_SECRET,
+      method: 'POST',
+      path: '/api/v1/cloud/runner/callback',
+      jobId: r2JobId,
+      bodyText: okPayload,
+      timestampSec: okTs,
+      nonce: okNonce,
+    });
+    const okRes = await fetch(`${BASE_URL}/api/v1/cloud/runner/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Veloryn-Timestamp': String(okTs), 'X-Veloryn-Nonce': okNonce, 'X-Veloryn-Signature': okSig },
+      body: okPayload,
+    });
+    const okBody = await okRes.json();
+    if (okRes.status !== 200 || okBody.job?.status !== 'READY_FOR_REVIEW') {
+      throw new Error(`Expected READY_FOR_REVIEW after callback, got ${okRes.status} ${JSON.stringify(okBody)}`);
+    }
+  });
+
+  await assertCase('T-MVP2C-R2-02: Dispatch failure (401/503) & kill switch prevent false progress; paid & publishing disabled', async () => {
+    const enq = [];
+    const created2 = await createProductionJob(d1Adapter, { send: async (m) => enq.push(m) }, {
+      businessUnitId: 'MAYURIX',
+      projectId: 'PROJ-2CR2',
+      episodeId: 'EP-2CR2-FAIL',
+      jobType: 'engineering_off_laptop_acceptance',
+      requestedByActorId: FOUNDER_EMAIL,
+    });
+
+    // 13. Kill switch prevents dispatch
+    const ksRes = await processCloudProductionQueueMessage(d1Adapter, enq[0], {
+      killSwitchActive: true,
+      githubToken: 'ghp_test',
+    });
+    if (ksRes.processed || ksRes.action !== 'SKIPPED_KILL_SWITCH_ACTIVE') {
+      throw new Error(`Expected kill switch skip, got ${JSON.stringify(ksRes)}`);
+    }
+
+    // 2 & 5. Invalid GitHub credential (HTTP 401) fails safely -> FAILED without advancing to WAITING_PROVIDER
+    const badAuthFetch = async () => new Response('Bad credentials', { status: 401 });
+    const failDispatch = await processCloudProductionQueueMessage(d1Adapter, enq[0], {
+      githubToken: 'ghp_invalid',
+      githubRepo: 'veloryngroup/veloryn-hq',
+      fetchImpl: badAuthFetch,
+    });
+    const afterFail = await fetch(`${BASE_URL}/api/v1/cloud/jobs/${created2.job.jobId}`, {
+      headers: { Authorization: `Bearer ${validFounderToken}` },
+    });
+    const afterFailBody = await afterFail.json();
+    if (failDispatch.processed || afterFailBody.job?.status !== 'FAILED' || afterFailBody.job?.errorCode !== 'GITHUB_DISPATCH_HTTP_401') {
+      throw new Error(`Expected permanent failure on 401 dispatch, got ${JSON.stringify(afterFailBody)}`);
     }
   });
 
