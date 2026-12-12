@@ -7774,7 +7774,7 @@ async function runTestSuite() {
 
     // 1 & 3 & 4: Queue consumer dispatches media runner and moves to WAITING_PROVIDER (NOT READY_FOR_REVIEW!)
     const qRes1 = await processCloudProductionQueueMessage(d1Adapter, enq[0], {
-      githubToken: 'ghp_test_token',
+      githubToken: 'test-dispatch-token-placeholder',
       githubRepo: 'veloryngroup/veloryn-hq',
       callbackUrl: 'https://veloryn-api.veloryn-hq.workers.dev/api/v1/cloud/runner/callback',
       fetchImpl: okFetch,
@@ -7794,7 +7794,7 @@ async function runTestSuite() {
 
     // 6. Duplicate queue delivery does NOT duplicate workflow_dispatch
     const qDup = await processCloudProductionQueueMessage(d1Adapter, enq[0], {
-      githubToken: 'ghp_test_token',
+      githubToken: 'test-dispatch-token-placeholder',
       githubRepo: 'veloryngroup/veloryn-hq',
       fetchImpl: okFetch,
     });
@@ -7896,7 +7896,7 @@ async function runTestSuite() {
     // 13. Kill switch prevents dispatch
     const ksRes = await processCloudProductionQueueMessage(d1Adapter, enq[0], {
       killSwitchActive: true,
-      githubToken: 'ghp_test',
+      githubToken: 'test-dispatch-token-placeholder',
     });
     if (ksRes.processed || ksRes.action !== 'SKIPPED_KILL_SWITCH_ACTIVE') {
       throw new Error(`Expected kill switch skip, got ${JSON.stringify(ksRes)}`);
@@ -7905,7 +7905,7 @@ async function runTestSuite() {
     // 2 & 5. Invalid GitHub credential (HTTP 401) fails safely -> FAILED without advancing to WAITING_PROVIDER
     const badAuthFetch = async () => new Response('Bad credentials', { status: 401 });
     const failDispatch = await processCloudProductionQueueMessage(d1Adapter, enq[0], {
-      githubToken: 'ghp_invalid',
+      githubToken: 'invalid-dispatch-token-placeholder',
       githubRepo: 'veloryngroup/veloryn-hq',
       fetchImpl: badAuthFetch,
     });
