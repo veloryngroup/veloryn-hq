@@ -1872,6 +1872,20 @@ export default {
 		}
 
 		if (path === "/api/v1/mayurix/cinematic/budgets" && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(
+					JSON.stringify({
+						error: "FOUNDER_AUTHORITY_REQUIRED",
+						message: "Creating or modifying an approved production budget strictly requires an authenticated Founder application session.",
+					}),
+					{ status: 403, headers },
+				);
+			}
 			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
 			const body = (await request.json().catch(() => null)) as {
 				businessUnitId?: "MAYURIX" | "SKANDORA";
@@ -1887,7 +1901,7 @@ export default {
 				episodeId: String(body.episodeId),
 				approvedBudgetSen: body.approvedBudgetSen,
 				approvedProviders: Array.isArray(body.approvedProviders) ? body.approvedProviders : [],
-				actorId: auth.actorId || "founder",
+				actorId: auth.actorId,
 			});
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}
@@ -1952,6 +1966,20 @@ export default {
 
 		const cinEpRevMatch = /^\/api\/v1\/mayurix\/cinematic\/episodes\/([^/]+)\/revision$/.exec(path);
 		if (cinEpRevMatch && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(
+					JSON.stringify({
+						error: "FOUNDER_AUTHORITY_REQUIRED",
+						message: "Episode approval/revision decisions strictly require an authenticated Founder application session.",
+					}),
+					{ status: 403, headers },
+				);
+			}
 			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
 			const episodeId = decodeURIComponent(cinEpRevMatch[1] || "");
 			const body = (await request.json().catch(() => null)) as {
@@ -1971,7 +1999,7 @@ export default {
 				decision: body.decision,
 				targetShotIds: Array.isArray(body.targetShotIds) ? body.targetShotIds : [],
 				feedback: String(body.feedback),
-				actorId: auth.actorId || "founder",
+				actorId: auth.actorId,
 			});
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}

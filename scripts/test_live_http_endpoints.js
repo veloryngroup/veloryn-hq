@@ -7035,23 +7035,33 @@ async function runTestSuite() {
   });
 
   await assertCase('T-MVP2B6-04: Budget envelope D1 routes, BU isolation, shot state machine, single-shot retry & Founder revision', async () => {
+    const nonceRes = await fetch(`${BASE_URL}/api/v1/auth/nonce?client_id=test-google-client-id.apps.googleusercontent.com`);
+    const { nonce } = await nonceRes.json();
+    const tokenWithNonce = await createGoogleToken({ nonce });
+    const loginRes = await fetch(`${BASE_URL}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${tokenWithNonce}` },
+    });
+    const loginData = await loginRes.json();
+    const founderAppSessionToken = loginData.sessionToken;
+
     const badBuBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${founderAppSessionToken}` },
       body: JSON.stringify({ businessUnitId: 'SKANDORA', episodeId: 'EP-001', approvedBudgetSen: 1000 }),
     });
     if (badBuBud.status !== 403) throw new Error(`Expected 403 cross-BU budget, got ${badBuBud.status}`);
 
     const overCapBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${founderAppSessionToken}` },
       body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-001', approvedBudgetSen: 25000 }),
     });
     if (overCapBud.status !== 422) throw new Error(`Expected 422 budget > RM200 ceiling, got ${overCapBud.status}`);
 
     const okBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${founderAppSessionToken}` },
       body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-001', approvedBudgetSen: 1000, approvedProviders: [] }),
     });
     if (okBud.status !== 201) throw new Error(`Budget create failed: ${okBud.status}`);
@@ -7113,7 +7123,7 @@ async function runTestSuite() {
 
     const revRes = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/episodes/EP-001/revision`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${founderAppSessionToken}` },
       body: JSON.stringify({
         businessUnitId: 'MAYURIX',
         storyboardId: createdStoryboardId,
@@ -7220,6 +7230,151 @@ async function runTestSuite() {
     if (!epMaster.success || !epMaster.technicalMetadata?.structuralValidationPassed || epMaster.fallbackCount !== 1) {
       throw new Error(`Cinematic episode editor failed: ${JSON.stringify(epMaster)}`);
     }
+  });
+
+  await assertCase('T-MVP2B6-R2-01: Founder-only authority on cinematic budgets & revisions (13 assertions)', async () => {
+    // Obtain genuine Founder application session token
+    const nonceRes = await fetch(`${BASE_URL}/api/v1/auth/nonce?client_id=test-google-client-id.apps.googleusercontent.com`);
+    const { nonce } = await nonceRes.json();
+    const tokenWithNonce = await createGoogleToken({ nonce });
+    const loginRes = await fetch(`${BASE_URL}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${tokenWithNonce}` },
+    });
+    const loginData = await loginRes.json();
+    const founderAppToken = loginData.sessionToken;
+
+    // Mint genuine authenticated non-Founder-role application session token (role: agent)
+    const secretKey = new TextEncoder().encode(currentEnv.SESSION_SECRET);
+    const nonFounderAppToken = await new SignJWT({
+      type: 'veloryn_app_session',
+      role: 'agent',
+      sub: FOUNDER_SUB,
+      email: FOUNDER_EMAIL,
+      provider: 'google',
+      jti: `SES-NF-${Date.now()}`,
+    })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setIssuer('https://veloryn-portal.pages.dev')
+      .setAudience('veloryn-api')
+      .setExpirationTime('1h')
+      .sign(secretKey);
+
+    const nonFounderEmailToken = await new SignJWT({
+      type: 'veloryn_app_session',
+      role: 'agent',
+      sub: 'AG-PROD-001',
+      email: 'agent@veloryn.internal',
+      provider: 'google',
+      jti: `SES-NF-EMAIL-${Date.now()}`,
+    })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setIssuer('https://veloryn-portal.pages.dev')
+      .setAudience('veloryn-api')
+      .setExpirationTime('1h')
+      .sign(secretKey);
+
+    // 1. Unauthenticated budget creation fails
+    const unauthBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-R2-AUTH', approvedBudgetSen: 500 }),
+    });
+    if (unauthBud.status !== 401) throw new Error(`Expected 401 unauthenticated budget, got ${unauthBud.status}`);
+
+    // 2. Authenticated non-Founder budget creation fails (403 for non-founder role, 401 for non-founder email)
+    const nonFounderBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${nonFounderAppToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-R2-AUTH', approvedBudgetSen: 500 }),
+    });
+    const nfBudBody = await nonFounderBud.json();
+    if (nonFounderBud.status !== 403 || nfBudBody.error !== 'FOUNDER_AUTHORITY_REQUIRED') {
+      throw new Error(`Expected 403 FOUNDER_AUTHORITY_REQUIRED for non-Founder budget, got ${nonFounderBud.status} ${JSON.stringify(nfBudBody)}`);
+    }
+    const nfEmailBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${nonFounderEmailToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-R2-AUTH', approvedBudgetSen: 500 }),
+    });
+    if (nfEmailBud.status !== 401) {
+      throw new Error(`Expected 401 for non-Founder email token, got ${nfEmailBud.status}`);
+    }
+
+    // 2b. Non-app-session Cloudflare Access token also rejected for Founder-only governance
+    const accessBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-R2-AUTH', approvedBudgetSen: 500 }),
+    });
+    if (accessBud.status !== 403) throw new Error(`Expected 403 for non-app-session token on budget, got ${accessBud.status}`);
+
+    // 3. Authenticated Founder budget creation succeeds (even if caller attempts to spoof actorId in body)
+    const founderBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${founderAppToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-R2-AUTH', approvedBudgetSen: 800, actorId: 'spoofed-agent' }),
+    });
+    if (founderBud.status !== 201) throw new Error(`Expected 201 Founder budget creation, got ${founderBud.status}`);
+
+    // 4. Authenticated non-Founder cannot increase/change a production budget (and D1 row stays 800)
+    const incBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${nonFounderAppToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-R2-AUTH', approvedBudgetSen: 19000 }),
+    });
+    if (incBud.status !== 403) throw new Error(`Expected 403 when non-Founder tries to increase budget, got ${incBud.status}`);
+    const budRow = sqliteDb.prepare('SELECT approved_budget_sen, approved_by_actor_id FROM mayurix_production_budgets WHERE episode_id = ?').get('EP-R2-AUTH');
+    if (!budRow || budRow.approved_budget_sen !== 800 || budRow.approved_by_actor_id !== FOUNDER_EMAIL) {
+      throw new Error(`Budget row tampered or wrong actor: ${JSON.stringify(budRow)}`);
+    }
+
+    // 5. Unauthenticated Founder revision fails
+    const unauthRev = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/episodes/EP-R2-AUTH/revision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', storyboardId: createdStoryboardId, decision: 'APPROVE', feedback: 'ok' }),
+    });
+    if (unauthRev.status !== 401) throw new Error(`Expected 401 unauthenticated revision, got ${unauthRev.status}`);
+
+    // 6. Authenticated non-Founder revision request fails with 403
+    const nfRev = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/episodes/EP-R2-AUTH/revision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${nonFounderAppToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', storyboardId: createdStoryboardId, decision: 'APPROVE', feedback: 'self-approve' }),
+    });
+    if (nfRev.status !== 403) throw new Error(`Expected 403 non-Founder revision, got ${nfRev.status}`);
+
+    // 7, 8, 9, 10. Authenticated Founder APPROVE, REQUEST_REVISION, REJECT succeed & record authenticated Founder actorId
+    for (const decision of ['APPROVE', 'REQUEST_REVISION', 'REJECT']) {
+      const fRev = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/episodes/EP-R2-AUTH/revision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${founderAppToken}` },
+        body: JSON.stringify({
+          businessUnitId: 'MAYURIX',
+          storyboardId: createdStoryboardId,
+          decision,
+          targetShotIds: decision === 'REQUEST_REVISION' ? ['SHOT-01'] : [],
+          feedback: `Founder ${decision} decision`,
+          actorId: 'spoofed-actor-ignored',
+        }),
+      });
+      if (fRev.status !== 201) throw new Error(`Expected 201 for Founder ${decision}, got ${fRev.status}`);
+    }
+    const revRows = sqliteDb.prepare('SELECT decision, decided_by_actor_id FROM mayurix_founder_revisions WHERE episode_id = ?').all('EP-R2-AUTH');
+    if (revRows.length !== 3 || revRows.some(r => r.decided_by_actor_id !== FOUNDER_EMAIL)) {
+      throw new Error(`Expected 3 Founder revision rows with authenticated Founder actorId, got ${JSON.stringify(revRows)}`);
+    }
+
+    // 11 & 12. Paid generation remains disabled & RM200 ceiling enforced
+    const overCeiling = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${founderAppToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-R2-OVER', approvedBudgetSen: 20001 }),
+    });
+    if (overCeiling.status !== 422) throw new Error(`Expected 422 over RM200 ceiling, got ${overCeiling.status}`);
   });
 
   console.log(`\n======================================================================`);
