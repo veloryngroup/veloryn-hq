@@ -28,6 +28,16 @@ export type ImageGenerationState =
 	| 'retryable'
 	| 'accepted';
 
+export interface ReferenceConditioningInput {
+	referenceId: string;
+	role: 'character' | 'object' | 'environment';
+	mimeType: 'image/png' | 'image/jpeg';
+	bytes: Uint8Array;
+	sha256Digest: string;
+	width?: number;
+	height?: number;
+}
+
 export interface MediaImageGenerationRequest {
 	businessUnitId: 'MAYURIX' | 'SKANDORA';
 	contentId: string;
@@ -41,9 +51,17 @@ export interface MediaImageGenerationRequest {
 	styleProfile: string;
 	isProductRepresentation?: boolean;
 	referenceAssets?: string[];
+	referenceImages?: ReferenceConditioningInput[];
 	provenanceContext?: Record<string, string>;
 	isPaidProvider?: boolean;
 	externalPaidApisEnabled?: boolean;
+}
+
+export interface ReferenceConditioningProvenance {
+	referenceId: string;
+	role: 'character' | 'object' | 'environment';
+	sha256Digest: string;
+	inputField: string;
 }
 
 export interface ImageGenerationProvenance {
@@ -62,6 +80,7 @@ export interface ImageGenerationProvenance {
 	estimatedNeurons: number;
 	observedNeurons?: number;
 	attemptNumber: number;
+	referenceConditioning?: ReferenceConditioningProvenance[];
 }
 
 export interface MediaImageGenerationResult {
@@ -273,6 +292,21 @@ export class CloudflareWorkersAiImageProvider implements MediaGenerationProvider
 			? `${req.prompt}. Avoid: ${req.negativePrompt}`
 			: req.prompt;
 
+		const appendReferenceImages = (form: FormData) => {
+			if (!req.referenceImages?.length) return;
+			const refs = req.referenceImages.slice(0, 4);
+			for (let i = 0; i < refs.length; i++) {
+				const ref = refs[i];
+				if (!ref) continue;
+				if ((ref.width && ref.width >= 512) || (ref.height && ref.height >= 512)) {
+					throw new Error(`REFERENCE_IMAGE_EXCEEDS_512_LIMIT: ${ref.referenceId} (${ref.width}x${ref.height})`);
+				}
+				const ext = ref.mimeType === 'image/png' ? 'png' : 'jpg';
+				const blob = new Blob([new Uint8Array(ref.bytes)], { type: ref.mimeType });
+				form.append(`input_image_${i}`, blob, `${ref.referenceId}.${ext}`);
+			}
+		};
+
 		if (this.aiRunner) {
 			let raw: unknown;
 			if (isMultipartModel) {
@@ -281,6 +315,7 @@ export class CloudflareWorkersAiImageProvider implements MediaGenerationProvider
 				form.append('width', String(req.width));
 				form.append('height', String(req.height));
 				if (typeof req.seed === 'number') form.append('seed', String(req.seed));
+				appendReferenceImages(form);
 				const formRes = new Response(form);
 				raw = await this.aiRunner.run(this.model, {
 					multipart: {
@@ -318,6 +353,7 @@ export class CloudflareWorkersAiImageProvider implements MediaGenerationProvider
 			form.append('width', String(req.width));
 			form.append('height', String(req.height));
 			if (typeof req.seed === 'number') form.append('seed', String(req.seed));
+			appendReferenceImages(form);
 			response = await this.fetchImpl(endpoint, {
 				method: 'POST',
 				headers: { Authorization: `Bearer ${this.apiToken}` },
@@ -447,11 +483,30 @@ export class CloudflareWorkersAiImageProvider implements MediaGenerationProvider
 								: 'WorkersAI-ZeroDataRetention-VerifyModelTerms',
 						estimatedNeurons: estNeurons,
 						attemptNumber: attempt,
+						referenceConditioning: request.referenceImages?.slice(0, 4).map((ref, idx) => ({
+							referenceId: ref.referenceId,
+							role: ref.role,
+							sha256Digest: ref.sha256Digest,
+							inputField: `input_image_${idx}`,
+						})),
 					},
 				};
 			} catch (err) {
 				this.budgetGuard.recordFailure();
 				lastError = err instanceof Error ? err.message : 'PROVIDER_INVOCATION_FAILED';
+				if (lastError.startsWith('REFERENCE_IMAGE_EXCEEDS_512_LIMIT')) {
+					return {
+						success: false,
+						state: 'rejected',
+						provider: this.providerId,
+						model: this.model,
+						width: request.width,
+						height: request.height,
+						generationTimestampUtc: now,
+						errorCode: 'REFERENCE_IMAGE_EXCEEDS_512_LIMIT',
+						errorMessage: lastError,
+					};
+				}
 			}
 		}
 

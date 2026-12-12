@@ -125,14 +125,20 @@ import {
 } from "./render_jobs.js";
 import {
 	applyStoryboardActionInD1,
+	type CanonicalReferenceAsset,
 	createAndSaveStoryboardInD1,
 	type DirectorShot,
 	type MayurixCharacterBible,
+	type MayurixObjectBible,
 	type MayurixStoryBible,
 	type MayurixWorldBible,
+	registerReferenceAssetInD1,
 	saveCharacterBibleInD1,
+	saveObjectBibleInD1,
 	saveStoryBibleInD1,
+	saveVisualQaReviewInD1,
 	saveWorldBibleInD1,
+	type ShotVisualInspection,
 } from "./mayurix_studio.js";
 
 const finance = new FinanceManager();
@@ -1783,6 +1789,42 @@ export default {
 			const body = (await request.json().catch(() => null)) as MayurixWorldBible | null;
 			if (!body) return new Response(JSON.stringify({ error: "INVALID_JSON" }), { status: 400, headers });
 			const res = await saveWorldBibleInD1(env.DB as D1Database, body, auth.actorId || "founder");
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/mayurix/objects" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as MayurixObjectBible | null;
+			if (!body) return new Response(JSON.stringify({ error: "INVALID_JSON" }), { status: 400, headers });
+			const res = await saveObjectBibleInD1(env.DB as D1Database, body, auth.actorId || "founder");
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/mayurix/references" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as CanonicalReferenceAsset | null;
+			if (!body) return new Response(JSON.stringify({ error: "INVALID_JSON" }), { status: 400, headers });
+			const res = await registerReferenceAssetInD1(env.DB as D1Database, body, auth.actorId || "founder");
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		const sbVisualQaMatch = /^\/api\/v1\/mayurix\/storyboards\/([^/]+)\/visual-qa$/.exec(path);
+		if (sbVisualQaMatch && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const storyboardId = decodeURIComponent(sbVisualQaMatch[1] || "");
+			const body = (await request.json().catch(() => null)) as {
+				shotInspections?: ShotVisualInspection[];
+				requireReferenceConditioningForCharactersAndObjects?: boolean;
+			} | null;
+			if (!body || !Array.isArray(body.shotInspections)) {
+				return new Response(JSON.stringify({ error: "MISSING_SHOT_INSPECTIONS" }), { status: 400, headers });
+			}
+			const res = await saveVisualQaReviewInD1(env.DB as D1Database, {
+				storyboardId,
+				shotInspections: body.shotInspections,
+				requireReferenceConditioningForCharactersAndObjects: Boolean(body.requireReferenceConditioningForCharactersAndObjects),
+				actorId: auth.actorId || "founder",
+			});
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}
 

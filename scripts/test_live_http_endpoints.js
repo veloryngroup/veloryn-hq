@@ -39,9 +39,13 @@ import {
 } from '../dist/apps/api/src/shot_planner.js';
 import {
   validateStoryBible,
+  buildCanonicalCharacterReferencePrompt,
+  buildCanonicalObjectReferencePrompt,
   buildShotKeyframePrompt,
   directStoryboardFromBibles,
   evaluateMayurixCreativeQuality,
+  evaluateStoryboardStructureQA,
+  evaluateGeneratedVisualQA,
   DisabledPaidVideoProviderGuard,
 } from '../dist/apps/api/src/mayurix_studio.js';
 import {
@@ -6615,6 +6619,234 @@ async function runTestSuite() {
       built.keyframePrompt.toLowerCase().includes('malacca')
     ) {
       throw new Error(`Unexpected prompt content: ${built.keyframePrompt}`);
+    }
+  });
+
+  // ======================================================================
+  // STAGE MVP-2B.5 R2: CONTINUITY, REFERENCE CONDITIONING & VISUAL QA TESTS
+  // ======================================================================
+  const sciFiObject = {
+    objectId: 'OBJ-CHRONO-BEACON-01',
+    businessUnitId: 'MAYURIX',
+    storyId: 'STORY-SCIFI-SIGNAL-ZERO',
+    canonicalName: 'Chrono-Beacon Relay Core',
+    category: 'device',
+    visualAppearance: 'octagonal brushed-titanium optical relay cylinder with glowing cyan crystal core',
+    materialsAndColors: 'brushed dark titanium, copper locking rings, intense cyan optical core',
+    scaleAndProportions: 'compact handheld cylinder 25cm tall',
+    distinguishingDetails: 'three copper stabilization fins and pulsing cyan waveform rings',
+    lightingOrEmissiveBehavior: 'emits bright cyan rim light',
+    visualReferenceAssets: ['REF-OBJ-CHRONO-BEACON-01'],
+    continuityConstraints: ['Keep octagonal titanium frame and cyan core consistent'],
+    locked: true,
+  };
+
+  await assertCase('T-MVP2B5-R2-01: Canonical Character + Object Reference prompts, persistence & BU isolation', async () => {
+    const cPrompt = buildCanonicalCharacterReferencePrompt(sciFiChar, sciFiWorld);
+    const oPrompt = buildCanonicalObjectReferencePrompt(sciFiObject, sciFiWorld);
+    if (!cPrompt.prompt.includes('Commander Lyra Vance') || !oPrompt.prompt.includes('Chrono-Beacon Relay Core')) {
+      throw new Error('Canonical reference prompts missing expected subject names');
+    }
+
+    const objRes = await fetch(`${BASE_URL}/api/v1/mayurix/objects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify(sciFiObject),
+    });
+    if (objRes.status !== 201) throw new Error(`Object bible save failed: ${objRes.status}`);
+
+    const badObjRes = await fetch(`${BASE_URL}/api/v1/mayurix/objects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ ...sciFiObject, objectId: 'OBJ-BAD', businessUnitId: 'SKANDORA' }),
+    });
+    if (badObjRes.status !== 403) throw new Error(`Expected 403 for cross-BU object bible, got ${badObjRes.status}`);
+
+    const refRes = await fetch(`${BASE_URL}/api/v1/mayurix/references`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        referenceId: 'REF-OBJ-CHRONO-BEACON-01',
+        businessUnitId: 'MAYURIX',
+        entityType: 'object',
+        entityId: 'OBJ-CHRONO-BEACON-01',
+        storyId: 'STORY-SCIFI-SIGNAL-ZERO',
+        role: 'canonical_hero_prop',
+        provider: 'cloudflare_workers_ai',
+        model: CLOUDFLARE_IMAGE_MODELS.FLUX_2_KLEIN_4B,
+        prompt: oPrompt.prompt,
+        seed: 4202,
+        sha256Digest: 'a'.repeat(64),
+        mimeType: 'image/jpeg',
+        width: 384,
+        height: 510,
+        storagePath: 'references/ref_obj_beacon_384x510.jpg',
+        provenance: { model: CLOUDFLARE_IMAGE_MODELS.FLUX_2_KLEIN_4B },
+        status: 'active',
+        createdAtUtc: new Date().toISOString(),
+      }),
+    });
+    if (refRes.status !== 201) throw new Error(`Reference asset registration failed: ${refRes.status}`);
+
+    const incompleteRef = await fetch(`${BASE_URL}/api/v1/mayurix/references`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        referenceId: 'REF-BAD-PROV',
+        businessUnitId: 'MAYURIX',
+        entityType: 'character',
+        entityId: 'CHAR-LYRA-01',
+        role: 'portrait',
+        provider: 'cloudflare_workers_ai',
+        model: '',
+        prompt: '',
+        sha256Digest: '',
+        mimeType: 'image/jpeg',
+        width: 384,
+        height: 510,
+        storagePath: 'none',
+        provenance: {},
+        status: 'active',
+        createdAtUtc: new Date().toISOString(),
+      }),
+    });
+    if (incompleteRef.status !== 422) throw new Error(`Expected 422 for incomplete reference provenance, got ${incompleteRef.status}`);
+  });
+
+  await assertCase('T-MVP2B5-R2-02: Provider reference conditioning (input_image_0/1), provenance & 512px guard', async () => {
+    const fakeJpg = new Uint8Array(256);
+    fakeJpg.set([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    let capturedForm = null;
+    const mockFetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(fakeJpg, { status: 200, headers: { 'Content-Type': 'image/jpeg' } });
+    };
+    const guard = new AiMediaBudgetGuard(8000);
+    const prov = new CloudflareWorkersAiImageProvider({
+      model: CLOUDFLARE_IMAGE_MODELS.FLUX_2_KLEIN_4B,
+      budgetGuard: guard,
+      accountId: 'test-acct',
+      apiToken: 'test-token',
+      fetchImpl: mockFetch,
+    });
+
+    const okRes = await prov.generateImage({
+      businessUnitId: 'MAYURIX',
+      contentId: 'STORY-SCIFI-SIGNAL-ZERO',
+      sceneId: 'SC-01',
+      prompt: 'Commander Lyra holding Chrono-Beacon',
+      width: 768,
+      height: 1344,
+      styleProfile: 'mayurix_cinematic_scifi',
+      referenceImages: [
+        { referenceId: 'REF-CHAR-LYRA-01', role: 'character', mimeType: 'image/jpeg', bytes: fakeJpg, sha256Digest: 'b'.repeat(64), width: 384, height: 510 },
+        { referenceId: 'REF-OBJ-CHRONO-BEACON-01', role: 'object', mimeType: 'image/jpeg', bytes: fakeJpg, sha256Digest: 'c'.repeat(64), width: 384, height: 510 },
+      ],
+    });
+    if (!okRes.success) {
+      throw new Error(`okRes failed: ${okRes.errorCode} ${okRes.errorMessage}`);
+    }
+    if (!capturedForm?.get('input_image_0') || !capturedForm?.get('input_image_1')) {
+      throw new Error('Expected multipart input_image_0 and input_image_1 to be attached');
+    }
+    if (okRes.provenance?.referenceConditioning?.length !== 2 || okRes.provenance.referenceConditioning[0].inputField !== 'input_image_0') {
+      throw new Error(`Missing referenceConditioning provenance: ${JSON.stringify(okRes.provenance)}`);
+    }
+
+    const oversizedRes = await prov.generateImage({
+      businessUnitId: 'MAYURIX',
+      contentId: 'STORY-SCIFI-SIGNAL-ZERO',
+      sceneId: 'SC-02',
+      prompt: 'Oversized ref test',
+      width: 768,
+      height: 1344,
+      styleProfile: 'mayurix_cinematic_scifi',
+      referenceImages: [
+        { referenceId: 'REF-OVERSIZED', role: 'character', mimeType: 'image/jpeg', bytes: fakeJpg, sha256Digest: 'd'.repeat(64), width: 768, height: 1344 },
+      ],
+    });
+    if (oversizedRes.success || oversizedRes.errorCode !== 'REFERENCE_IMAGE_EXCEEDS_512_LIMIT') {
+      throw new Error(`Expected REFERENCE_IMAGE_EXCEEDS_512_LIMIT, got ${JSON.stringify(oversizedRes)}`);
+    }
+  });
+
+  await assertCase('T-MVP2B5-R2-03: Structural QA vs Generated Visual QA separation & truthful NOT_YET_REVIEWED state', async () => {
+    const storyWithObj = {
+      ...sciFiStory,
+      storyBeats: sciFiStory.storyBeats.map((b, i) => (i === 0 ? { ...b, objectIds: ['OBJ-CHRONO-BEACON-01'] } : b)),
+    };
+    const sb = directStoryboardFromBibles({
+      storyboardId: 'SB-QA-SPLIT',
+      storyBible: storyWithObj,
+      characters: [sciFiChar],
+      objects: [sciFiObject],
+      worlds: [sciFiWorld],
+    });
+    if (!sb.shots[0].referenceAssetIds.includes('REF-OBJ-CHRONO-BEACON-01')) {
+      throw new Error(`Expected recurring object reference ID in shot 0: ${JSON.stringify(sb.shots[0].referenceAssetIds)}`);
+    }
+
+    const structQa = evaluateStoryboardStructureQA({
+      storyBible: storyWithObj,
+      storyboard: sb,
+      characters: [sciFiChar],
+      worlds: [sciFiWorld],
+    });
+    if (structQa.verdict !== 'PASS' || structQa.qaScope !== 'STRUCTURAL_ONLY' || structQa.visualReviewState !== 'NOT_YET_REVIEWED') {
+      throw new Error(`Structural QA must report NOT_YET_REVIEWED visually: ${JSON.stringify(structQa)}`);
+    }
+
+    const uninspectedVisualQa = evaluateGeneratedVisualQA({
+      structuralQa: structQa,
+      storyboard: sb,
+      shotInspections: [],
+    });
+    if (uninspectedVisualQa.visualReviewState !== 'NOT_YET_REVIEWED') {
+      throw new Error(`Expected NOT_YET_REVIEWED before keyframes exist, got ${JSON.stringify(uninspectedVisualQa)}`);
+    }
+
+    const visualShots = sb.shots.filter(s => s.assetType !== 'procedural_card');
+    const passingInspections = visualShots.map((s, idx) => ({
+      shotId: s.shotId,
+      generatedKeyframeSha256: `${idx}`.repeat(64),
+      referenceIdsUsed: s.characterIds.length > 0 || (s.objectIds?.length || 0) > 0 ? ['REF-CHAR-LYRA-01'] : [],
+      characterConsistencyPassed: true,
+      objectConsistencyPassed: true,
+      environmentConsistencyPassed: true,
+      noUnwantedTextOrArtifacts: true,
+    }));
+    const passedVisualQa = evaluateGeneratedVisualQA({
+      structuralQa: structQa,
+      storyboard: sb,
+      shotInspections: passingInspections,
+      requireReferenceConditioningForCharactersAndObjects: true,
+    });
+    if (passedVisualQa.visualReviewState !== 'VISUAL_QA_PASSED' || !passedVisualQa.requiresFounderApproval) {
+      throw new Error(`Expected VISUAL_QA_PASSED, got ${JSON.stringify(passedVisualQa)}`);
+    }
+
+    const dupInspections = passingInspections.map(ins => ({ ...ins, generatedKeyframeSha256: '0'.repeat(64) }));
+    const rejectedVisualQa = evaluateGeneratedVisualQA({
+      structuralQa: structQa,
+      storyboard: sb,
+      shotInspections: dupInspections,
+    });
+    if (rejectedVisualQa.visualReviewState !== 'VISUAL_QA_REJECTED') {
+      throw new Error(`Expected VISUAL_QA_REJECTED on duplicate keyframe hashes, got ${JSON.stringify(rejectedVisualQa)}`);
+    }
+  });
+
+  await assertCase('T-MVP2B5-R2-04: Visual QA endpoint persists review separately from structural storyboard creation', async () => {
+    const vqaRes = await fetch(`${BASE_URL}/api/v1/mayurix/storyboards/${createdStoryboardId}/visual-qa`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        shotInspections: [],
+      }),
+    });
+    const vqaBody = await vqaRes.json();
+    if (vqaRes.status !== 201 || vqaBody.visualQa?.visualReviewState !== 'NOT_YET_REVIEWED') {
+      throw new Error(`Expected 201 + NOT_YET_REVIEWED from visual-qa endpoint, got ${vqaRes.status} ${JSON.stringify(vqaBody)}`);
     }
   });
 

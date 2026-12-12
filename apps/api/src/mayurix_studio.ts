@@ -31,6 +31,7 @@ export interface StoryBeatSpec {
 	speakerCharacterId?: string;
 	environmentId: string;
 	characterIds: string[];
+	objectIds?: string[];
 	importantObjects?: string[];
 	action: string;
 	emotionalObjective: string;
@@ -146,6 +147,7 @@ export interface DirectorShot {
 	orderIndex: number;
 	narrativePurpose: NarrativePurpose;
 	characterIds: string[];
+	objectIds?: string[];
 	environmentId: string;
 	action: string;
 	emotionalObjective: string;
@@ -179,13 +181,80 @@ export interface DirectorShot {
 	generatedKeyframePath?: string;
 }
 
+export interface MayurixObjectBible {
+	objectId: string;
+	businessUnitId: 'MAYURIX';
+	storyId?: string;
+	canonicalName: string;
+	category: 'prop' | 'artifact' | 'device' | 'vehicle' | 'symbol' | 'costume_item';
+	visualAppearance: string;
+	materialsAndColors: string;
+	scaleAndProportions: string;
+	distinguishingDetails: string;
+	lightingOrEmissiveBehavior?: string;
+	visualReferenceAssets: string[];
+	continuityConstraints: string[];
+	locked: boolean;
+}
+
+export interface CanonicalReferenceAsset {
+	referenceId: string;
+	businessUnitId: 'MAYURIX';
+	entityType: 'character' | 'object' | 'environment';
+	entityId: string;
+	storyId?: string;
+	role: string;
+	provider: string;
+	model: string;
+	prompt: string;
+	seed?: number;
+	sha256Digest: string;
+	mimeType: 'image/png' | 'image/jpeg';
+	width: number;
+	height: number;
+	storagePath: string;
+	provenance: Record<string, unknown>;
+	status: 'active' | 'superseded' | 'rejected';
+	createdAtUtc: string;
+}
+
 export type CreativeQaVerdict = 'PASS' | 'REVISE_SHOTS' | 'REVISE_STORY' | 'REJECT';
+
+export type VisualReviewState =
+	| 'NOT_YET_REVIEWED'
+	| 'VISUAL_QA_PASSED'
+	| 'VISUAL_QA_REVISION_REQUIRED'
+	| 'VISUAL_QA_REJECTED';
 
 export interface CreativeQaEvaluation {
 	verdict: CreativeQaVerdict;
+	qaScope?: 'STRUCTURAL_ONLY';
+	visualReviewState?: VisualReviewState;
 	overallScore: number;
 	dimensions: Record<string, number>;
 	reasons: string[];
+	requiresFounderApproval: true;
+	evaluatedAtUtc: string;
+}
+
+export interface ShotVisualInspection {
+	shotId: string;
+	generatedKeyframeSha256?: string;
+	referenceIdsUsed: string[];
+	characterConsistencyPassed: boolean;
+	objectConsistencyPassed: boolean;
+	environmentConsistencyPassed: boolean;
+	noUnwantedTextOrArtifacts: boolean;
+	notes?: string;
+}
+
+export interface GeneratedVisualQaEvaluation {
+	structuralVerdict: CreativeQaVerdict;
+	visualReviewState: VisualReviewState;
+	inspectedShotCount: number;
+	totalShotCount: number;
+	referenceConditionedShotCount: number;
+	defects: string[];
 	requiresFounderApproval: true;
 	evaluatedAtUtc: string;
 }
@@ -271,10 +340,49 @@ export function validateStoryBible(story: MayurixStoryBible): { valid: boolean; 
 	return { valid: defects.length === 0, defects };
 }
 
+export function buildCanonicalCharacterReferencePrompt(
+	character: MayurixCharacterBible,
+	world?: MayurixWorldBible
+): { prompt: string; negativePrompt: string } {
+	const worldHint = world ? `, ${world.lighting} lighting` : '';
+	const prompt = [
+		`Canonical character reference portrait of ${character.canonicalName}`,
+		`${character.ageRange}, ${character.genderPresentation}, ${character.physicalCharacteristics}`,
+		`${character.facialCharacteristics}, ${character.hair}`,
+		`wearing ${character.wardrobe}`,
+		character.accessories ? `with ${character.accessories}` : '',
+		character.distinguishingFeatures ? character.distinguishingFeatures : '',
+		`clean upper-body studio framing against neutral dark backdrop${worldHint}`,
+		'consistent facial structure, sharp focus, no text, no watermark, no collage, no split screen',
+	]
+		.filter(Boolean)
+		.join(', ');
+	return { prompt, negativePrompt: MAYURIX_NEGATIVE_PROMPT };
+}
+
+export function buildCanonicalObjectReferencePrompt(
+	obj: MayurixObjectBible,
+	world?: MayurixWorldBible
+): { prompt: string; negativePrompt: string } {
+	const worldHint = world ? `, subtle ${world.visualPalette} ambient rim light` : '';
+	const prompt = [
+		`Canonical hero prop reference study of ${obj.canonicalName}`,
+		`${obj.visualAppearance}, ${obj.materialsAndColors}, ${obj.scaleAndProportions}`,
+		obj.distinguishingDetails,
+		obj.lightingOrEmissiveBehavior || '',
+		`isolated centered studio product/prop study against clean neutral dark backdrop${worldHint}`,
+		'sharp detail, no hands, no text, no watermark, no collage',
+	]
+		.filter(Boolean)
+		.join(', ');
+	return { prompt, negativePrompt: MAYURIX_NEGATIVE_PROMPT };
+}
+
 export function buildShotKeyframePrompt(params: {
 	storyBible: MayurixStoryBible;
 	beat: StoryBeatSpec;
 	characters: MayurixCharacterBible[];
+	objects?: MayurixObjectBible[];
 	world: MayurixWorldBible | undefined;
 	previousShot: DirectorShot | null;
 	shotSize: string;
@@ -285,9 +393,16 @@ export function buildShotKeyframePrompt(params: {
 	const charSpecs = params.characters.map((c) =>
 		`${c.canonicalName} (${c.ageRange}, ${c.physicalCharacteristics}, ${c.facialCharacteristics}, ${c.hair}, wearing ${c.wardrobe}${c.distinguishingFeatures ? `, ${c.distinguishingFeatures}` : ''})`
 	);
-	const referenceAssetIds = params.characters.flatMap((c) => c.visualReferenceAssets || []);
+	const objSpecs = (params.objects || []).map(
+		(o) => `${o.canonicalName} (${o.visualAppearance}, ${o.materialsAndColors}, ${o.distinguishingDetails})`
+	);
+	const referenceAssetIds = [
+		...params.characters.flatMap((c) => c.visualReferenceAssets || []),
+		...(params.objects || []).flatMap((o) => o.visualReferenceAssets || []),
+	];
 	const continuityReqs: string[] = [
 		...params.characters.flatMap((c) => c.continuityConstraints || []),
+		...(params.objects || []).flatMap((o) => o.continuityConstraints || []),
 		...(params.world?.continuityRules || []),
 		...(params.previousShot ? [`Maintain visual continuity from ${params.previousShot.shotId}`] : []),
 	];
@@ -297,9 +412,11 @@ export function buildShotKeyframePrompt(params: {
 		: `${params.storyBible.worldSetting}, ${params.storyBible.era}`;
 
 	const objectsClause =
-		params.beat.importantObjects && params.beat.importantObjects.length > 0
-			? `key props: ${params.beat.importantObjects.join(', ')}`
-			: '';
+		objSpecs.length > 0
+			? `featured recurring props: ${objSpecs.join('; ')}`
+			: params.beat.importantObjects && params.beat.importantObjects.length > 0
+				? `key props: ${params.beat.importantObjects.join(', ')}`
+				: '';
 
 	const promptParts = [
 		charSpecs.length > 0 ? charSpecs.join(' and ') : '',
@@ -328,6 +445,7 @@ export function directStoryboardFromBibles(params: {
 	storyboardId: string;
 	storyBible: MayurixStoryBible;
 	characters: MayurixCharacterBible[];
+	objects?: MayurixObjectBible[];
 	worlds: MayurixWorldBible[];
 }): MayurixStoryboard {
 	const check = validateStoryBible(params.storyBible);
@@ -336,6 +454,7 @@ export function directStoryboardFromBibles(params: {
 	}
 
 	const charMap = new Map(params.characters.map((c) => [c.characterId, c]));
+	const objMap = new Map((params.objects || []).map((o) => [o.objectId, o]));
 	const worldMap = new Map(params.worlds.map((w) => [w.environmentId, w]));
 	const motions: Array<'zoom-in' | 'zoom-out' | 'pan-left' | 'pan-right'> = [
 		'zoom-in',
@@ -361,6 +480,9 @@ export function directStoryboardFromBibles(params: {
 		const activeChars = (beat.characterIds || [])
 			.map((id) => charMap.get(id))
 			.filter((c): c is MayurixCharacterBible => Boolean(c));
+		const activeObjs = (beat.objectIds || [])
+			.map((id) => objMap.get(id))
+			.filter((o): o is MayurixObjectBible => Boolean(o));
 		const world = worldMap.get(beat.environmentId);
 
 		const isCta = beat.narrativePurpose === 'cta';
@@ -374,6 +496,7 @@ export function directStoryboardFromBibles(params: {
 			storyBible: params.storyBible,
 			beat,
 			characters: activeChars,
+			objects: activeObjs,
 			world,
 			previousShot: prevShot,
 			shotSize,
@@ -388,6 +511,7 @@ export function directStoryboardFromBibles(params: {
 			orderIndex: i + 1,
 			narrativePurpose: beat.narrativePurpose,
 			characterIds: activeChars.map((c) => c.characterId),
+			objectIds: activeObjs.map((o) => o.objectId),
 			environmentId: beat.environmentId,
 			action: beat.action,
 			emotionalObjective: beat.emotionalObjective,
@@ -505,9 +629,81 @@ export function evaluateMayurixCreativeQuality(params: {
 
 	return {
 		verdict,
+		qaScope: 'STRUCTURAL_ONLY',
+		visualReviewState: 'NOT_YET_REVIEWED',
 		overallScore: Math.round(avg * 10) / 10,
 		dimensions,
 		reasons,
+		requiresFounderApproval: true,
+		evaluatedAtUtc: new Date().toISOString(),
+	};
+}
+
+/**
+ * Explicit structural QA entrypoint (distinct from generated visual QA).
+ */
+export const evaluateStoryboardStructureQA = evaluateMayurixCreativeQuality;
+
+/**
+ * Generated Visual QA: evaluates actual generated keyframe assets and visual inspection outcomes.
+ * Never returns VISUAL_QA_PASSED if keyframes have not been generated and inspected.
+ */
+export function evaluateGeneratedVisualQA(params: {
+	structuralQa: CreativeQaEvaluation;
+	storyboard: MayurixStoryboard;
+	shotInspections: ShotVisualInspection[];
+	requireReferenceConditioningForCharactersAndObjects?: boolean;
+}): GeneratedVisualQaEvaluation {
+	const shots = params.storyboard.shots || [];
+	const visualShots = shots.filter((s) => s.assetType !== 'procedural_card');
+	const inspMap = new Map(params.shotInspections.map((ins) => [ins.shotId, ins]));
+	const defects: string[] = [];
+	let inspectedShotCount = 0;
+	let referenceConditionedShotCount = 0;
+	const seenHashes = new Set<string>();
+
+	for (const shot of visualShots) {
+		const insp = inspMap.get(shot.shotId);
+		const sha = insp?.generatedKeyframeSha256 || shot.generatedKeyframeSha256;
+		if (!sha || !insp) {
+			defects.push(`NOT_YET_REVIEWED: ${shot.shotId} lacks generated keyframe or visual inspection.`);
+			continue;
+		}
+		inspectedShotCount++;
+		if (seenHashes.has(sha)) {
+			defects.push(`DUPLICATE_GENERATED_KEYFRAME: ${shot.shotId} shares SHA-256 ${sha}.`);
+		}
+		seenHashes.add(sha);
+
+		if (insp.referenceIdsUsed.length > 0) {
+			referenceConditionedShotCount++;
+		}
+		const needsRef = (shot.characterIds?.length || 0) > 0 || (shot.objectIds?.length || 0) > 0;
+		if (params.requireReferenceConditioningForCharactersAndObjects && needsRef && insp.referenceIdsUsed.length === 0) {
+			defects.push(`UNCONDITIONED_CONTINUITY_SHOT: ${shot.shotId} has characters/objects without reference conditioning.`);
+		}
+		if (!insp.characterConsistencyPassed) defects.push(`CHARACTER_DRIFT: ${shot.shotId}`);
+		if (!insp.objectConsistencyPassed) defects.push(`OBJECT_DRIFT: ${shot.shotId}`);
+		if (!insp.environmentConsistencyPassed) defects.push(`ENVIRONMENT_DRIFT: ${shot.shotId}`);
+		if (!insp.noUnwantedTextOrArtifacts) defects.push(`ARTIFACT_OR_TEXT_DETECTED: ${shot.shotId}`);
+	}
+
+	let visualReviewState: VisualReviewState = 'VISUAL_QA_PASSED';
+	if (inspectedShotCount < visualShots.length || visualShots.length === 0) {
+		visualReviewState = 'NOT_YET_REVIEWED';
+	} else if (defects.some((d) => d.startsWith('DUPLICATE_GENERATED_KEYFRAME') || d.startsWith('ARTIFACT_OR_TEXT_DETECTED'))) {
+		visualReviewState = 'VISUAL_QA_REJECTED';
+	} else if (defects.length > 0) {
+		visualReviewState = 'VISUAL_QA_REVISION_REQUIRED';
+	}
+
+	return {
+		structuralVerdict: params.structuralQa.verdict,
+		visualReviewState,
+		inspectedShotCount,
+		totalShotCount: visualShots.length,
+		referenceConditionedShotCount,
+		defects,
 		requiresFounderApproval: true,
 		evaluatedAtUtc: new Date().toISOString(),
 	};
@@ -644,12 +840,14 @@ export async function createAndSaveStoryboardInD1(
 
 	const storyBible = JSON.parse(sRow.story_json) as MayurixStoryBible;
 	const charRows = await db.prepare('SELECT character_json FROM mayurix_character_bibles WHERE story_id = ? OR story_id IS NULL').bind(storyId).all<{ character_json: string }>();
+	const objRows = await db.prepare('SELECT object_json FROM mayurix_object_bibles WHERE story_id = ? OR story_id IS NULL').bind(storyId).all<{ object_json: string }>();
 	const worldRows = await db.prepare('SELECT world_json FROM mayurix_world_bibles WHERE story_id = ? OR story_id IS NULL').bind(storyId).all<{ world_json: string }>();
 	const characters = (charRows.results || []).map((r) => JSON.parse(r.character_json) as MayurixCharacterBible);
+	const objects = (objRows.results || []).map((r) => JSON.parse(r.object_json) as MayurixObjectBible);
 	const worlds = (worldRows.results || []).map((r) => JSON.parse(r.world_json) as MayurixWorldBible);
 
 	const storyboardId = `SB-MAYURIX-${Date.now()}`;
-	const storyboard = directStoryboardFromBibles({ storyboardId, storyBible, characters, worlds });
+	const storyboard = directStoryboardFromBibles({ storyboardId, storyBible, characters, objects, worlds });
 	storyboard.creativeQa = evaluateMayurixCreativeQuality({ storyBible, storyboard, characters, worlds });
 
 	const now = new Date().toISOString();
@@ -726,4 +924,139 @@ export async function applyStoryboardActionInD1(
 			shots,
 		},
 	};
+}
+
+export async function saveObjectBibleInD1(
+	db: D1Database,
+	obj: MayurixObjectBible,
+	actorId: string
+): Promise<{ success: boolean; httpStatus: number; objectBible?: MayurixObjectBible; error?: string }> {
+	if (obj.businessUnitId !== 'MAYURIX') {
+		return { success: false, httpStatus: 403, error: 'BUSINESS_UNIT_ISOLATION_VIOLATION' };
+	}
+	const now = new Date().toISOString();
+	await db.batch([
+		db
+			.prepare(
+				`INSERT INTO mayurix_object_bibles (
+					id, business_unit_id, story_id, canonical_name, object_json, locked, created_at_utc, updated_at_utc
+				) VALUES (?, 'MAYURIX', ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET object_json=excluded.object_json, locked=excluded.locked, updated_at_utc=excluded.updated_at_utc`
+			)
+			.bind(obj.objectId, obj.storyId || null, obj.canonicalName, JSON.stringify(obj), obj.locked ? 1 : 0, now, now),
+		await buildStudioAuditStmt(db, 'mayurix_object_bible_saved', actorId, obj.objectId, {
+			canonicalName: obj.canonicalName,
+			category: obj.category,
+		}),
+	]);
+	return { success: true, httpStatus: 201, objectBible: obj };
+}
+
+export async function registerReferenceAssetInD1(
+	db: D1Database,
+	ref: CanonicalReferenceAsset,
+	actorId: string
+): Promise<{ success: boolean; httpStatus: number; referenceAsset?: CanonicalReferenceAsset; error?: string }> {
+	if (ref.businessUnitId !== 'MAYURIX') {
+		return { success: false, httpStatus: 403, error: 'BUSINESS_UNIT_ISOLATION_VIOLATION' };
+	}
+	if (!ref.sha256Digest || !ref.model || !ref.provider || !ref.prompt) {
+		return { success: false, httpStatus: 422, error: 'INCOMPLETE_REFERENCE_PROVENANCE' };
+	}
+	const now = ref.createdAtUtc || new Date().toISOString();
+	await db.batch([
+		db
+			.prepare(
+				`INSERT INTO mayurix_reference_assets (
+					id, business_unit_id, entity_type, entity_id, story_id, role, provider, model, prompt, seed,
+					sha256_digest, mime_type, width, height, storage_path, provenance_json, status, created_at_utc
+				) VALUES (?, 'MAYURIX', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET sha256_digest=excluded.sha256_digest, status=excluded.status, provenance_json=excluded.provenance_json`
+			)
+			.bind(
+				ref.referenceId,
+				ref.entityType,
+				ref.entityId,
+				ref.storyId || null,
+				ref.role,
+				ref.provider,
+				ref.model,
+				ref.prompt,
+				ref.seed ?? null,
+				ref.sha256Digest,
+				ref.mimeType,
+				ref.width,
+				ref.height,
+				ref.storagePath,
+				JSON.stringify(ref.provenance),
+				ref.status,
+				now
+			),
+		await buildStudioAuditStmt(db, 'mayurix_reference_asset_registered', actorId, ref.referenceId, {
+			entityType: ref.entityType,
+			entityId: ref.entityId,
+			sha256Digest: ref.sha256Digest,
+		}),
+	]);
+	return { success: true, httpStatus: 201, referenceAsset: ref };
+}
+
+export async function saveVisualQaReviewInD1(
+	db: D1Database,
+	params: {
+		storyboardId: string;
+		shotInspections: ShotVisualInspection[];
+		requireReferenceConditioningForCharactersAndObjects?: boolean;
+		actorId: string;
+	}
+): Promise<{ success: boolean; httpStatus: number; visualQa?: GeneratedVisualQaEvaluation; error?: string }> {
+	const sbRow = await db.prepare('SELECT * FROM mayurix_storyboards WHERE id = ?').bind(params.storyboardId).first<Record<string, unknown>>();
+	if (!sbRow) return { success: false, httpStatus: 404, error: `STORYBOARD_NOT_FOUND: ${params.storyboardId}` };
+
+	const shots = JSON.parse(String(sbRow.shots_json)) as DirectorShot[];
+	const structuralQa = JSON.parse(String(sbRow.creative_qa_json || '{"verdict":"PASS","overallScore":5,"dimensions":{},"reasons":[],"requiresFounderApproval":true}')) as CreativeQaEvaluation;
+	const storyboard: MayurixStoryboard = {
+		storyboardId: params.storyboardId,
+		businessUnitId: 'MAYURIX',
+		storyId: String(sbRow.story_id),
+		status: sbRow.status as MayurixStoryboard['status'],
+		shots,
+		creativeQa: structuralQa,
+	};
+
+	const visualQa = evaluateGeneratedVisualQA({
+		structuralQa,
+		storyboard,
+		shotInspections: params.shotInspections,
+		requireReferenceConditioningForCharactersAndObjects: params.requireReferenceConditioningForCharactersAndObjects,
+	});
+
+	const reviewId = `VQA-${params.storyboardId}-${Date.now()}`;
+	await db.batch([
+		db
+			.prepare(
+				`INSERT INTO mayurix_visual_qa_reviews (
+					id, business_unit_id, storyboard_id, structural_verdict, visual_review_state,
+					shot_inspections_json, defects_json, reviewed_by_actor_id, reviewed_at_utc
+				) VALUES (?, 'MAYURIX', ?, ?, ?, ?, ?, ?, ?)`
+			)
+			.bind(
+				reviewId,
+				params.storyboardId,
+				visualQa.structuralVerdict,
+				visualQa.visualReviewState,
+				JSON.stringify(params.shotInspections),
+				JSON.stringify(visualQa.defects),
+				params.actorId,
+				visualQa.evaluatedAtUtc
+			),
+		await buildStudioAuditStmt(db, 'mayurix_visual_qa_recorded', params.actorId, params.storyboardId, {
+			reviewId,
+			visualReviewState: visualQa.visualReviewState,
+			inspectedShotCount: visualQa.inspectedShotCount,
+			referenceConditionedShotCount: visualQa.referenceConditionedShotCount,
+		}),
+	]);
+
+	return { success: true, httpStatus: 201, visualQa };
 }
