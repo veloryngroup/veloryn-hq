@@ -48,8 +48,10 @@ jobs:
       - name: Run D1 Database Drill
         run: python ./scripts/db_genuine_drill.py
 
-      - name: Build Monorepo & Portal Bundle
-        run: node ./scripts/run_build.js
+      - name: Build Monorepo & Portal Staging Bundle
+        run: |
+          node ./node_modules/typescript/bin/tsc -p tsconfig.build.json
+          node ./node_modules/vite/bin/vite.js build apps/portal/src --mode staging --outDir ../../../dist/portal --emptyOutDir
 
       - name: Ensure FFmpeg & ffprobe Available for G4.3 Render Verification
         run: |
