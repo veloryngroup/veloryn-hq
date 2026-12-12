@@ -6,6 +6,7 @@
  */
 
 import { type D1Database, prepareAuditEventStatement } from './db.js';
+import type { CanonicalMotionSpec } from './cinematic_engine.js';
 import { MAYURIX_NEGATIVE_PROMPT, type NarrativePurpose, type SceneAssetType } from './shot_planner.js';
 
 export type MayurixGenre =
@@ -174,6 +175,7 @@ export interface DirectorShot {
 	keyframePrompt: string;
 	negativePrompt: string;
 	futureI2vMotionPrompt: string;
+	motionDirection?: CanonicalMotionSpec;
 	audioDirection: AudioDirectionSpec;
 	voiceDirection: VoiceDirectionSpec;
 	referenceAssetIds: string[];
@@ -538,6 +540,15 @@ export function directStoryboardFromBibles(params: {
 			keyframePrompt: assetType === 'procedural_card' ? '' : keyframePrompt,
 			negativePrompt,
 			futureI2vMotionPrompt: `${cameraMovement} camera, ${beat.action}, natural subtle environmental motion`,
+			motionDirection: {
+				visualComposition: `${shotSize} (${cameraAngle}) inside ${world?.name || params.storyBible.worldSetting}; ${lighting}`,
+				subjectMotion: activeChars.length > 0 ? `${activeChars.map((c) => c.canonicalName).join(', ')}: ${beat.action}` : beat.action,
+				cameraMotion: `${cameraMovement} with smooth 35mm cinematic stabilization`,
+				environmentalMotion: world?.weather ? `Subtle ${world.weather} and atmospheric lighting shifts` : 'Subtle ambient environmental motion',
+				continuityConstraints: continuityReqs,
+				speed: beat.narrativePurpose === 'climax' || beat.narrativePurpose === 'escalation' ? 'dynamic' : 'measured',
+				emotionalIntent: beat.emotionalObjective,
+			},
 			audioDirection: beat.audioDirection || {
 				ambienceCue: world?.atmosphere || 'subtle atmospheric bed',
 				musicMood: params.storyBible.tone,

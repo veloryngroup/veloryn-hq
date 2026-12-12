@@ -140,6 +140,18 @@ import {
 	saveWorldBibleInD1,
 	type ShotVisualInspection,
 } from "./mayurix_studio.js";
+import {
+	type AgentAttributionRecord,
+	type CanonicalMotionSpec,
+	createOrUpdateVideoShotInD1,
+	createProductionBudgetInD1,
+	getCinematicEngineStatusSummary,
+	retrySingleVideoShotInD1,
+	submitFounderEpisodeRevisionInD1,
+	transitionVideoShotInD1,
+	type VideoAssetState,
+	type VideoProviderId,
+} from "./cinematic_engine.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -1849,6 +1861,116 @@ export default {
 				newPrompt: body.newPrompt ? String(body.newPrompt) : undefined,
 				orderedShotIds: Array.isArray(body.orderedShotIds) ? (body.orderedShotIds as string[]) : undefined,
 				replacementShot: body.replacementShot as DirectorShot | undefined,
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		// MVP-2B.6: RM0 Provider-Ready Cinematic Engine Routes
+		if (path === "/api/v1/mayurix/cinematic/status" && method === "GET") {
+			return new Response(JSON.stringify(getCinematicEngineStatusSummary()), { status: 200, headers });
+		}
+
+		if (path === "/api/v1/mayurix/cinematic/budgets" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as {
+				businessUnitId?: "MAYURIX" | "SKANDORA";
+				episodeId?: string;
+				approvedBudgetSen?: number;
+				approvedProviders?: VideoProviderId[];
+			} | null;
+			if (!body?.episodeId || !body?.businessUnitId || typeof body.approvedBudgetSen !== "number") {
+				return new Response(JSON.stringify({ error: "MISSING_BUDGET_FIELDS" }), { status: 400, headers });
+			}
+			const res = await createProductionBudgetInD1(env.DB as D1Database, {
+				businessUnitId: body.businessUnitId,
+				episodeId: String(body.episodeId),
+				approvedBudgetSen: body.approvedBudgetSen,
+				approvedProviders: Array.isArray(body.approvedProviders) ? body.approvedProviders : [],
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/mayurix/cinematic/shots" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.businessUnitId || !body?.storyboardId || !body?.episodeId || !body?.shotId || !body?.state || !body?.motionSpec) {
+				return new Response(JSON.stringify({ error: "MISSING_VIDEO_SHOT_FIELDS" }), { status: 400, headers });
+			}
+			const res = await createOrUpdateVideoShotInD1(env.DB as D1Database, {
+				businessUnitId: body.businessUnitId as "MAYURIX" | "SKANDORA",
+				storyboardId: String(body.storyboardId),
+				episodeId: String(body.episodeId),
+				shotId: String(body.shotId),
+				orderIndex: Number(body.orderIndex || 1),
+				state: body.state as VideoAssetState,
+				providerId: body.providerId ? (String(body.providerId) as VideoProviderId) : undefined,
+				modelId: body.modelId ? String(body.modelId) : undefined,
+				estimatedCostSen: Number(body.estimatedCostSen || 0),
+				actualCostSen: Number(body.actualCostSen || 0),
+				isMockFixture: Boolean(body.isMockFixture),
+				motionSpec: body.motionSpec as CanonicalMotionSpec,
+				outputAsset: body.outputAsset as Record<string, unknown> | undefined,
+				agentAttribution: body.agentAttribution as AgentAttributionRecord | undefined,
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		const cinShotTransMatch = /^\/api\/v1\/mayurix\/cinematic\/shots\/([^/]+)\/transition$/.exec(path);
+		if (cinShotTransMatch && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const shotId = decodeURIComponent(cinShotTransMatch[1] || "");
+			const body = (await request.json().catch(() => null)) as { episodeId?: string; toState?: VideoAssetState; rejectionReason?: string } | null;
+			if (!body?.episodeId || !body?.toState) {
+				return new Response(JSON.stringify({ error: "MISSING_TRANSITION_FIELDS" }), { status: 400, headers });
+			}
+			const res = await transitionVideoShotInD1(env.DB as D1Database, {
+				episodeId: String(body.episodeId),
+				shotId,
+				toState: body.toState,
+				rejectionReason: body.rejectionReason,
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		const cinShotRetryMatch = /^\/api\/v1\/mayurix\/cinematic\/shots\/([^/]+)\/retry$/.exec(path);
+		if (cinShotRetryMatch && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const shotId = decodeURIComponent(cinShotRetryMatch[1] || "");
+			const body = (await request.json().catch(() => null)) as { episodeId?: string } | null;
+			if (!body?.episodeId) return new Response(JSON.stringify({ error: "MISSING_EPISODE_ID" }), { status: 400, headers });
+			const res = await retrySingleVideoShotInD1(env.DB as D1Database, {
+				episodeId: String(body.episodeId),
+				shotId,
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		const cinEpRevMatch = /^\/api\/v1\/mayurix\/cinematic\/episodes\/([^/]+)\/revision$/.exec(path);
+		if (cinEpRevMatch && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const episodeId = decodeURIComponent(cinEpRevMatch[1] || "");
+			const body = (await request.json().catch(() => null)) as {
+				businessUnitId?: "MAYURIX" | "SKANDORA";
+				storyboardId?: string;
+				decision?: "APPROVE" | "REQUEST_REVISION" | "REJECT";
+				targetShotIds?: string[];
+				feedback?: string;
+			} | null;
+			if (!body?.businessUnitId || !body?.storyboardId || !body?.decision || !body?.feedback) {
+				return new Response(JSON.stringify({ error: "MISSING_REVISION_FIELDS" }), { status: 400, headers });
+			}
+			const res = await submitFounderEpisodeRevisionInD1(env.DB as D1Database, {
+				businessUnitId: body.businessUnitId,
+				episodeId,
+				storyboardId: String(body.storyboardId),
+				decision: body.decision,
+				targetShotIds: Array.isArray(body.targetShotIds) ? body.targetShotIds : [],
+				feedback: String(body.feedback),
 				actorId: auth.actorId || "founder",
 			});
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });

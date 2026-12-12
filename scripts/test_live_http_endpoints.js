@@ -27,7 +27,22 @@ import {
   validateRenderManifestServerSide,
   recoverStalledRenderJobsInD1,
 } from '../dist/apps/api/src/render_jobs.js';
-import { FfmpegTier1RenderAdapter, probeMediaWithFfprobe, renderMultiSceneVerticalMaster, runTechnicalQaCheck, buildCanonicalTimeline, runVisualQualityGates } from './ffmpeg_renderer.mjs';
+import { FfmpegTier1RenderAdapter, probeMediaWithFfprobe, renderMultiSceneVerticalMaster, renderCinematicEpisodeFromTimeline, runTechnicalQaCheck, buildCanonicalTimeline, runVisualQualityGates } from './ffmpeg_renderer.mjs';
+import {
+  CINEMATIC_ENGINE_STATUS,
+  REAL_VIDEO_VALIDATION_STATUS,
+  VIDEO_PROVIDER_REGISTRY,
+  GatedPaidVideoProviderAdapter,
+  MockImageToVideoProvider,
+  checkPaidGenerationGate,
+  compileMotionPromptForProvider,
+  selectVideoProvider,
+  validateVideoAssetTransition,
+  evaluateVideoShotStructuralQa,
+  evaluateVideoShotVisualQa,
+  computeEpisodeVideoMetrics,
+  validateProductionVoiceArtifact,
+} from '../dist/apps/api/src/cinematic_engine.js';
 import {
   AiMediaBudgetGuard,
   CloudflareWorkersAiImageProvider,
@@ -6847,6 +6862,363 @@ async function runTestSuite() {
     const vqaBody = await vqaRes.json();
     if (vqaRes.status !== 201 || vqaBody.visualQa?.visualReviewState !== 'NOT_YET_REVIEWED') {
       throw new Error(`Expected 201 + NOT_YET_REVIEWED from visual-qa endpoint, got ${vqaRes.status} ${JSON.stringify(vqaBody)}`);
+    }
+  });
+
+  // ======================================================================
+  // STAGE MVP-2B.6: RM0 PROVIDER-READY CINEMATIC ENGINE TESTS
+  // ======================================================================
+  await assertCase('T-MVP2B6-01: Provider registry, disabled defaults, status endpoint & public publishing disabled', async () => {
+    for (const key of ['RUNWAY', 'GOOGLE_VEO', 'KLING', 'SEEDANCE', 'FUTURE_PROVIDER']) {
+      const entry = VIDEO_PROVIDER_REGISTRY[key];
+      if (!entry || entry.enabled !== false || entry.productionApproved !== false) {
+        throw new Error(`Expected provider ${key} to exist and default to disabled`);
+      }
+    }
+    const statusRes = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/status`, {
+      headers: { Authorization: `Bearer ${validFounderToken}` },
+    });
+    const statusBody = await statusRes.json();
+    if (
+      statusRes.status !== 200 ||
+      statusBody.status !== CINEMATIC_ENGINE_STATUS ||
+      statusBody.realVideoValidation !== REAL_VIDEO_VALIDATION_STATUS ||
+      statusBody.paidVideoProviders !== 'DISABLED' ||
+      statusBody.paidMediaGenerationEnabled !== false ||
+      statusBody.externalSpendMyrSen !== 0 ||
+      statusBody.publicPublishingEnabled !== false
+    ) {
+      throw new Error(`Unexpected cinematic status: ${JSON.stringify(statusBody)}`);
+    }
+  });
+
+  await assertCase('T-MVP2B6-02: Paid generation blocked by default, spending gate, selection engine & budget limits', async () => {
+    const gated = new GatedPaidVideoProviderAdapter('RUNWAY');
+    const motionSpec = {
+      visualComposition: 'Medium close-up of Lyra inside damaged deck',
+      subjectMotion: 'Lyra raises the Chrono-Beacon',
+      cameraMotion: 'Slow dolly forward',
+      environmentalMotion: 'Emergency lights pulse',
+      continuityConstraints: ['Maintain suit and facial scar'],
+      speed: 'measured',
+      emotionalIntent: 'tension',
+    };
+    const blockedRes = await gated.generateVideoShot({
+      businessUnitId: 'MAYURIX',
+      projectId: 'PROJ-01',
+      episodeId: 'EP-001',
+      sceneId: 'SC-01',
+      shotId: 'SHOT-01',
+      startingKeyframe: { sha256Digest: 'a'.repeat(64), path: 'kf1.jpg', width: 768, height: 1344 },
+      characterReferences: [{ referenceId: 'REF-CHAR-LYRA-01', role: 'character', sha256Digest: 'b'.repeat(64) }],
+      objectReferences: [],
+      environmentReferences: [],
+      motionPrompt: 'Lyra raises beacon',
+      negativePrompt: 'no text',
+      motionSpec,
+      durationSec: 5,
+      aspectRatio: '9:16',
+      requestedResolution: '720p',
+      continuityMetadata: ['CHAR-LYRA-01'],
+      qualityProfile: 'cinematic',
+      maxAllowedCostSen: 500,
+    });
+    if (blockedRes.success || blockedRes.jobStatus !== 'blocked' || !blockedRes.failureReason?.includes('FOUNDER_SPENDING_APPROVAL_REQUIRED') || blockedRes.monetaryCostSen !== 0) {
+      throw new Error(`Expected blocked paid generation, got ${JSON.stringify(blockedRes)}`);
+    }
+
+    const selBlocked = selectVideoProvider({
+      durationSec: 5,
+      aspectRatio: '9:16',
+      remainingBudgetSen: 1000,
+      paidMediaGenerationEnabled: false,
+    });
+    if (selBlocked.selected || selBlocked.errorCode !== 'FOUNDER_SPENDING_APPROVAL_REQUIRED') {
+      throw new Error(`Expected selection engine blocked when paid disabled: ${JSON.stringify(selBlocked)}`);
+    }
+
+    const overShot = checkPaidGenerationGate({
+      isPaidProvider: true,
+      paidMediaGenerationEnabled: true,
+      estimatedCostSen: 600,
+      maxAllowedCostSen: 300,
+      approvedProductionBudgetSen: 1000,
+      spentBudgetSen: 0,
+    });
+    if (overShot.allowed || overShot.errorCode !== 'SHOT_COST_LIMIT_EXCEEDED') {
+      throw new Error(`Expected SHOT_COST_LIMIT_EXCEEDED: ${JSON.stringify(overShot)}`);
+    }
+
+    const overEnv = checkPaidGenerationGate({
+      isPaidProvider: true,
+      paidMediaGenerationEnabled: true,
+      estimatedCostSen: 400,
+      maxAllowedCostSen: 500,
+      approvedProductionBudgetSen: 1000,
+      spentBudgetSen: 800,
+    });
+    if (overEnv.allowed || overEnv.errorCode !== 'PRODUCTION_BUDGET_EXCEEDED') {
+      throw new Error(`Expected PRODUCTION_BUDGET_EXCEEDED: ${JSON.stringify(overEnv)}`);
+    }
+  });
+
+  await assertCase('T-MVP2B6-03: MockImageToVideoProvider isolation, failure simulation, motion compiler & ref fallback', async () => {
+    const motionSpec = {
+      visualComposition: 'Wide shot of orbital relay',
+      subjectMotion: 'Scout ship glides across lightning storm',
+      cameraMotion: 'Slow pan right',
+      environmentalMotion: 'Purple lightning flashes',
+      continuityConstraints: ['Keep ship silhouette'],
+    };
+    const compiledRunway = compileMotionPromptForProvider('RUNWAY', motionSpec, { characterNames: ['Lyra'] });
+    const compiledFuture = compileMotionPromptForProvider('FUTURE_PROVIDER', motionSpec, {});
+    if (!compiledRunway.compiledPrompt.includes('Subject motion') || !compiledRunway.referenceConditioningSupported || compiledFuture.referenceConditioningSupported) {
+      throw new Error(`Unexpected motion compiler output: runway=${JSON.stringify(compiledRunway)}, future=${JSON.stringify(compiledFuture)}`);
+    }
+
+    const mock = new MockImageToVideoProvider({ simulateFailureShotIds: ['SHOT-FAIL'] });
+    const okMock = await mock.generateVideoShot({
+      businessUnitId: 'MAYURIX',
+      projectId: 'PROJ-01',
+      episodeId: 'EP-001',
+      sceneId: 'SC-01',
+      shotId: 'SHOT-01',
+      startingKeyframe: { sha256Digest: 'a'.repeat(64), path: 'kf1.jpg', width: 768, height: 1344 },
+      characterReferences: [{ referenceId: 'REF-CHAR-LYRA-01', role: 'character', sha256Digest: 'b'.repeat(64) }],
+      objectReferences: [],
+      environmentReferences: [],
+      motionPrompt: compiledRunway.compiledPrompt,
+      negativePrompt: 'no text',
+      motionSpec,
+      durationSec: 4,
+      aspectRatio: '9:16',
+      requestedResolution: '720p',
+      continuityMetadata: [],
+      qualityProfile: 'standard',
+      maxAllowedCostSen: 0,
+      preferredProviderId: 'FUTURE_PROVIDER',
+    });
+    if (
+      !okMock.success ||
+      !okMock.isMockFixture ||
+      okMock.mockMarkers?.MOCK_PROVIDER !== true ||
+      okMock.mockMarkers?.NOT_REAL_AI_GENERATED_VIDEO !== true ||
+      okMock.outputAssetReference?.classification !== 'ENGINEERING_FIXTURE' ||
+      okMock.referenceConditioningStatus !== 'REFERENCE_CONDITIONING_UNAVAILABLE'
+    ) {
+      throw new Error(`Mock provider did not mark fixture or ref unavailability properly: ${JSON.stringify(okMock)}`);
+    }
+
+    const failMock = await mock.generateVideoShot({
+      businessUnitId: 'MAYURIX',
+      projectId: 'PROJ-01',
+      episodeId: 'EP-001',
+      sceneId: 'SC-02',
+      shotId: 'SHOT-FAIL',
+      startingKeyframe: { sha256Digest: 'a'.repeat(64), path: 'kf2.jpg', width: 768, height: 1344 },
+      characterReferences: [],
+      objectReferences: [],
+      environmentReferences: [],
+      motionPrompt: 'test',
+      negativePrompt: 'no text',
+      motionSpec,
+      durationSec: 4,
+      aspectRatio: '9:16',
+      requestedResolution: '720p',
+      continuityMetadata: [],
+      qualityProfile: 'standard',
+      maxAllowedCostSen: 0,
+    });
+    if (failMock.success || !failMock.retryEligibility) {
+      throw new Error(`Expected simulated failure with retryEligibility=true: ${JSON.stringify(failMock)}`);
+    }
+  });
+
+  await assertCase('T-MVP2B6-04: Budget envelope D1 routes, BU isolation, shot state machine, single-shot retry & Founder revision', async () => {
+    const badBuBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'SKANDORA', episodeId: 'EP-001', approvedBudgetSen: 1000 }),
+    });
+    if (badBuBud.status !== 403) throw new Error(`Expected 403 cross-BU budget, got ${badBuBud.status}`);
+
+    const overCapBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-001', approvedBudgetSen: 25000 }),
+    });
+    if (overCapBud.status !== 422) throw new Error(`Expected 422 budget > RM200 ceiling, got ${overCapBud.status}`);
+
+    const okBud = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/budgets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-001', approvedBudgetSen: 1000, approvedProviders: [] }),
+    });
+    if (okBud.status !== 201) throw new Error(`Budget create failed: ${okBud.status}`);
+
+    const shotRes = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/shots`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        storyboardId: createdStoryboardId,
+        episodeId: 'EP-001',
+        shotId: 'SHOT-04',
+        orderIndex: 4,
+        state: 'KEYFRAME_READY',
+        isMockFixture: true,
+        motionSpec: {
+          visualComposition: 'Deck interior',
+          subjectMotion: 'Lyra turns',
+          cameraMotion: 'Dolly in',
+          environmentalMotion: 'Sparks drift',
+          continuityConstraints: ['Suit'],
+        },
+        agentAttribution: {
+          agent_id: 'AG-PROD-001',
+          job_id: 'JOB-EP001-SH04',
+          business_unit_id: 'MAYURIX',
+          action_type: 'prepare_shot',
+          input_reference: 'KF-04',
+          output_reference: 'VSHOT-04',
+          model: 'mock-i2v-fixture-v1',
+          provider: 'MOCK_VIDEO_PROVIDER',
+          quota_used: 0,
+          cost_sen: 0,
+          timestamp_utc: new Date().toISOString(),
+          decision: 'queued',
+          approval_state: 'pending',
+        },
+      }),
+    });
+    if (shotRes.status !== 201) throw new Error(`Video shot save failed: ${shotRes.status}`);
+
+    // Invalid jump KEYFRAME_READY -> VIDEO_QA_PASSED must fail 422
+    const badTrans = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/shots/SHOT-04/transition`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ episodeId: 'EP-001', toState: 'VIDEO_QA_PASSED' }),
+    });
+    if (badTrans.status !== 422) throw new Error(`Expected 422 on invalid state jump, got ${badTrans.status}`);
+
+    // Valid chain to FOUNDER_REVIEW then Founder REQUEST_REVISION targeting SHOT-04 -> REGENERATION_REQUIRED -> retry
+    for (const st of ['VIDEO_GENERATION_PENDING', 'VIDEO_GENERATING', 'VIDEO_GENERATED', 'VIDEO_QA_PENDING', 'VIDEO_QA_PASSED', 'FOUNDER_REVIEW']) {
+      const tr = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/shots/SHOT-04/transition`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+        body: JSON.stringify({ episodeId: 'EP-001', toState: st }),
+      });
+      if (tr.status !== 200) throw new Error(`Valid transition to ${st} failed: ${tr.status}`);
+    }
+
+    const revRes = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/episodes/EP-001/revision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        storyboardId: createdStoryboardId,
+        decision: 'REQUEST_REVISION',
+        targetShotIds: ['SHOT-04'],
+        feedback: 'Shot 4 character movement looks unnatural.',
+      }),
+    });
+    if (revRes.status !== 201) throw new Error(`Founder revision failed: ${revRes.status}`);
+
+    const retryRes = await fetch(`${BASE_URL}/api/v1/mayurix/cinematic/shots/SHOT-04/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ episodeId: 'EP-001' }),
+    });
+    const retryBody = await retryRes.json();
+    if (retryRes.status !== 200 || retryBody.attemptCount !== 2 || retryBody.state !== 'VIDEO_GENERATION_PENDING') {
+      throw new Error(`Expected single-shot retry attemptCount=2, got ${JSON.stringify(retryBody)}`);
+    }
+  });
+
+  await assertCase('T-MVP2B6-05: Video QA separation, Episode metrics, Voice cadence rejection & FFmpeg episode editor', async () => {
+    const structQa = evaluateVideoShotStructuralQa({
+      shotId: 'SHOT-01',
+      durationSec: 4,
+      expectedDurationSec: 4,
+      codecValid: true,
+      width: 720,
+      height: 1280,
+      isMockFixture: true,
+    });
+    const mockVisQa = evaluateVideoShotVisualQa({
+      shotId: 'SHOT-01',
+      checklist: {
+        expectedSubjectExists: true,
+        expectedActionOccurs: true,
+        characterIdentityContinuity: true,
+        clothingContinuity: true,
+        objectContinuity: true,
+        environmentContinuity: true,
+        temporalStability: true,
+        noUnwantedSubjectDuplication: true,
+        noMalformedAnatomy: true,
+        noImpossibleMovement: true,
+        noUnwantedTextOrWatermark: true,
+        noFrameCorruptionOrFlicker: true,
+        noCameraFailure: true,
+        semanticMatch: true,
+      },
+      isMockFixture: true,
+    });
+    if (structQa.visualQaStatus !== 'PENDING_VISUAL_VIDEO_QA' || mockVisQa.status !== 'NOT_YET_REVIEWED') {
+      throw new Error(`Mock fixture must not pass real visual QA: ${JSON.stringify(mockVisQa)}`);
+    }
+
+    const metrics = computeEpisodeVideoMetrics([
+      { state: 'VIDEO_QA_PASSED', durationSec: 4, attemptCount: 1, actualCostSen: 0, isMockFixture: true },
+      { state: 'ANIMATED_STILL_FALLBACK', durationSec: 2, attemptCount: 2, actualCostSen: 0, isMockFixture: false },
+    ]);
+    if (metrics.meetsProductionTarget || metrics.mockFixtureShots !== 1 || metrics.animatedStillFallbackRatio !== 0.5 || metrics.realVideoStatus !== 'DEFERRED_TO_MVP4') {
+      throw new Error(`Unexpected episode metrics: ${JSON.stringify(metrics)}`);
+    }
+
+    const badVoice = validateProductionVoiceArtifact({
+      mode: 'narration',
+      isTemporaryCadence: true,
+      isSyntheticTone: true,
+      durationSec: 3.0,
+    });
+    if (badVoice.valid || badVoice.reason !== 'TEMPORARY_CADENCE_OR_SYNTHETIC_TONE_REJECTED_AS_PRODUCTION_VOICE') {
+      throw new Error(`Expected temporary cadence rejection: ${JSON.stringify(badVoice)}`);
+    }
+
+    // Exercise deterministic FFmpeg renderCinematicEpisodeFromTimeline with fixture card + multi-track audio
+    const epWs = initRenderWorkspace(path.join(rootDir, 'artifacts_media'), 'MVP2B6_EDITOR_TEST');
+    const framePng = path.join(epWs.assetsDir, 'fixture_frame.png');
+    renderProceduralCardPng({
+      brandTemplate: 'mayurix_vertical_v1',
+      headline: 'ENGINEERING FIXTURE',
+      subtext: 'MVP-2B.6 Editor Test',
+      outputPath: framePng,
+    });
+    const voiceWav = path.join(epWs.audioDir, 'voice_fixture.wav');
+    const musicWav = path.join(epWs.audioDir, 'music_fixture.wav');
+    writeTestWav(voiceWav, 2.0, 320);
+    writeTestWav(musicWav, 2.2, 180);
+
+    const epMaster = await renderCinematicEpisodeFromTimeline(
+      {
+        episodeId: 'EP-FIXTURE-01',
+        businessUnitId: 'MAYURIX',
+        videoShots: [
+          { shotId: 'SH-01', fallbackImagePath: framePng, durationSec: 2.2, captionText: 'Engineering fixture test line.' },
+        ],
+        voiceTracks: [{ filePath: voiceWav, startSec: 0.1 }],
+        musicTracks: [{ filePath: musicWav }],
+        ambienceTracks: [],
+        sfxTracks: [],
+      },
+      { workDir: path.join(rootDir, 'artifacts_media') }
+    );
+    cleanupRenderWorkspace(epWs.jobDir);
+    cleanupRenderWorkspace(path.join(rootDir, 'artifacts_media', 'EP-FIXTURE-01_CINEMATIC'));
+    if (!epMaster.success || !epMaster.technicalMetadata?.structuralValidationPassed || epMaster.fallbackCount !== 1) {
+      throw new Error(`Cinematic episode editor failed: ${JSON.stringify(epMaster)}`);
     }
   });
 

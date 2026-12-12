@@ -781,3 +781,220 @@ export async function renderMultiSceneVerticalMaster(manifest, options = {}) {
     visualQa,
   };
 }
+
+/**
+ * MVP-2B.6 Deterministic Cinematic Episode Editor
+ * Accepts GeneratedVideoShot[] (real AI video clips, ENGINEERING_FIXTURE clips, or explicit ANIMATED_STILL_FALLBACK),
+ * VoiceTrack[], MusicTrack[], AmbienceTrack[], SfxTrack[], and CaptionTrack.
+ * Performs dialogue/narration-prioritized audio mixing (music ducking, ambience, SFX, loudnorm) + ASS captions.
+ */
+export async function renderCinematicEpisodeFromTimeline(spec, options = {}) {
+  const ffmpegBin = options.ffmpegBin || resolveMediaBinary('ffmpeg');
+  const ffprobeBin = options.ffprobeBin || resolveMediaBinary('ffprobe');
+  const baseWorkDir = options.workDir || path.join(process.cwd(), 'artifacts_media');
+
+  if (!spec?.episodeId || !spec?.businessUnitId || !Array.isArray(spec?.videoShots) || spec.videoShots.length === 0) {
+    throw new Error('INVALID_EPISODE_SPEC: episodeId, businessUnitId, and videoShots[] are required.');
+  }
+
+  const ws = initRenderWorkspace(baseWorkDir, `${spec.episodeId}_CINEMATIC`);
+  const normalizedClips = [];
+  let cursorSec = 0;
+  const captionEvents = [];
+
+  for (let i = 0; i < spec.videoShots.length; i++) {
+    const shot = spec.videoShots[i];
+    const dur = Math.max(0.5, Number(shot.durationSec || 4));
+    const clipOut = resolveWorkspacePath(ws.intermediateDir, `shot_${String(i + 1).padStart(2, '0')}.mp4`);
+
+    if (shot.videoPath && fs.existsSync(shot.videoPath)) {
+      execFileSync(
+        ffmpegBin,
+        [
+          '-y',
+          '-i', shot.videoPath,
+          '-t', String(dur),
+          '-vf', 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=24,format=yuv420p',
+          '-an',
+          '-c:v', 'libx264',
+          '-preset', 'veryfast',
+          '-pix_fmt', 'yuv420p',
+          clipOut,
+        ],
+        { stdio: 'pipe', shell: false }
+      );
+    } else if (shot.fallbackImagePath && fs.existsSync(shot.fallbackImagePath)) {
+      const frames = Math.max(12, Math.round(dur * 24));
+      execFileSync(
+        ffmpegBin,
+        [
+          '-y',
+          '-loop', '1',
+          '-i', shot.fallbackImagePath,
+          '-vf', `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='min(zoom+0.0008,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=24,format=yuv420p`,
+          '-t', String(dur),
+          '-an',
+          '-c:v', 'libx264',
+          '-preset', 'veryfast',
+          '-pix_fmt', 'yuv420p',
+          clipOut,
+        ],
+        { stdio: 'pipe', shell: false }
+      );
+    } else {
+      throw new Error(`MISSING_SHOT_MEDIA: Shot ${shot.shotId} has neither videoPath nor fallbackImagePath.`);
+    }
+
+    normalizedClips.push({ shotId: shot.shotId, clipOut, startSec: cursorSec, durationSec: dur, isFallback: !shot.videoPath });
+    if (shot.captionText) {
+      captionEvents.push({ startSec: cursorSec + 0.15, endSec: Math.max(cursorSec + 0.6, cursorSec + dur - 0.15), text: String(shot.captionText) });
+    }
+    cursorSec += dur;
+  }
+
+  // Concat normalized video shots
+  const concatListPath = resolveWorkspacePath(ws.jobDir, 'concat_shots.txt');
+  fs.writeFileSync(
+    concatListPath,
+    normalizedClips.map((c) => `file '${c.clipOut.replace(/\\/g, '/')}'`).join('\n'),
+    'utf8'
+  );
+  const videoConcatPath = resolveWorkspacePath(ws.jobDir, 'video_concat.mp4');
+  execFileSync(
+    ffmpegBin,
+    ['-y', '-f', 'concat', '-safe', '0', '-i', concatListPath, '-c', 'copy', videoConcatPath],
+    { stdio: 'pipe', shell: false }
+  );
+
+  // Build ASS captions aligned to final voice/shot timing
+  const assPath = resolveWorkspacePath(ws.jobDir, 'episode_captions.ass');
+  const assHeader = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    'PlayResX: 1080',
+    'PlayResY: 1920',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    'Style: Default,Arial,44,&H00FFFFFF,&H000000FF,&H000B1120,&H990B1120,-1,0,0,0,100,100,0,0,3,2,0,2,64,64,260,1',
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+  ];
+  const toAssTime = (sec) => {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = (sec % 60).toFixed(2).padStart(5, '0');
+    return `${h}:${String(m).padStart(2, '0')}:${s}`;
+  };
+  const capTrack = Array.isArray(spec.captionTrack) && spec.captionTrack.length > 0 ? spec.captionTrack : captionEvents;
+  for (const ev of capTrack) {
+    const clean = String(ev.text || '').replace(/[\r\n{}]+/g, ' ').trim();
+    if (clean) {
+      assHeader.push(`Dialogue: 0,${toAssTime(ev.startSec)},${toAssTime(ev.endSec)},Default,,0,0,0,,${clean}`);
+    }
+  }
+  fs.writeFileSync(assPath, assHeader.join('\n'), 'utf8');
+
+  // Audio mixing: VoiceTracks (priority) + MusicTracks (ducked) + AmbienceTracks + SfxTracks
+  const audioInputs = [];
+  const filterParts = [];
+  const mixLabels = [];
+  let idx = 1; // input 0 is videoConcatPath
+
+  const voiceTracks = (spec.voiceTracks || []).filter((t) => t?.filePath && fs.existsSync(t.filePath));
+  const musicTracks = (spec.musicTracks || []).filter((t) => t?.filePath && fs.existsSync(t.filePath));
+  const ambienceTracks = (spec.ambienceTracks || []).filter((t) => t?.filePath && fs.existsSync(t.filePath));
+  const sfxTracks = (spec.sfxTracks || []).filter((t) => t?.filePath && fs.existsSync(t.filePath));
+
+  for (const vt of voiceTracks) {
+    audioInputs.push('-i', vt.filePath);
+    const delayMs = Math.max(0, Math.round((vt.startSec || 0) * 1000));
+    filterParts.push(`[${idx}:a]adelay=${delayMs}|${delayMs},volume=1.0[va${idx}]`);
+    mixLabels.push(`[va${idx}]`);
+    idx++;
+  }
+  for (const mt of musicTracks) {
+    audioInputs.push('-i', mt.filePath);
+    const duckGain = voiceTracks.length > 0 ? 0.22 : 0.45;
+    filterParts.push(`[${idx}:a]volume=${duckGain},afade=t=in:st=0:d=0.5[ma${idx}]`);
+    mixLabels.push(`[ma${idx}]`);
+    idx++;
+  }
+  for (const at of ambienceTracks) {
+    audioInputs.push('-i', at.filePath);
+    filterParts.push(`[${idx}:a]volume=0.18[aa${idx}]`);
+    mixLabels.push(`[aa${idx}]`);
+    idx++;
+  }
+  for (const st of sfxTracks) {
+    audioInputs.push('-i', st.filePath);
+    const delayMs = Math.max(0, Math.round((st.triggerSec || 0) * 1000));
+    filterParts.push(`[${idx}:a]adelay=${delayMs}|${delayMs},volume=0.55[sa${idx}]`);
+    mixLabels.push(`[sa${idx}]`);
+    idx++;
+  }
+
+  const outFile = options.outputPath || resolveWorkspacePath(ws.jobDir, `${spec.episodeId}_master.mp4`);
+  const assEscaped = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+
+  if (mixLabels.length > 0) {
+    const fc = `${filterParts.join(';')};${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=longest:normalize=0,alimiter=limit=0.95[aout]`;
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-i', videoConcatPath,
+        ...audioInputs,
+        '-filter_complex', fc,
+        '-vf', `ass='${assEscaped}'`,
+        '-map', '0:v:0',
+        '-map', '[aout]',
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-b:a', '128k',
+        '-t', String(cursorSec),
+        '-movflags', '+faststart',
+        outFile,
+      ],
+      { stdio: 'pipe', shell: false }
+    );
+  } else {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-i', videoConcatPath,
+        '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100',
+        '-vf', `ass='${assEscaped}'`,
+        '-map', '0:v:0',
+        '-map', '1:a:0',
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-t', String(cursorSec),
+        outFile,
+      ],
+      { stdio: 'pipe', shell: false }
+    );
+  }
+
+  const technicalMetadata = probeMediaWithFfprobe(outFile, ffprobeBin);
+  const fileBytes = fs.readFileSync(outFile);
+  const sha256Digest = crypto.createHash('sha256').update(fileBytes).digest('hex');
+
+  return {
+    success: true,
+    outputPath: outFile,
+    workspaceDir: ws.jobDir,
+    sha256Digest,
+    byteSize: fileBytes.byteLength,
+    totalDurationSec: cursorSec,
+    clipCount: normalizedClips.length,
+    fallbackCount: normalizedClips.filter((c) => c.isFallback).length,
+    technicalMetadata,
+  };
+}
