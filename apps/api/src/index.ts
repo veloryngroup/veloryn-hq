@@ -2143,6 +2143,7 @@ export default {
 				constraints?: string[];
 				autoRun?: boolean;
 				simulateQaRevisionOnce?: boolean;
+				initialDraftOverride?: Record<string, string>;
 				externalUntrustedContext?: string;
 			} | null;
 			if (!body?.businessUnitId || !body?.founderInstruction) {
@@ -2165,6 +2166,7 @@ export default {
 			const runRes = await executeObjectivePipeline(env.DB as D1Database, env.AI as never, {
 				objectiveId: String(created.objective.objectiveId),
 				simulateQaRevisionOnce: Boolean(body.simulateQaRevisionOnce),
+				initialDraftOverride: body.initialDraftOverride,
 				externalUntrustedContext: body.externalUntrustedContext ? String(body.externalUntrustedContext) : undefined,
 				killSwitchActive,
 			});
@@ -2186,11 +2188,13 @@ export default {
 			const objectiveId = decodeURIComponent(objRunMatch[1] || "");
 			const body = (await request.json().catch(() => null)) as {
 				simulateQaRevisionOnce?: boolean;
+				initialDraftOverride?: Record<string, string>;
 				externalUntrustedContext?: string;
 			} | null;
 			const runRes = await executeObjectivePipeline(env.DB as D1Database, env.AI as never, {
 				objectiveId,
 				simulateQaRevisionOnce: Boolean(body?.simulateQaRevisionOnce),
+				initialDraftOverride: body?.initialDraftOverride,
 				externalUntrustedContext: body?.externalUntrustedContext ? String(body.externalUntrustedContext) : undefined,
 				killSwitchActive,
 			});

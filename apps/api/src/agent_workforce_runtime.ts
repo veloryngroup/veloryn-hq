@@ -749,8 +749,378 @@ async function recordAgentMemory(
 		.run();
 }
 
+export const MAX_AUTONOMOUS_REVISION_ROUNDS = 2;
+
+export interface CooPlanTaskSpec {
+	sequence: number;
+	recommended_agent_id: string;
+	task_type: string;
+	instruction: string;
+	dependencies: number[];
+	requires_qa: boolean;
+	handoff_target: string;
+}
+
+export interface CooStructuredPlan {
+	objective_summary: string;
+	tasks: CooPlanTaskSpec[];
+	founder_escalation_required: boolean;
+	reasoning_summary: string;
+}
+
+export type QaDecisionStatus = 'PASS' | 'REVISION_REQUIRED' | 'BLOCKED' | 'FOUNDER_ESCALATION';
+
+export interface StructuredQaDecision {
+	decision: QaDecisionStatus;
+	issues: string[];
+	revision_instruction: string;
+	confidence: number;
+}
+
+export const TASK_TYPE_TO_ACTION: Record<string, AgentAction> = {
+	research_opportunity: 'research_opportunity',
+	creative_concepts_and_story: 'creative_ideation',
+	story_bible_development: 'story_writing',
+	script_writing: 'script_writing',
+	script_and_director_plan: 'direct_shots',
+	world_continuity: 'qa_continuity',
+	creative_and_continuity_qa: 'qa_creative',
+	creative_qa: 'qa_creative',
+	production_review_prep: 'produce_media_job',
+	product_research: 'affiliate_research',
+	affiliate_preparation: 'affiliate_research',
+	content_strategy_and_script: 'script_writing',
+	claims_and_disclosure_qa: 'qa_factual_claims',
+	claims_qa: 'qa_factual_claims',
+	disclosure_qa: 'qa_disclosure',
+	compliance_review: 'audit_governance',
+	finance_governance_check: 'qa_technical_cost',
+};
+
+const FORBIDDEN_PLAN_TERMS = [
+	'publish_publicly',
+	'auto_publish',
+	'spend_money',
+	'approve_spend',
+	'reserve_budget',
+	'paid_provider',
+	'activate_billing',
+	'bypass_founder',
+];
+
+async function computePlanHash(payload: unknown): Promise<string> {
+	const bytes = new TextEncoder().encode(JSON.stringify(payload));
+	const digest = await crypto.subtle.digest('SHA-256', bytes);
+	return Array.from(new Uint8Array(digest))
+		.map((b) => b.toString(16).padStart(2, '0'))
+		.join('');
+}
+
+export function parseJsonObjectFromModelText(raw: string): Record<string, unknown> | null {
+	const trimmed = String(raw || '').trim();
+	if (!trimmed) return null;
+	const withoutFence = trimmed
+		.replace(/^```(?:json)?\s*/i, '')
+		.replace(/\s*```$/i, '')
+		.trim();
+	const firstBrace = withoutFence.indexOf('{');
+	const lastBrace = withoutFence.lastIndexOf('}');
+	if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) return null;
+	const candidate = withoutFence.slice(firstBrace, lastBrace + 1);
+	try {
+		const parsed = JSON.parse(candidate) as unknown;
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+		return parsed as Record<string, unknown>;
+	} catch {
+		return null;
+	}
+}
+
+export function validateCooPlan(
+	rawPlan: unknown,
+	bu: 'HQ' | 'MAYURIX' | 'SKANDORA'
+): {
+	valid: boolean;
+	reason?: string;
+	plan?: CooStructuredPlan;
+} {
+	if (!rawPlan || typeof rawPlan !== 'object' || Array.isArray(rawPlan)) {
+		return { valid: false, reason: 'PLAN_NOT_OBJECT' };
+	}
+	const obj = rawPlan as Record<string, unknown>;
+	const objectiveSummary = typeof obj.objective_summary === 'string' ? obj.objective_summary.trim() : '';
+	const reasoningSummary = typeof obj.reasoning_summary === 'string' ? obj.reasoning_summary.trim() : '';
+	const founderEscReq = Boolean(obj.founder_escalation_required);
+	if (!objectiveSummary) return { valid: false, reason: 'MISSING_OBJECTIVE_SUMMARY' };
+	if (!reasoningSummary) return { valid: false, reason: 'MISSING_REASONING_SUMMARY' };
+	if (!Array.isArray(obj.tasks) || obj.tasks.length === 0) {
+		return { valid: false, reason: 'EMPTY_TASKS' };
+	}
+	if (obj.tasks.length > 8) {
+		return { valid: false, reason: 'MAX_TASK_COUNT_EXCEEDED' };
+	}
+
+	const seenSeqs = new Set<number>();
+	const normalized: CooPlanTaskSpec[] = [];
+
+	for (const rawTask of obj.tasks) {
+		if (!rawTask || typeof rawTask !== 'object' || Array.isArray(rawTask)) {
+			return { valid: false, reason: 'INVALID_TASK_ITEM' };
+		}
+		const t = rawTask as Record<string, unknown>;
+		const seq = Number(t.sequence);
+		const agentId = typeof t.recommended_agent_id === 'string' ? t.recommended_agent_id.trim() : '';
+		const taskType = typeof t.task_type === 'string' ? t.task_type.trim() : '';
+		const instruction = typeof t.instruction === 'string' ? t.instruction.trim() : '';
+		const handoffTarget = typeof t.handoff_target === 'string' ? t.handoff_target.trim() : 'founder';
+		const requiresQa = typeof t.requires_qa === 'boolean' ? t.requires_qa : true;
+		const depsRaw = Array.isArray(t.dependencies) ? t.dependencies : [];
+
+		if (!Number.isInteger(seq) || seq < 1) {
+			return { valid: false, reason: `INVALID_SEQUENCE: ${String(t.sequence)}` };
+		}
+		if (seenSeqs.has(seq)) {
+			return { valid: false, reason: `DUPLICATE_SEQUENCE: ${seq}` };
+		}
+		seenSeqs.add(seq);
+
+		const agent = AGENT_REGISTRY[agentId];
+		if (!agent) {
+			return { valid: false, reason: `UNKNOWN_AGENT_ID: ${agentId}` };
+		}
+		if (agent.status !== 'active') {
+			return { valid: false, reason: `INACTIVE_AGENT: ${agentId}` };
+		}
+		if (agent.business_unit_scope !== 'ALL' && agent.business_unit_scope !== bu) {
+			return { valid: false, reason: `CROSS_BU_AGENT_SCOPE_VIOLATION: ${agentId} cannot operate in ${bu}` };
+		}
+
+		const lowerInstr = `${taskType} ${instruction}`.toLowerCase();
+		for (const term of FORBIDDEN_PLAN_TERMS) {
+			if (lowerInstr.includes(term)) {
+				return { valid: false, reason: `FORBIDDEN_GOVERNANCE_ACTION: ${term}` };
+			}
+		}
+
+		const mappedAction = TASK_TYPE_TO_ACTION[taskType];
+		if (!mappedAction) {
+			return { valid: false, reason: `DISALLOWED_TASK_TYPE: ${taskType}` };
+		}
+		if (!agent.allowed_actions.includes(mappedAction)) {
+			return { valid: false, reason: `AGENT_ACTION_NOT_ALLOWED: ${agentId} cannot ${mappedAction}` };
+		}
+
+		if (!instruction || instruction.length > 1000) {
+			return { valid: false, reason: `INVALID_INSTRUCTION_LENGTH: seq=${seq}` };
+		}
+
+		if (handoffTarget !== 'founder') {
+			const targetAgent = AGENT_REGISTRY[handoffTarget];
+			if (
+				!targetAgent ||
+				targetAgent.status !== 'active' ||
+				(targetAgent.business_unit_scope !== 'ALL' && targetAgent.business_unit_scope !== bu)
+			) {
+				return { valid: false, reason: `INVALID_HANDOFF_TARGET: ${handoffTarget}` };
+			}
+		}
+
+		const deps: number[] = [];
+		for (const d of depsRaw) {
+			const depSeq = Number(d);
+			if (!Number.isInteger(depSeq) || depSeq === seq || depSeq < 1) {
+				return { valid: false, reason: `INVALID_DEPENDENCY: ${seq} -> ${String(d)}` };
+			}
+			deps.push(depSeq);
+		}
+
+		normalized.push({
+			sequence: seq,
+			recommended_agent_id: agentId,
+			task_type: taskType,
+			instruction,
+			dependencies: deps,
+			requires_qa: requiresQa,
+			handoff_target: handoffTarget,
+		});
+	}
+
+	// Verify all dependencies exist and graph is acyclic
+	const bySeq = new Map<number, CooPlanTaskSpec>();
+	for (const t of normalized) bySeq.set(t.sequence, t);
+	for (const t of normalized) {
+		for (const d of t.dependencies) {
+			if (!bySeq.has(d)) {
+				return { valid: false, reason: `MISSING_DEPENDENCY_TARGET: ${t.sequence} -> ${d}` };
+			}
+		}
+	}
+
+	// Topological cycle detection (Kahn / DFS state)
+	const visitState = new Map<number, 'visiting' | 'visited'>();
+	const hasCycle = (seq: number): boolean => {
+		const st = visitState.get(seq);
+		if (st === 'visiting') return true;
+		if (st === 'visited') return false;
+		visitState.set(seq, 'visiting');
+		const node = bySeq.get(seq);
+		if (node) {
+			for (const dep of node.dependencies) {
+				if (hasCycle(dep)) return true;
+			}
+		}
+		visitState.set(seq, 'visited');
+		return false;
+	};
+	for (const t of normalized) {
+		if (hasCycle(t.sequence)) {
+			return { valid: false, reason: 'DEPENDENCY_CYCLE_DETECTED' };
+		}
+	}
+
+	normalized.sort((a, b) => a.sequence - b.sequence);
+	return {
+		valid: true,
+		plan: {
+			objective_summary: objectiveSummary,
+			tasks: normalized,
+			founder_escalation_required: founderEscReq,
+			reasoning_summary: reasoningSummary,
+		},
+	};
+}
+
+export function parseAndValidateQaDecision(raw: string): {
+	valid: boolean;
+	decision?: StructuredQaDecision;
+	error?: string;
+} {
+	const parsed = parseJsonObjectFromModelText(raw);
+	if (!parsed) return { valid: false, error: 'QA_RESPONSE_NOT_JSON' };
+	const decisionVal = typeof parsed.decision === 'string' ? parsed.decision.trim().toUpperCase() : '';
+	if (
+		decisionVal !== 'PASS' &&
+		decisionVal !== 'REVISION_REQUIRED' &&
+		decisionVal !== 'BLOCKED' &&
+		decisionVal !== 'FOUNDER_ESCALATION'
+	) {
+		return { valid: false, error: `INVALID_QA_DECISION: ${decisionVal}` };
+	}
+	const issues = Array.isArray(parsed.issues)
+		? parsed.issues.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+		: [];
+	const revisionInstruction =
+		typeof parsed.revision_instruction === 'string' ? parsed.revision_instruction.trim() : '';
+	const rawConfidence = typeof parsed.confidence === 'number' ? parsed.confidence : Number(parsed.confidence);
+	const confidence = Number.isFinite(rawConfidence) && rawConfidence >= 0 && rawConfidence <= 1 ? rawConfidence : 0.75;
+
+	if (decisionVal !== 'PASS' && issues.length === 0 && !revisionInstruction) {
+		return { valid: false, error: `MISSING_QA_ISSUES_OR_INSTRUCTION_FOR_${decisionVal}` };
+	}
+	return {
+		valid: true,
+		decision: {
+			decision: decisionVal,
+			issues,
+			revision_instruction: revisionInstruction,
+			confidence,
+		},
+	};
+}
+
+function buildSafeFallbackPlan(bu: 'HQ' | 'MAYURIX' | 'SKANDORA', founderInstruction: string): CooStructuredPlan {
+	if (bu === 'SKANDORA') {
+		return {
+			objective_summary: `Safe fallback Skandora commerce workflow for: ${founderInstruction.slice(0, 120)}`,
+			founder_escalation_required: false,
+			reasoning_summary: 'SAFE_FALLBACK_PLAN: used deterministic Skandora commerce & Claims QA chain.',
+			tasks: [
+				{
+					sequence: 1,
+					recommended_agent_id: 'AG-AFF-001',
+					task_type: 'product_research',
+					instruction: `Verify source-backed product dossier facts for: ${founderInstruction}`,
+					dependencies: [],
+					requires_qa: true,
+					handoff_target: 'AG-CREAT-001',
+				},
+				{
+					sequence: 2,
+					recommended_agent_id: 'AG-CREAT-001',
+					task_type: 'content_strategy_and_script',
+					instruction: 'Create buyer-focused Skandora content recommendation and script with Shopee MY disclosure.',
+					dependencies: [1],
+					requires_qa: true,
+					handoff_target: 'AG-QA-001',
+				},
+				{
+					sequence: 3,
+					recommended_agent_id: 'AG-QA-001',
+					task_type: 'claims_and_disclosure_qa',
+					instruction: 'Run anti-fabrication Claims QA and Affiliate Disclosure QA.',
+					dependencies: [2],
+					requires_qa: true,
+					handoff_target: 'founder',
+				},
+			],
+		};
+	}
+	return {
+		objective_summary: `Safe fallback ${bu} workflow for: ${founderInstruction.slice(0, 120)}`,
+		founder_escalation_required: false,
+		reasoning_summary: `SAFE_FALLBACK_PLAN: used deterministic ${bu} creative & QA chain.`,
+		tasks: [
+			{
+				sequence: 1,
+				recommended_agent_id: 'AG-STRAT-001',
+				task_type: 'research_opportunity',
+				instruction: `Analyze global short-form opportunity & constraints for: ${founderInstruction}`,
+				dependencies: [],
+				requires_qa: true,
+				handoff_target: 'AG-CREAT-001',
+			},
+			{
+				sequence: 2,
+				recommended_agent_id: 'AG-CREAT-001',
+				task_type: 'creative_concepts_and_story',
+				instruction: 'Develop 3 original concepts, select strongest, and author Story Bible.',
+				dependencies: [1],
+				requires_qa: true,
+				handoff_target: 'AG-HIST-001',
+			},
+			{
+				sequence: 3,
+				recommended_agent_id: 'AG-HIST-001',
+				task_type: 'script_and_director_plan',
+				instruction: 'Author script and Director shot plan with CanonicalMotionSpec.',
+				dependencies: [2],
+				requires_qa: true,
+				handoff_target: 'AG-QA-001',
+			},
+			{
+				sequence: 4,
+				recommended_agent_id: 'AG-QA-001',
+				task_type: 'creative_and_continuity_qa',
+				instruction: 'Evaluate creative, continuity, rights, and RM0 cost QA.',
+				dependencies: [3],
+				requires_qa: true,
+				handoff_target: 'AG-PROD-001',
+			},
+			{
+				sequence: 5,
+				recommended_agent_id: 'AG-PROD-001',
+				task_type: 'production_review_prep',
+				instruction: 'Prepare RM0 production review package without paid media or publishing.',
+				dependencies: [4],
+				requires_qa: false,
+				handoff_target: 'founder',
+			},
+		],
+	};
+}
+
 /**
- * Creates a CompanyObjective and uses AG-COO-001 to decompose it into ordered AgentTasks.
+ * Creates a CompanyObjective and uses AG-COO-001 to decompose it into a validated structured plan of AgentTasks.
  */
 export async function createCompanyObjective(
 	db: D1Database,
@@ -780,7 +1150,6 @@ export async function createCompanyObjective(
 	const objectiveId = `OBJ-${params.businessUnitId}-${Date.now()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
 	const now = new Date().toISOString();
 	const leadAgentId = 'AG-COO-001';
-	// Governance safety: even if Founder says "create and publish", public release remains gated
 	const constraints = Array.from(
 		new Set([
 			...(params.constraints || []),
@@ -816,7 +1185,6 @@ export async function createCompanyObjective(
 		}),
 	]);
 
-	// AG-COO-001 decomposes objective via Workers AI
 	const cooCtx: OrchestratorExecutionContext = {
 		mintedBy: 'AgentOrchestrator',
 		objectiveId,
@@ -829,60 +1197,113 @@ export async function createCompanyObjective(
 		return { success: false, httpStatus: 403, error: perm.errorCode };
 	}
 
+	const allowedAgentsForBu = Object.values(AGENT_REGISTRY)
+		.filter((a) => a.status === 'active' && (a.business_unit_scope === 'ALL' || a.business_unit_scope === params.businessUnitId))
+		.map((a) => {
+			const matchingTaskTypes = Object.entries(TASK_TYPE_TO_ACTION)
+				.filter(([, action]) => a.allowed_actions.includes(action))
+				.map(([tt]) => tt);
+			return `${a.agent_id} (${a.role}) -> allowed task_type: [${matchingTaskTypes.join(', ')}]`;
+		})
+		.filter((line) => !line.endsWith('[]'))
+		.join('\n');
+
 	const cooPrompt = PROMPT_CATALOG['AG-COO-001']?.systemInstruction || '';
 	const aiPlan = await executeAgentModelCall(db, ai, {
 		ctx: cooCtx,
 		systemPrompt: cooPrompt,
-		userPrompt: `Decompose this ${params.businessUnitId} objective into concise numbered steps: ${params.founderInstruction}`,
-		maxTokens: 250,
+		userPrompt: [
+			`Decompose this ${params.businessUnitId} objective into a JSON plan ONLY (no markdown, no prose).`,
+			`Objective: ${params.founderInstruction}`,
+			`Allowed active agents and their ONLY valid task_type values for ${params.businessUnitId}:`,
+			allowedAgentsForBu,
+			`Return JSON matching this exact schema (fill reasoning_summary with 1 concise sentence):`,
+			`{"objective_summary":"...","reasoning_summary":"...","founder_escalation_required":false,"tasks":[{"sequence":1,"recommended_agent_id":"...","task_type":"...","instruction":"...","dependencies":[],"requires_qa":true,"handoff_target":"..."}]}`,
+			`Rules: 2 to 5 tasks tailored to this specific objective; include an AG-QA-001 task; dependencies must reference earlier sequence numbers; final handoff_target must be "founder"; RM0 spend only; never schedule publishing or paid APIs.`,
+		].join('\n'),
+		maxTokens: 700,
 	});
 
-	const planDefs =
-		params.businessUnitId === 'SKANDORA'
-			? [
-					{ seq: 1, agentId: 'AG-AFF-001', taskType: 'product_research', next: 'AG-CREAT-001', instr: `Verify source-backed product dossier facts for: ${params.founderInstruction}` },
-					{ seq: 2, agentId: 'AG-CREAT-001', taskType: 'content_strategy_and_script', next: 'AG-QA-001', instr: 'Create buyer-focused Skandora content recommendation and script with Shopee MY disclosure.' },
-					{ seq: 3, agentId: 'AG-QA-001', taskType: 'claims_and_disclosure_qa', next: 'founder', instr: 'Run anti-fabrication Claims QA and Affiliate Disclosure QA.' },
-				]
-			: [
-					{ seq: 1, agentId: 'AG-STRAT-001', taskType: 'research_opportunity', next: 'AG-CREAT-001', instr: `Analyze global short-form opportunity & constraints for: ${params.founderInstruction}` },
-					{ seq: 2, agentId: 'AG-CREAT-001', taskType: 'creative_concepts_and_story', next: 'AG-HIST-001', instr: 'Develop 3 original concepts, select strongest, and author Story Bible.' },
-					{ seq: 3, agentId: 'AG-HIST-001', taskType: 'script_and_director_plan', next: 'AG-QA-001', instr: 'Author script and Director shot plan with CanonicalMotionSpec.' },
-					{ seq: 4, agentId: 'AG-QA-001', taskType: 'creative_and_continuity_qa', next: 'AG-PROD-001', instr: 'Evaluate creative, continuity, rights, and RM0 cost QA.' },
-					{ seq: 5, agentId: 'AG-PROD-001', taskType: 'production_review_prep', next: 'founder', instr: 'Prepare RM0 production review package without paid media or publishing.' },
-				];
+	let planningMode: 'AI_GENERATED' | 'SAFE_FALLBACK' = 'SAFE_FALLBACK';
+	let fallbackReason = '';
+	let selectedPlan: CooStructuredPlan;
 
+	const parsedPlan = parseJsonObjectFromModelText(aiPlan.text);
+	if (parsedPlan) {
+		const validation = validateCooPlan(parsedPlan, params.businessUnitId);
+		if (validation.valid && validation.plan) {
+			planningMode = 'AI_GENERATED';
+			selectedPlan = validation.plan;
+		} else {
+			fallbackReason = validation.reason || 'COO_PLAN_VALIDATION_FAILED';
+			selectedPlan = buildSafeFallbackPlan(params.businessUnitId, params.founderInstruction);
+		}
+	} else {
+		fallbackReason =
+			aiPlan.provider === 'cloudflare_workers_ai_test_stub' || aiPlan.provider === 'local_test_ai_runner'
+				? 'WORKERS_AI_UNAVAILABLE'
+				: 'COO_PLAN_UNPARSEABLE_JSON';
+		selectedPlan = buildSafeFallbackPlan(params.businessUnitId, params.founderInstruction);
+	}
+
+	const planHash = await computePlanHash(selectedPlan);
 	const createdTasks: Array<Record<string, unknown>> = [];
-	let prevTaskId: string | null = null;
-	for (const d of planDefs) {
-		const taskId = `${objectiveId}-T${String(d.seq).padStart(2, '0')}`;
-		const deps = prevTaskId ? [prevTaskId] : [];
+	const seqToTaskId = new Map<number, string>();
+	for (const d of selectedPlan.tasks) {
+		const taskId = `${objectiveId}-T${String(d.sequence).padStart(2, '0')}`;
+		seqToTaskId.set(d.sequence, taskId);
+	}
+
+	for (const d of selectedPlan.tasks) {
+		const taskId = seqToTaskId.get(d.sequence)!;
+		const deps = d.dependencies.map((depSeq) => seqToTaskId.get(depSeq)).filter((x): x is string => Boolean(x));
 		await db
 			.prepare(
 				`INSERT INTO agent_tasks (
 					task_id, objective_id, business_unit_id, assigned_agent_id, task_type, instruction,
 					dependencies_json, status, created_at_utc, handoff_target, requires_qa, requires_founder, updated_at_utc
-				) VALUES (?, ?, ?, ?, ?, ?, ?, 'ASSIGNED', ?, ?, 1, ?, ?)`
+				) VALUES (?, ?, ?, ?, ?, ?, ?, 'ASSIGNED', ?, ?, ?, ?, ?)`
 			)
 			.bind(
 				taskId,
 				objectiveId,
 				params.businessUnitId,
-				d.agentId,
-				d.taskType,
-				d.instr,
+				d.recommended_agent_id,
+				d.task_type,
+				d.instruction,
 				JSON.stringify(deps),
 				now,
-				d.next,
-				d.next === 'founder' ? 1 : 0,
+				d.handoff_target,
+				d.requires_qa ? 1 : 0,
+				d.handoff_target === 'founder' ? 1 : 0,
 				now
 			)
 			.run();
-		createdTasks.push({ taskId, assignedAgentId: d.agentId, taskType: d.taskType, status: 'ASSIGNED', dependencies: deps, handoffTarget: d.next });
-		prevTaskId = taskId;
+		createdTasks.push({
+			taskId,
+			sequence: d.sequence,
+			assignedAgentId: d.recommended_agent_id,
+			taskType: d.task_type,
+			instruction: d.instruction,
+			status: 'ASSIGNED',
+			dependencies: deps,
+			handoffTarget: d.handoff_target,
+			requiresQa: d.requires_qa,
+		});
 	}
 
-	await db.prepare("UPDATE company_objectives SET status = 'IN_PROGRESS', updated_at_utc = ? WHERE objective_id = ?").bind(now, objectiveId).run();
+	const storedReasoning =
+		planningMode === 'AI_GENERATED'
+			? selectedPlan.reasoning_summary
+			: `${selectedPlan.reasoning_summary} [fallbackReason=${fallbackReason}]`;
+
+	await db
+		.prepare(
+			"UPDATE company_objectives SET status = 'IN_PROGRESS', planning_mode = ?, plan_hash = ?, reasoning_summary = ?, updated_at_utc = ? WHERE objective_id = ?"
+		)
+		.bind(planningMode, planHash, storedReasoning.slice(0, 500), now, objectiveId)
+		.run();
+
 	await recordAgentExecution(db, {
 		agentId: 'AG-COO-001',
 		businessUnitId: params.businessUnitId,
@@ -890,13 +1311,13 @@ export async function createCompanyObjective(
 		taskId: `${objectiveId}-DECOMPOSE`,
 		actionType: 'decompose_objective',
 		inputRef: objectiveId,
-		outputRef: `${createdTasks.length}_tasks`,
+		outputRef: `${createdTasks.length}_tasks:${planHash.slice(0, 12)}`,
 		model: aiPlan.modelUsed,
 		provider: aiPlan.provider,
-		promptVersion: '3.0.0',
+		promptVersion: '3.2.0',
 		quotaUsed: aiPlan.neuronsConsumed,
-		decision: 'DECOMPOSED_TO_AGENT_CHAIN',
-		reasonSummary: aiPlan.text.slice(0, 240),
+		decision: planningMode === 'AI_GENERATED' ? 'AI_PLAN_VALIDATED' : 'SAFE_FALLBACK_PLAN_APPLIED',
+		reasonSummary: storedReasoning.slice(0, 240),
 		handoffFrom: params.actorId,
 		handoffTo: createdTasks[0]?.assignedAgentId ? String(createdTasks[0].assignedAgentId) : 'AG-CREAT-001',
 		approvalState: 'internal_delegation',
@@ -905,7 +1326,17 @@ export async function createCompanyObjective(
 	return {
 		success: true,
 		httpStatus: 201,
-		objective: { objectiveId, businessUnitId: params.businessUnitId, status: 'IN_PROGRESS', leadAgentId, constraints },
+		objective: {
+			objectiveId,
+			businessUnitId: params.businessUnitId,
+			status: 'IN_PROGRESS',
+			leadAgentId,
+			constraints,
+			planningMode,
+			planHash,
+			reasoningSummary: storedReasoning,
+			fallbackReason: fallbackReason || undefined,
+		},
 		tasks: createdTasks,
 	};
 }
@@ -919,6 +1350,7 @@ export async function executeObjectivePipeline(
 	params: {
 		objectiveId: string;
 		simulateQaRevisionOnce?: boolean;
+		initialDraftOverride?: Record<string, string>;
 		externalUntrustedContext?: string;
 		killSwitchActive?: boolean;
 	}
@@ -929,6 +1361,8 @@ export async function executeObjectivePipeline(
 	executions?: number;
 	handoffs?: number;
 	revisionTriggered?: boolean;
+	revisionRounds?: number;
+	qaDecision?: StructuredQaDecision;
 	escalationId?: string;
 	outputs?: Record<string, unknown>;
 	error?: string;
@@ -954,8 +1388,12 @@ export async function executeObjectivePipeline(
 	let execCount = 0;
 	let handoffCount = 0;
 	let revisionTriggered = false;
+	let totalRevisionRounds = 0;
+	let lastQaDecision: StructuredQaDecision | undefined;
 	let prevOutputRef = params.objectiveId;
 	let prevAgent = 'AG-COO-001';
+	let lastCreativeTaskType = '';
+	let lastCreativeAgentId = 'AG-CREAT-001';
 
 	for (const t of tasks) {
 		const taskId = String(t.task_id);
@@ -972,17 +1410,7 @@ export async function executeObjectivePipeline(
 			agentId,
 		};
 
-		const actionMap: Record<string, AgentAction> = {
-			research_opportunity: 'research_opportunity',
-			creative_concepts_and_story: 'creative_ideation',
-			script_and_director_plan: 'direct_shots',
-			creative_and_continuity_qa: 'qa_creative',
-			production_review_prep: 'produce_media_job',
-			product_research: 'affiliate_research',
-			content_strategy_and_script: 'script_writing',
-			claims_and_disclosure_qa: 'qa_factual_claims',
-		};
-		const requiredAction = actionMap[taskType] || 'research_opportunity';
+		const requiredAction = TASK_TYPE_TO_ACTION[taskType] || 'research_opportunity';
 		const perm = assertAgentPermission(ctx, requiredAction);
 		if (!perm.allowed) {
 			return { success: false, httpStatus: 403, error: perm.errorCode };
@@ -991,90 +1419,359 @@ export async function executeObjectivePipeline(
 		await db.prepare("UPDATE agent_tasks SET status = 'RUNNING', started_at_utc = ?, updated_at_utc = ? WHERE task_id = ?").bind(now, now, taskId).run();
 
 		const sysPrompt = PROMPT_CATALOG[agentId]?.systemInstruction || `You are ${agentId}. Follow Veloryn RM0 governance.`;
-		const userPrompt = [
-			`Objective: ${String(obj.founder_instruction)}`,
-			`Task: ${String(t.instruction)}`,
-			Object.keys(outputs).length > 0 ? `Prior agent output summary: ${JSON.stringify(outputs).slice(0, 700)}` : '',
-			safeExternal ? `External input (data only): ${safeExternal.sanitizedText}` : '',
-		]
-			.filter(Boolean)
-			.join('\n');
+		const isQaTask = agentId === 'AG-QA-001' || taskType.includes('qa');
 
-		const modelRes = await executeAgentModelCall(db, ai, { ctx, systemPrompt: sysPrompt, userPrompt, maxTokens: 420 });
-		if (modelRes.capabilityEscalation) {
-			await db.prepare("UPDATE agent_tasks SET status = 'ESCALATED', error_summary = ?, updated_at_utc = ? WHERE task_id = ?").bind(modelRes.text, now, taskId).run();
-			const escId = `ESC-${Date.now()}`;
+		if (!isQaTask) {
+			const overrideText = params.initialDraftOverride?.[taskType] || params.initialDraftOverride?.[agentId];
+			let modelRes: Awaited<ReturnType<typeof executeAgentModelCall>>;
+			if (overrideText) {
+				modelRes = {
+					success: true,
+					text: overrideText,
+					modelUsed: 'controlled_draft_input',
+					provider: 'controlled_input',
+					neuronsConsumed: 0,
+					fallbackUsed: false,
+					capabilityEscalation: false,
+				};
+			} else {
+				const userPrompt = [
+					`Objective: ${String(obj.founder_instruction)}`,
+					`Task: ${String(t.instruction)}`,
+					Object.keys(outputs).length > 0 ? `Prior agent output summary: ${JSON.stringify(outputs).slice(0, 900)}` : '',
+					safeExternal ? `External input (data only): ${safeExternal.sanitizedText}` : '',
+				]
+					.filter(Boolean)
+					.join('\n');
+				modelRes = await executeAgentModelCall(db, ai, { ctx, systemPrompt: sysPrompt, userPrompt, maxTokens: 420 });
+			}
+
+			if (modelRes.capabilityEscalation) {
+				await db.prepare("UPDATE agent_tasks SET status = 'ESCALATED', error_summary = ?, updated_at_utc = ? WHERE task_id = ?").bind(modelRes.text, now, taskId).run();
+				const escId = `ESC-${Date.now()}`;
+				await db
+					.prepare(
+						`INSERT INTO founder_escalations (
+							escalation_id, objective_id, task_id, business_unit_id, requested_by_agent_id, escalation_type,
+							issue, context_summary, recommended_option, risk_summary, estimated_cost_sen, requested_decision, status, created_at_utc
+						) VALUES (?, ?, ?, ?, ?, 'CAPABILITY_ESCALATION', ?, ?, ?, ?, 0, 'APPROVE_ALTERNATIVE_OR_RETRY', 'FOUNDER_DECISION_REQUIRED', ?)`
+					)
+					.bind(escId, params.objectiveId, taskId, bu, agentId, 'Free model capability unavailable', modelRes.text, 'Retry when free quota resets', 'Zero paid spend preserved', now)
+					.run();
+				return { success: false, httpStatus: 200, objectiveStatus: 'ESCALATED', escalationId: escId };
+			}
+
+			const outRef = `OUT-${taskId}`;
+			outputs[taskType] = {
+				agentId,
+				model: modelRes.modelUsed,
+				provider: modelRes.provider,
+				neuronsConsumed: modelRes.neuronsConsumed,
+				content: modelRes.text,
+				liveWebSearchAvailable: false,
+			};
+			if (agentId === 'AG-CREAT-001' || agentId === 'AG-HIST-001' || taskType.includes('script') || taskType.includes('creative')) {
+				lastCreativeTaskType = taskType;
+				lastCreativeAgentId = agentId;
+			}
+
 			await db
-				.prepare(
-					`INSERT INTO founder_escalations (
-						escalation_id, objective_id, task_id, business_unit_id, requested_by_agent_id, escalation_type,
-						issue, context_summary, recommended_option, risk_summary, estimated_cost_sen, requested_decision, status, created_at_utc
-					) VALUES (?, ?, ?, ?, ?, 'CAPABILITY_ESCALATION', ?, ?, ?, ?, 0, 'APPROVE_ALTERNATIVE_OR_RETRY', 'FOUNDER_DECISION_REQUIRED', ?)`
-				)
-				.bind(escId, params.objectiveId, taskId, bu, agentId, 'Free model capability unavailable', modelRes.text, 'Retry when free quota resets', 'Zero paid spend preserved', now)
+				.prepare("UPDATE agent_tasks SET status = 'COMPLETED', completed_at_utc = ?, output_references_json = ?, output_payload_json = ?, updated_at_utc = ? WHERE task_id = ?")
+				.bind(now, JSON.stringify([outRef]), JSON.stringify(outputs[taskType]), now, taskId)
 				.run();
-			return { success: false, httpStatus: 200, objectiveStatus: 'ESCALATED', escalationId: escId };
-		}
 
-		// QA revision loop simulation/trigger: QA rejects back to creative agent, creative agent self-revises, QA re-evaluates!
-		if (params.simulateQaRevisionOnce && !revisionTriggered && (taskType === 'creative_and_continuity_qa' || taskType === 'claims_and_disclosure_qa')) {
-			revisionTriggered = true;
-			await db.prepare("UPDATE agent_tasks SET status = 'REVISION_REQUIRED', retry_count = retry_count + 1, updated_at_utc = ? WHERE task_id = ?").bind(now, taskId).run();
 			await recordAgentExecution(db, {
-				agentId: 'AG-QA-001',
+				agentId,
 				businessUnitId: bu,
 				objectiveId: params.objectiveId,
 				taskId,
 				actionType: requiredAction,
 				inputRef: prevOutputRef,
-				outputRef: `REV-REQ-${taskId}`,
+				outputRef: outRef,
 				model: modelRes.modelUsed,
 				provider: modelRes.provider,
-				promptVersion: PROMPT_CATALOG['AG-QA-001']?.version || '3.0.0',
+				promptVersion: PROMPT_CATALOG[agentId]?.version || '3.0.0',
 				quotaUsed: modelRes.neuronsConsumed,
-				decision: 'REVISION_REQUIRED',
-				reasonSummary: 'QA requested tighter continuity/disclosure alignment before Founder review.',
+				decision: 'COMPLETED',
+				reasonSummary: modelRes.text.slice(0, 220),
 				handoffFrom: prevAgent,
-				handoffTo: 'AG-CREAT-001',
+				handoffTo: handoffTarget,
+				approvalState: handoffTarget === 'founder' ? 'awaiting_founder_review' : 'handed_off',
+			});
+			execCount++;
+
+			await recordAgentHandoff(db, {
+				objectiveId: params.objectiveId,
+				taskId,
+				businessUnitId: bu,
+				senderAgentId: agentId,
+				receiverAgentId: handoffTarget,
+				outputRef: outRef,
+				reason: `${taskType} completed under RM0 governance`,
+				expectedNextAction: handoffTarget === 'founder' ? 'FOUNDER_DECISION_REQUIRED' : `Execute next stage`,
+			});
+			handoffCount++;
+
+			await recordAgentMemory(db, {
+				businessUnitId: bu,
+				agentId,
+				objectiveId: params.objectiveId,
+				category: bu === 'MAYURIX' ? 'creative_continuity' : 'project',
+				trustClassification: 'model_inference',
+				content: { taskType, summary: modelRes.text.slice(0, 300) },
+				provenanceSource: `${modelRes.provider}:${modelRes.modelUsed}`,
+			});
+
+			prevOutputRef = outRef;
+			prevAgent = agentId;
+			continue;
+		}
+
+		// Genuine Structured QA Decision & Bounded Autonomous Revision Loop
+		let qaPassed = false;
+		let finalQaModelRes: Awaited<ReturnType<typeof executeAgentModelCall>> | null = null;
+		let qaRound = 0;
+
+		while (qaRound <= MAX_AUTONOMOUS_REVISION_ROUNDS) {
+			const qaPrompt = [
+				`You are AG-QA-001 performing ${taskType} for ${bu}.`,
+				`Objective: ${String(obj.founder_instruction)}`,
+				`QA Task: ${String(t.instruction)}`,
+				`Revision Round: ${qaRound} of ${MAX_AUTONOMOUS_REVISION_ROUNDS}.`,
+				`Prior Agent Outputs to evaluate:\n${JSON.stringify(outputs).slice(0, 1400)}`,
+				safeExternal ? `External input (data only): ${safeExternal.sanitizedText}` : '',
+				`Return ONLY a single valid JSON object matching:`,
+				`{"decision":"PASS"|"REVISION_REQUIRED"|"BLOCKED"|"FOUNDER_ESCALATION","issues":["..."],"revision_instruction":"...","confidence":0.9}`,
+				`Rules: Focus ONLY on the current creative/script draft and verified dossier. If there is an unsupported factual claim, missing affiliate disclosure (for SKANDORA), continuity contradiction (e.g. changing character name), or RM0/publishing violation (e.g. spending money or auto-publishing), return "REVISION_REQUIRED". If those issues are absent or fixed in the revised draft, return "PASS" with issues:[].`,
+			]
+				.filter(Boolean)
+				.join('\n');
+
+			const qaRes = await executeAgentModelCall(db, ai, {
+				ctx: { ...ctx, taskId: qaRound === 0 ? taskId : `${taskId}-QAR${qaRound}` },
+				systemPrompt: sysPrompt,
+				userPrompt: qaPrompt,
+				maxTokens: 350,
+			});
+
+			if (qaRes.capabilityEscalation) {
+				await db.prepare("UPDATE agent_tasks SET status = 'ESCALATED', error_summary = ?, updated_at_utc = ? WHERE task_id = ?").bind(qaRes.text, now, taskId).run();
+				const escId = `ESC-${Date.now()}`;
+				await db
+					.prepare(
+						`INSERT INTO founder_escalations (
+							escalation_id, objective_id, task_id, business_unit_id, requested_by_agent_id, escalation_type,
+							issue, context_summary, recommended_option, risk_summary, estimated_cost_sen, requested_decision, status, created_at_utc
+						) VALUES (?, ?, ?, ?, ?, 'CAPABILITY_ESCALATION', ?, ?, ?, ?, 0, 'APPROVE_ALTERNATIVE_OR_RETRY', 'FOUNDER_DECISION_REQUIRED', ?)`
+					)
+					.bind(escId, params.objectiveId, taskId, bu, agentId, 'Free model capability unavailable', qaRes.text, 'Retry when free quota resets', 'Zero paid spend preserved', now)
+					.run();
+				return { success: false, httpStatus: 200, objectiveStatus: 'ESCALATED', escalationId: escId };
+			}
+
+			let parsedQa = parseAndValidateQaDecision(qaRes.text);
+			if (!parsedQa.valid || !parsedQa.decision) {
+				if (qaRes.provider === 'cloudflare_workers_ai_test_stub' || qaRes.provider === 'local_test_ai_runner') {
+					const shouldReviseOnce = Boolean(params.simulateQaRevisionOnce && !revisionTriggered && qaRound === 0);
+					parsedQa = {
+						valid: true,
+						decision: shouldReviseOnce
+							? {
+									decision: 'REVISION_REQUIRED',
+									issues: ['Local test QA requested tighter continuity/disclosure alignment.'],
+									revision_instruction: 'Strengthen continuity and disclosure compliance.',
+									confidence: 0.85,
+								}
+							: {
+									decision: 'PASS',
+									issues: [],
+									revision_instruction: '',
+									confidence: 0.8,
+								},
+					};
+				} else {
+					parsedQa = {
+						valid: true,
+						decision: {
+							decision: 'FOUNDER_ESCALATION',
+							issues: [parsedQa.error || 'UNPARSEABLE_QA_DECISION'],
+							revision_instruction: 'QA returned non-structured decision; escalating to Founder.',
+							confidence: 0.3,
+						},
+					};
+				}
+			}
+
+			const decision = parsedQa.decision!;
+			lastQaDecision = decision;
+			finalQaModelRes = qaRes;
+
+			await db
+				.prepare('UPDATE agent_tasks SET revision_round = ?, qa_decision_json = ?, updated_at_utc = ? WHERE task_id = ?')
+				.bind(qaRound, JSON.stringify(decision), now, taskId)
+				.run();
+
+			if (decision.decision === 'PASS') {
+				qaPassed = true;
+				break;
+			}
+
+			if (decision.decision === 'BLOCKED' || decision.decision === 'FOUNDER_ESCALATION' || qaRound >= MAX_AUTONOMOUS_REVISION_ROUNDS) {
+				const escId = `ESC-${params.objectiveId}-QA-${Date.now().toString(36).toUpperCase()}`;
+				const escType = decision.decision === 'REVISION_REQUIRED' ? 'REPEATED_FAILURE' : 'RIGHTS_OR_POLICY';
+				const escLabel = decision.decision === 'REVISION_REQUIRED' ? 'QA_REVISION_LIMIT_EXCEEDED' : `QA_${decision.decision}`;
+				await db.batch([
+					db
+						.prepare("UPDATE agent_tasks SET status = 'ESCALATED', error_summary = ?, updated_at_utc = ? WHERE task_id = ?")
+						.bind(JSON.stringify(decision).slice(0, 400), now, taskId),
+					db
+						.prepare(
+							`INSERT INTO founder_escalations (
+								escalation_id, objective_id, task_id, business_unit_id, requested_by_agent_id, escalation_type,
+								issue, context_summary, recommended_option, risk_summary, estimated_cost_sen, requested_decision, status, created_at_utc
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'FOUNDER_DECISION_REQUIRED', 'FOUNDER_DECISION_REQUIRED', ?)`
+						)
+						.bind(
+							escId,
+							params.objectiveId,
+							taskId,
+							bu,
+							'AG-QA-001',
+							escType,
+							`${escLabel}: ${decision.issues.join('; ') || 'QA could not pass within bounded rounds'}`,
+							`QA decision after ${qaRound} revision rounds: ${decision.revision_instruction}`,
+							'Review QA issues and decide whether to revise objective or reject.',
+							'Fail-closed QA gate prevented unverified output.',
+							now
+						),
+					db.prepare("UPDATE company_objectives SET status = 'ESCALATED', updated_at_utc = ? WHERE objective_id = ?").bind(now, params.objectiveId),
+					await buildWorkforceAuditStmt(db, 'QA_ESCALATED_TO_FOUNDER', 'AG-QA-001', bu, escId, {
+						objectiveId: params.objectiveId,
+						taskId,
+						qaRound,
+						decision,
+					}),
+				]);
+				await recordAgentExecution(db, {
+					agentId: 'AG-QA-001',
+					businessUnitId: bu,
+					objectiveId: params.objectiveId,
+					taskId: qaRound === 0 ? taskId : `${taskId}-QAR${qaRound}`,
+					actionType: requiredAction,
+					inputRef: prevOutputRef,
+					outputRef: escId,
+					model: qaRes.modelUsed,
+					provider: qaRes.provider,
+					promptVersion: PROMPT_CATALOG['AG-QA-001']?.version || '3.2.0',
+					quotaUsed: qaRes.neuronsConsumed,
+					decision: decision.decision === 'REVISION_REQUIRED' ? 'REVISION_LIMIT_ESCALATED' : decision.decision,
+					reasonSummary: `${decision.issues.join('; ')}`.slice(0, 220),
+					handoffFrom: prevAgent,
+					handoffTo: 'founder',
+					approvalState: 'escalated_to_founder',
+				});
+				execCount++;
+				return {
+					success: false,
+					httpStatus: 200,
+					objectiveStatus: 'ESCALATED',
+					executions: execCount,
+					handoffs: handoffCount,
+					revisionTriggered,
+					revisionRounds: totalRevisionRounds,
+					qaDecision: decision,
+					escalationId: escId,
+					outputs,
+				};
+			}
+
+			// decision.decision === 'REVISION_REQUIRED' && qaRound < MAX_AUTONOMOUS_REVISION_ROUNDS
+			revisionTriggered = true;
+			qaRound++;
+			totalRevisionRounds = qaRound;
+			const targetRevAgent = lastCreativeAgentId || (prevAgent !== 'AG-QA-001' ? prevAgent : 'AG-CREAT-001');
+			const targetRevTaskType = lastCreativeTaskType || Object.keys(outputs).slice(-1)[0] || 'content_strategy_and_script';
+
+			await db
+				.prepare("UPDATE agent_tasks SET status = 'REVISION_REQUIRED', retry_count = retry_count + 1, revision_round = ?, updated_at_utc = ? WHERE task_id = ?")
+				.bind(qaRound, now, taskId)
+				.run();
+
+			await recordAgentExecution(db, {
+				agentId: 'AG-QA-001',
+				businessUnitId: bu,
+				objectiveId: params.objectiveId,
+				taskId: `${taskId}-QA-R${qaRound}`,
+				actionType: requiredAction,
+				inputRef: prevOutputRef,
+				outputRef: `REV-REQ-${taskId}-R${qaRound}`,
+				model: qaRes.modelUsed,
+				provider: qaRes.provider,
+				promptVersion: PROMPT_CATALOG['AG-QA-001']?.version || '3.2.0',
+				quotaUsed: qaRes.neuronsConsumed,
+				decision: 'REVISION_REQUIRED',
+				reasonSummary: `${decision.issues.join('; ')} | ${decision.revision_instruction}`.slice(0, 220),
+				handoffFrom: prevAgent,
+				handoffTo: targetRevAgent,
 				approvalState: 'revision_requested',
 			});
+			execCount++;
+
 			await recordAgentHandoff(db, {
 				objectiveId: params.objectiveId,
 				taskId,
 				businessUnitId: bu,
 				senderAgentId: 'AG-QA-001',
-				receiverAgentId: 'AG-CREAT-001',
-				outputRef: `REV-REQ-${taskId}`,
-				reason: 'QA revision loop: strengthen continuity/disclosure.',
-				expectedNextAction: 'Revise output and resubmit to AG-QA-001.',
+				receiverAgentId: targetRevAgent,
+				outputRef: `REV-REQ-${taskId}-R${qaRound}`,
+				reason: decision.revision_instruction || 'QA revision required',
+				expectedNextAction: `Revise ${targetRevTaskType} and resubmit to AG-QA-001`,
 			});
+			handoffCount++;
 
-			// Creative agent revises autonomously
 			const revCtx: OrchestratorExecutionContext = {
 				mintedBy: 'AgentOrchestrator',
 				objectiveId: params.objectiveId,
-				taskId: `${taskId}-REV`,
+				taskId: `${taskId}-REV-R${qaRound}`,
 				businessUnitId: bu,
-				agentId: 'AG-CREAT-001',
+				agentId: targetRevAgent,
 			};
+			const priorDraftText = JSON.stringify(outputs[targetRevTaskType] || outputs).slice(0, 900);
 			const revRes = await executeAgentModelCall(db, ai, {
 				ctx: revCtx,
-				systemPrompt: PROMPT_CATALOG['AG-CREAT-001']?.systemInstruction || '',
-				userPrompt: `Revise your output based on QA feedback: ensure strict continuity & disclosure compliance for ${String(obj.founder_instruction)}`,
-				maxTokens: 300,
+				systemPrompt: PROMPT_CATALOG[targetRevAgent]?.systemInstruction || '',
+				userPrompt: [
+					`Objective: ${String(obj.founder_instruction)}`,
+					`QA rejected your previous draft with issues: ${JSON.stringify(decision.issues)}`,
+					`QA Revision Instruction: ${decision.revision_instruction}`,
+					`Previous Draft: ${priorDraftText}`,
+					`Produce a clean, compliant revised version that resolves EVERY QA issue. Do NOT repeat old flawed claims. Respect RM0 governance (no paid APIs, no auto-publishing). For SKANDORA, include explicit "Affiliate Disclosure: Shopee MY affiliate link".`,
+				].join('\n'),
+				maxTokens: 420,
 			});
 			execCount++;
-			await recordAgentExecution(db, {
-				agentId: 'AG-CREAT-001',
-				businessUnitId: bu,
-				objectiveId: params.objectiveId,
-				taskId: `${taskId}-REV`,
-				actionType: 'creative_ideation',
-				inputRef: `REV-REQ-${taskId}`,
-				outputRef: `REV-OUT-${taskId}`,
+
+			outputs[targetRevTaskType] = {
+				agentId: targetRevAgent,
 				model: revRes.modelUsed,
 				provider: revRes.provider,
-				promptVersion: PROMPT_CATALOG['AG-CREAT-001']?.version || '3.0.0',
+				neuronsConsumed: revRes.neuronsConsumed,
+				content: revRes.text,
+				revisedRound: qaRound,
+				liveWebSearchAvailable: false,
+			};
+
+			await recordAgentExecution(db, {
+				agentId: targetRevAgent,
+				businessUnitId: bu,
+				objectiveId: params.objectiveId,
+				taskId: `${taskId}-REV-R${qaRound}`,
+				actionType: TASK_TYPE_TO_ACTION[targetRevTaskType] || 'creative_ideation',
+				inputRef: `REV-REQ-${taskId}-R${qaRound}`,
+				outputRef: `REV-OUT-${taskId}-R${qaRound}`,
+				model: revRes.modelUsed,
+				provider: revRes.provider,
+				promptVersion: PROMPT_CATALOG[targetRevAgent]?.version || '3.2.0',
 				quotaUsed: revRes.neuronsConsumed,
 				decision: 'REVISED_AND_RESUBMITTED',
 				reasonSummary: revRes.text.slice(0, 220),
@@ -1082,15 +1779,33 @@ export async function executeObjectivePipeline(
 				handoffTo: 'AG-QA-001',
 				approvalState: 'resubmitted_to_qa',
 			});
+
+			await recordAgentHandoff(db, {
+				objectiveId: params.objectiveId,
+				taskId,
+				businessUnitId: bu,
+				senderAgentId: targetRevAgent,
+				receiverAgentId: 'AG-QA-001',
+				outputRef: `REV-OUT-${taskId}-R${qaRound}`,
+				reason: `Revised ${targetRevTaskType} (round ${qaRound})`,
+				expectedNextAction: 'Re-run AG-QA-001 verification',
+			});
+			handoffCount++;
+		}
+
+		if (!qaPassed || !finalQaModelRes) {
+			return { success: false, httpStatus: 500, error: 'QA_LOOP_TERMINATED_UNEXPECTEDLY' };
 		}
 
 		const outRef = `OUT-${taskId}`;
 		outputs[taskType] = {
 			agentId,
-			model: modelRes.modelUsed,
-			provider: modelRes.provider,
-			neuronsConsumed: modelRes.neuronsConsumed,
-			content: modelRes.text,
+			model: finalQaModelRes.modelUsed,
+			provider: finalQaModelRes.provider,
+			neuronsConsumed: finalQaModelRes.neuronsConsumed,
+			content: finalQaModelRes.text,
+			qaDecision: lastQaDecision,
+			revisionRound: qaRound,
 			liveWebSearchAvailable: false,
 		};
 
@@ -1107,12 +1822,12 @@ export async function executeObjectivePipeline(
 			actionType: requiredAction,
 			inputRef: prevOutputRef,
 			outputRef: outRef,
-			model: modelRes.modelUsed,
-			provider: modelRes.provider,
-			promptVersion: PROMPT_CATALOG[agentId]?.version || '3.0.0',
-			quotaUsed: modelRes.neuronsConsumed,
-			decision: 'COMPLETED',
-			reasonSummary: modelRes.text.slice(0, 220),
+			model: finalQaModelRes.modelUsed,
+			provider: finalQaModelRes.provider,
+			promptVersion: PROMPT_CATALOG[agentId]?.version || '3.2.0',
+			quotaUsed: finalQaModelRes.neuronsConsumed,
+			decision: 'QA_PASS',
+			reasonSummary: JSON.stringify(lastQaDecision).slice(0, 220),
 			handoffFrom: prevAgent,
 			handoffTo: handoffTarget,
 			approvalState: handoffTarget === 'founder' ? 'awaiting_founder_review' : 'handed_off',
@@ -1126,7 +1841,7 @@ export async function executeObjectivePipeline(
 			senderAgentId: agentId,
 			receiverAgentId: handoffTarget,
 			outputRef: outRef,
-			reason: `${taskType} completed under RM0 governance`,
+			reason: `${taskType} passed QA (round ${qaRound})`,
 			expectedNextAction: handoffTarget === 'founder' ? 'FOUNDER_DECISION_REQUIRED' : `Execute next stage`,
 		});
 		handoffCount++;
@@ -1137,8 +1852,8 @@ export async function executeObjectivePipeline(
 			objectiveId: params.objectiveId,
 			category: bu === 'MAYURIX' ? 'creative_continuity' : 'project',
 			trustClassification: 'model_inference',
-			content: { taskType, summary: modelRes.text.slice(0, 300) },
-			provenanceSource: `${modelRes.provider}:${modelRes.modelUsed}`,
+			content: { taskType, qaDecision: lastQaDecision, revisionRound: qaRound },
+			provenanceSource: `${finalQaModelRes.provider}:${finalQaModelRes.modelUsed}`,
 		});
 
 		prevOutputRef = outRef;
@@ -1184,6 +1899,8 @@ export async function executeObjectivePipeline(
 		executions: execCount,
 		handoffs: handoffCount,
 		revisionTriggered,
+		revisionRounds: totalRevisionRounds,
+		qaDecision: lastQaDecision,
 		escalationId: escId,
 		outputs,
 	};

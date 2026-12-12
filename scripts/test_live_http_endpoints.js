@@ -57,6 +57,11 @@ import {
   assertAgentPermission,
   wrapUntrustedExternalInput,
   executeAgentModelCall,
+  validateCooPlan,
+  parseAndValidateQaDecision,
+  createCompanyObjective,
+  executeObjectivePipeline,
+  MAX_AUTONOMOUS_REVISION_ROUNDS,
 } from '../dist/apps/api/src/agent_workforce_runtime.js';
 import {
   AiMediaBudgetGuard,
@@ -8091,6 +8096,239 @@ async function runTestSuite() {
       ccBody.externalSpendMyrSen !== 0
     ) {
       throw new Error(`Unexpected Command Center snapshot: ${JSON.stringify(ccBody)}`);
+    }
+  });
+
+  await assertCase('T-MVP3-R2-01: COO AI structured planning (AI_GENERATED) vs SAFE_FALLBACK & plan_hash', async () => {
+    const aiPlanA = {
+      objective_summary: 'Cosmic Lighthouse micro-thriller concept and director package',
+      tasks: [
+        { sequence: 1, recommended_agent_id: 'AG-STRAT-001', task_type: 'research_opportunity', instruction: 'Analyze cosmic mystery Shorts hook pacing.', dependencies: [], requires_qa: true, handoff_target: 'AG-CREAT-001' },
+        { sequence: 2, recommended_agent_id: 'AG-CREAT-001', task_type: 'creative_concepts_and_story', instruction: 'Develop 3 Cosmic Lighthouse story concepts.', dependencies: [1], requires_qa: true, handoff_target: 'AG-QA-001' },
+        { sequence: 3, recommended_agent_id: 'AG-QA-001', task_type: 'creative_and_continuity_qa', instruction: 'Verify creative continuity and RM0 compliance.', dependencies: [2], requires_qa: true, handoff_target: 'founder' },
+      ],
+      founder_escalation_required: false,
+      reasoning_summary: 'Focused 3-step cosmic thriller pipeline.',
+    };
+    const aiPlanB = {
+      objective_summary: 'Deep-sea bio-luminescent documentary-fiction episode',
+      tasks: [
+        { sequence: 1, recommended_agent_id: 'AG-CREAT-001', task_type: 'creative_concepts_and_story', instruction: 'Draft abyssal trench world bible.', dependencies: [], requires_qa: true, handoff_target: 'AG-HIST-001' },
+        { sequence: 2, recommended_agent_id: 'AG-HIST-001', task_type: 'script_and_director_plan', instruction: 'Write shot plan for abyssal submarine.', dependencies: [1], requires_qa: true, handoff_target: 'AG-QA-001' },
+        { sequence: 3, recommended_agent_id: 'AG-QA-001', task_type: 'creative_and_continuity_qa', instruction: 'Run continuity QA.', dependencies: [2], requires_qa: true, handoff_target: 'AG-PROD-001' },
+        { sequence: 4, recommended_agent_id: 'AG-PROD-001', task_type: 'production_review_prep', instruction: 'Assemble RM0 review package.', dependencies: [3], requires_qa: false, handoff_target: 'founder' },
+      ],
+      founder_escalation_required: false,
+      reasoning_summary: '4-step abyssal world-first pipeline.',
+    };
+
+    const fakeAiA = { run: async () => ({ response: JSON.stringify(aiPlanA) }) };
+    const fakeAiB = { run: async () => ({ response: JSON.stringify(aiPlanB) }) };
+    const fakeAiBad = { run: async () => ({ response: 'not json at all' }) };
+
+    const resA = await createCompanyObjective(d1Adapter, fakeAiA, {
+      businessUnitId: 'MAYURIX',
+      founderInstruction: 'Create Cosmic Lighthouse thriller',
+      actorId: 'founder@veloryn.test',
+    });
+    const resB = await createCompanyObjective(d1Adapter, fakeAiB, {
+      businessUnitId: 'MAYURIX',
+      founderInstruction: 'Create Abyssal Trench sci-fi short',
+      actorId: 'founder@veloryn.test',
+    });
+    const resBad = await createCompanyObjective(d1Adapter, fakeAiBad, {
+      businessUnitId: 'MAYURIX',
+      founderInstruction: 'Fallback test on unparseable COO output',
+      actorId: 'founder@veloryn.test',
+    });
+    const resNoAi = await createCompanyObjective(d1Adapter, undefined, {
+      businessUnitId: 'SKANDORA',
+      founderInstruction: 'Fallback test without AI binding',
+      actorId: 'founder@veloryn.test',
+    });
+
+    if (
+      resA.objective?.planningMode !== 'AI_GENERATED' ||
+      resB.objective?.planningMode !== 'AI_GENERATED' ||
+      resA.tasks?.length !== 3 ||
+      resB.tasks?.length !== 4 ||
+      resA.objective?.planHash === resB.objective?.planHash ||
+      String(resA.objective?.planHash || '').length !== 64 ||
+      resBad.objective?.planningMode !== 'SAFE_FALLBACK' ||
+      resNoAi.objective?.planningMode !== 'SAFE_FALLBACK'
+    ) {
+      throw new Error(`COO planning mode mismatch: A=${JSON.stringify(resA.objective)} B=${JSON.stringify(resB.objective)} Bad=${JSON.stringify(resBad.objective)}`);
+    }
+  });
+
+  await assertCase('T-MVP3-R2-02: Deterministic COO plan governance & cycle/scope validation', async () => {
+    const unknownAgent = validateCooPlan({
+      objective_summary: 'x', reasoning_summary: 'y', founder_escalation_required: false,
+      tasks: [{ sequence: 1, recommended_agent_id: 'AG-FAKE-999', task_type: 'research_opportunity', instruction: 'do x', dependencies: [], requires_qa: true, handoff_target: 'founder' }],
+    }, 'MAYURIX');
+    const crossBu = validateCooPlan({
+      objective_summary: 'x', reasoning_summary: 'y', founder_escalation_required: false,
+      tasks: [{ sequence: 1, recommended_agent_id: 'AG-AFF-001', task_type: 'product_research', instruction: 'do x', dependencies: [], requires_qa: true, handoff_target: 'founder' }],
+    }, 'MAYURIX');
+    const disallowedAction = validateCooPlan({
+      objective_summary: 'x', reasoning_summary: 'y', founder_escalation_required: false,
+      tasks: [{ sequence: 1, recommended_agent_id: 'AG-CREAT-001', task_type: 'finance_governance_check', instruction: 'do x', dependencies: [], requires_qa: true, handoff_target: 'founder' }],
+    }, 'MAYURIX');
+    const forbiddenTerm = validateCooPlan({
+      objective_summary: 'x', reasoning_summary: 'y', founder_escalation_required: false,
+      tasks: [{ sequence: 1, recommended_agent_id: 'AG-CREAT-001', task_type: 'creative_concepts_and_story', instruction: 'Please publish_publicly to TikTok immediately', dependencies: [], requires_qa: true, handoff_target: 'founder' }],
+    }, 'MAYURIX');
+    const cyclePlan = validateCooPlan({
+      objective_summary: 'x', reasoning_summary: 'y', founder_escalation_required: false,
+      tasks: [
+        { sequence: 1, recommended_agent_id: 'AG-STRAT-001', task_type: 'research_opportunity', instruction: 'step 1', dependencies: [2], requires_qa: true, handoff_target: 'AG-CREAT-001' },
+        { sequence: 2, recommended_agent_id: 'AG-CREAT-001', task_type: 'creative_concepts_and_story', instruction: 'step 2', dependencies: [1], requires_qa: true, handoff_target: 'founder' },
+      ],
+    }, 'MAYURIX');
+    const tooManyTasks = validateCooPlan({
+      objective_summary: 'x', reasoning_summary: 'y', founder_escalation_required: false,
+      tasks: Array.from({ length: 9 }, (_, i) => ({
+        sequence: i + 1, recommended_agent_id: 'AG-CREAT-001', task_type: 'creative_concepts_and_story', instruction: `step ${i + 1}`, dependencies: [], requires_qa: true, handoff_target: 'founder',
+      })),
+    }, 'MAYURIX');
+
+    if (
+      unknownAgent.valid || !String(unknownAgent.reason).includes('UNKNOWN_AGENT_ID') ||
+      crossBu.valid || !String(crossBu.reason).includes('CROSS_BU_AGENT_SCOPE_VIOLATION') ||
+      disallowedAction.valid || !String(disallowedAction.reason).includes('AGENT_ACTION_NOT_ALLOWED') ||
+      forbiddenTerm.valid || !String(forbiddenTerm.reason).includes('FORBIDDEN_GOVERNANCE_ACTION') ||
+      cyclePlan.valid || !String(cyclePlan.reason).includes('DEPENDENCY_CYCLE_DETECTED') ||
+      tooManyTasks.valid || !String(tooManyTasks.reason).includes('MAX_TASK_COUNT_EXCEEDED')
+    ) {
+      throw new Error(`COO validation failed to reject invalid plans: ${JSON.stringify({ unknownAgent, crossBu, disallowedAction, forbiddenTerm, cyclePlan, tooManyTasks })}`);
+    }
+  });
+
+  await assertCase('T-MVP3-R2-03: Genuine structured QA revision loop (Mayurix & Skandora) without simulation flag', async () => {
+    const badJsonQa = parseAndValidateQaDecision('looks good');
+    const emptyRevision = parseAndValidateQaDecision(JSON.stringify({ decision: 'REVISION_REQUIRED', issues: [], revision_instruction: '', confidence: 0.5 }));
+    if (badJsonQa.valid || emptyRevision.valid) {
+      throw new Error('QA parser should fail closed on non-JSON or empty revision instruction');
+    }
+
+    // Skandora objective where initial creative draft contains unsupported claim "0-100% in 30 minutes"
+    let qaCalls = 0;
+    const skandoraAi = {
+      run: async (_model, opts) => {
+        const promptText = JSON.stringify(opts?.messages || []);
+        if (promptText.includes('Decompose this SKANDORA objective')) {
+          return {
+            response: JSON.stringify({
+              objective_summary: 'Skandora GaN charger Claims QA test',
+              tasks: [
+                { sequence: 1, recommended_agent_id: 'AG-AFF-001', task_type: 'product_research', instruction: 'Verify GaN charger dossier (no 30-min claim).', dependencies: [], requires_qa: true, handoff_target: 'AG-CREAT-001' },
+                { sequence: 2, recommended_agent_id: 'AG-CREAT-001', task_type: 'content_strategy_and_script', instruction: 'Write script with disclosure.', dependencies: [1], requires_qa: true, handoff_target: 'AG-QA-001' },
+                { sequence: 3, recommended_agent_id: 'AG-QA-001', task_type: 'claims_and_disclosure_qa', instruction: 'Verify all claims against dossier.', dependencies: [2], requires_qa: true, handoff_target: 'founder' },
+              ],
+              founder_escalation_required: false,
+              reasoning_summary: 'Skandora Claims QA loop test.',
+            }),
+          };
+        }
+        if (promptText.includes('performing claims_and_disclosure_qa')) {
+          qaCalls++;
+          if (qaCalls === 1 && promptText.includes('0-100% in 30 minutes')) {
+            return {
+              response: JSON.stringify({
+                decision: 'REVISION_REQUIRED',
+                issues: ['Unsupported charging speed claim: "0-100% in 30 minutes" is not in verified dossier'],
+                revision_instruction: 'Remove "0-100% in 30 minutes" and state only verified 65W PD support.',
+                confidence: 0.94,
+              }),
+            };
+          }
+          return {
+            response: JSON.stringify({
+              decision: 'PASS',
+              issues: [],
+              revision_instruction: '',
+              confidence: 0.96,
+            }),
+          };
+        }
+        if (promptText.includes('QA rejected your previous draft')) {
+          return { response: 'Verified 65W GaN USB-C charger with Shopee MY affiliate disclosure. #affiliatelink' };
+        }
+        return { response: 'Verified dossier: 65W GaN USB-C PD charger, 3 ports, Shopee MY.' };
+      },
+    };
+
+    const created = await createCompanyObjective(d1Adapter, skandoraAi, {
+      businessUnitId: 'SKANDORA',
+      founderInstruction: 'Produce Skandora GaN charger review script',
+      actorId: 'founder@veloryn.test',
+    });
+    const runRes = await executeObjectivePipeline(d1Adapter, skandoraAi, {
+      objectiveId: String(created.objective?.objectiveId),
+      initialDraftOverride: {
+        content_strategy_and_script: 'This 65W GaN charger charges 0-100% in 30 minutes! Buy now.',
+      },
+    });
+
+    if (
+      !runRes.success ||
+      runRes.objectiveStatus !== 'READY_FOR_FOUNDER' ||
+      runRes.revisionTriggered !== true ||
+      runRes.revisionRounds !== 1 ||
+      qaCalls !== 2 ||
+      runRes.qaDecision?.decision !== 'PASS'
+    ) {
+      throw new Error(`Expected genuine QA revision loop to catch & pass in 1 round, got: ${JSON.stringify({ runRes, qaCalls })}`);
+    }
+  });
+
+  await assertCase('T-MVP3-R2-04: Bounded QA revision limit escalation & fail-closed BLOCKED handling', async () => {
+    const alwaysRejectAi = {
+      run: async (_model, opts) => {
+        const promptText = JSON.stringify(opts?.messages || []);
+        if (promptText.includes('Decompose this MAYURIX objective')) {
+          return {
+            response: JSON.stringify({
+              objective_summary: 'Bounded QA escalation test',
+              tasks: [
+                { sequence: 1, recommended_agent_id: 'AG-CREAT-001', task_type: 'creative_concepts_and_story', instruction: 'Draft story.', dependencies: [], requires_qa: true, handoff_target: 'AG-QA-001' },
+                { sequence: 2, recommended_agent_id: 'AG-QA-001', task_type: 'creative_and_continuity_qa', instruction: 'Run QA.', dependencies: [1], requires_qa: true, handoff_target: 'founder' },
+              ],
+              founder_escalation_required: false,
+              reasoning_summary: '2-task bounded loop test.',
+            }),
+          };
+        }
+        if (promptText.includes('performing creative_and_continuity_qa')) {
+          return {
+            response: JSON.stringify({
+              decision: 'REVISION_REQUIRED',
+              issues: ['Persistent continuity error'],
+              revision_instruction: 'Fix continuity error.',
+              confidence: 0.91,
+            }),
+          };
+        }
+        return { response: 'Draft output' };
+      },
+    };
+
+    const created = await createCompanyObjective(d1Adapter, alwaysRejectAi, {
+      businessUnitId: 'MAYURIX',
+      founderInstruction: 'Test bounded QA exhaustion escalation',
+      actorId: 'founder@veloryn.test',
+    });
+    const runRes = await executeObjectivePipeline(d1Adapter, alwaysRejectAi, {
+      objectiveId: String(created.objective?.objectiveId),
+    });
+
+    if (
+      runRes.success !== false ||
+      runRes.objectiveStatus !== 'ESCALATED' ||
+      runRes.revisionRounds !== MAX_AUTONOMOUS_REVISION_ROUNDS ||
+      !runRes.escalationId
+    ) {
+      throw new Error(`Expected bounded QA escalation after ${MAX_AUTONOMOUS_REVISION_ROUNDS} rounds, got: ${JSON.stringify(runRes)}`);
     }
   });
 

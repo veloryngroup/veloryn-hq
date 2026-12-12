@@ -1793,7 +1793,45 @@ export const App: React.FC = () => {
 
 					<div className="card">
 						<div className="card-header">
-							<h3 className="card-title">Agent Execution Attribution & Handoffs</h3>
+							<h3 className="card-title">COO Planning Mode &amp; QA Revision Status</h3>
+						</div>
+						{(commandCenter?.objectives || []).length === 0 ? (
+							<p style={{ color: "var(--text-muted)" }}>No objectives submitted yet.</p>
+						) : (
+							<div className="table-container">
+								<table>
+									<thead>
+										<tr>
+											<th>Objective</th>
+											<th>Unit</th>
+											<th>Planning Mode</th>
+											<th>Plan Hash</th>
+											<th>Status</th>
+										</tr>
+									</thead>
+									<tbody>
+										{(commandCenter?.objectives || []).slice(0, 10).map((obj) => (
+											<tr key={String(obj.objective_id)}>
+												<td>{String(obj.objective_id)}</td>
+												<td>{String(obj.business_unit_id)}</td>
+												<td>
+													<span className={`badge ${String(obj.planning_mode) === "AI_GENERATED" ? "badge-green" : "badge-amber"}`}>
+														{String(obj.planning_mode || "SAFE_FALLBACK")}
+													</span>
+												</td>
+												<td style={{ fontFamily: "monospace", fontSize: 12 }}>{String(obj.plan_hash || "-").slice(0, 12)}</td>
+												<td>{String(obj.status)}</td>
+											</tr>
+										))}
+									</tbody>
+								</table>
+							</div>
+						)}
+					</div>
+
+					<div className="card">
+						<div className="card-header">
+							<h3 className="card-title">Agent Execution Attribution &amp; Handoffs</h3>
 						</div>
 						<div className="table-container">
 							<table>
