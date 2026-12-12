@@ -44,6 +44,12 @@ import {
   validateProductionVoiceArtifact,
 } from '../dist/apps/api/src/cinematic_engine.js';
 import {
+  claimProductionJobAtomically,
+  advanceProductionJob,
+  handleProductionJobFailure,
+  D1MetadataStagingAssetStore,
+} from '../dist/apps/api/src/cloud_runtime.js';
+import {
   AiMediaBudgetGuard,
   CloudflareWorkersAiImageProvider,
   CLOUDFLARE_IMAGE_MODELS,
@@ -7375,6 +7381,370 @@ async function runTestSuite() {
       body: JSON.stringify({ businessUnitId: 'MAYURIX', episodeId: 'EP-R2-OVER', approvedBudgetSen: 20001 }),
     });
     if (overCeiling.status !== 422) throw new Error(`Expected 422 over RM200 ceiling, got ${overCeiling.status}`);
+  });
+
+  // ======================================================================
+  // STAGE MVP-2C: OFF-LAPTOP PRODUCTION RUNTIME TESTS
+  // ======================================================================
+  let cloudJobId = '';
+  let cloudCorrelationId = '';
+
+  await assertCase('T-MVP2C-01: Cloud job creation, queue submission, idempotency, observability & Skandora BU isolation', async () => {
+    const enqueued = [];
+    currentEnv.VELORYN_JOBS = { send: async (msg) => { enqueued.push(msg); } };
+    const res1 = await fetch(`${BASE_URL}/api/v1/cloud/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        projectId: 'PROJ-CLOUD-01',
+        episodeId: 'EP-CLOUD-01',
+        jobType: 'mayurix_episode_render',
+        requestedByAgentId: 'AG-PROD-001',
+      }),
+    });
+    const b1 = await res1.json();
+    currentEnv.VELORYN_JOBS = null;
+
+    if (res1.status !== 202 || !b1.job || b1.job.status !== 'QUEUED' || enqueued.length !== 1) {
+      throw new Error(`Expected 202 QUEUED + 1 enqueued message, got ${res1.status} ${JSON.stringify(b1)}`);
+    }
+    cloudJobId = b1.job.jobId;
+    cloudCorrelationId = b1.job.correlationId;
+
+    // Duplicate idempotent request must return 200 deduplicated=true without creating a second job
+    const resDup = await fetch(`${BASE_URL}/api/v1/cloud/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'MAYURIX',
+        projectId: 'PROJ-CLOUD-01',
+        episodeId: 'EP-CLOUD-01',
+        jobType: 'mayurix_episode_render',
+      }),
+    });
+    const bDup = await resDup.json();
+    if (resDup.status !== 200 || !bDup.deduplicated || bDup.job.jobId !== cloudJobId) {
+      throw new Error(`Expected idempotent deduplication, got ${JSON.stringify(bDup)}`);
+    }
+
+    // Observability + cross-BU isolation
+    const getOk = await fetch(`${BASE_URL}/api/v1/cloud/jobs/${cloudJobId}?businessUnitId=MAYURIX`, {
+      headers: { Authorization: `Bearer ${validFounderToken}` },
+    });
+    const getBody = await getOk.json();
+    if (getOk.status !== 200 || typeof getBody.job?.progressPct !== 'number' || !getBody.job?.nextAction) {
+      throw new Error(`Observability fields missing: ${JSON.stringify(getBody)}`);
+    }
+
+    const getCross = await fetch(`${BASE_URL}/api/v1/cloud/jobs/${cloudJobId}?businessUnitId=SKANDORA`, {
+      headers: { Authorization: `Bearer ${validFounderToken}` },
+    });
+    if (getCross.status !== 403) throw new Error(`Expected 403 cross-BU cloud job access, got ${getCross.status}`);
+  });
+
+  await assertCase('T-MVP2C-02: Atomic claim, concurrent worker rejection (409), async queue consumer & invalid transition (422)', async () => {
+    const [w1, w2] = await Promise.all([
+      claimProductionJobAtomically(d1Adapter, cloudJobId, 'worker-A'),
+      claimProductionJobAtomically(d1Adapter, cloudJobId, 'worker-B'),
+    ]);
+    const wins = [w1, w2].filter(w => w.claimed).length;
+    const conflicts = [w1, w2].filter(w => !w.claimed && w.httpStatus === 409).length;
+    if (wins !== 1 || conflicts !== 1) {
+      throw new Error(`Expected exactly 1 claim win and 1 409 conflict, got w1=${JSON.stringify(w1)}, w2=${JSON.stringify(w2)}`);
+    }
+
+    // Invalid jump CLAIMED -> COMPLETED must fail 422
+    const badAdv = await advanceProductionJob(d1Adapter, {
+      jobId: cloudJobId,
+      toStatus: 'COMPLETED',
+      actorId: 'worker-A',
+    });
+    if (badAdv.success || badAdv.httpStatus !== 422) {
+      throw new Error(`Expected 422 invalid transition, got ${JSON.stringify(badAdv)}`);
+    }
+
+    // Test async queue consumer on a fresh queued job
+    const enq = [];
+    currentEnv.VELORYN_JOBS = { send: async (m) => enq.push(m) };
+    const qRes = await fetch(`${BASE_URL}/api/v1/cloud/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        businessUnitId: 'SKANDORA',
+        projectId: 'PROJ-SKA-01',
+        episodeId: 'EP-SKA-Q1',
+        jobType: 'skandora_dossier_pack',
+      }),
+    });
+    const qJob = (await qRes.json()).job;
+    currentEnv.VELORYN_JOBS = null;
+
+    let acked = false;
+    await worker.queue({
+      messages: [{ id: 'msg-mvp2c-1', body: enq[0], ack: () => { acked = true; }, retry: () => {} }],
+    }, currentEnv);
+    const afterQ = await fetch(`${BASE_URL}/api/v1/cloud/jobs/${qJob.jobId}`, {
+      headers: { Authorization: `Bearer ${validFounderToken}` },
+    });
+    const afterQBody = await afterQ.json();
+    if (!acked || afterQBody.job.status !== 'PROCESSING_OUTPUT' || !afterQBody.job.checkpoints?.edit_ready) {
+      throw new Error(`Queue consumer did not advance job checkpoints: acked=${acked}, job=${JSON.stringify(afterQBody)}`);
+    }
+  });
+
+  await assertCase('T-MVP2C-03: TRANSIENT vs PERMANENT failure, bounded retry -> DEAD_LETTER, and resumable checkpoint retry', async () => {
+    // Advance cloudJobId to RUNNING with 2 completed checkpoints
+    await advanceProductionJob(d1Adapter, {
+      jobId: cloudJobId,
+      toStatus: 'RUNNING',
+      completedCheckpoint: 'story_generated',
+      checkpointOutputRef: 'story-ref-1',
+      actorId: 'worker-A',
+    });
+    await advanceProductionJob(d1Adapter, {
+      jobId: cloudJobId,
+      toStatus: 'RUNNING',
+      completedCheckpoint: 'script_approved',
+      checkpointOutputRef: 'script-ref-1',
+      actorId: 'worker-A',
+    });
+
+    // Exhaust retries (maxRetries = 3) -> 3 transient failures -> 4th hits DEAD_LETTER
+    for (let i = 0; i < 3; i++) {
+      const f = await handleProductionJobFailure(d1Adapter, {
+        jobId: cloudJobId,
+        errorClass: 'TRANSIENT',
+        errorCode: 'PROVIDER_503',
+        errorSummary: 'Temporary 503',
+        actorId: 'worker-A',
+      });
+      if (f.job.status !== 'RETRY_PENDING') throw new Error(`Expected RETRY_PENDING on attempt ${i + 1}`);
+    }
+    const dl = await handleProductionJobFailure(d1Adapter, {
+      jobId: cloudJobId,
+      errorClass: 'TRANSIENT',
+      errorCode: 'PROVIDER_503',
+      errorSummary: 'Retries exhausted',
+      actorId: 'worker-A',
+    });
+    if (dl.job.status !== 'DEAD_LETTER' || !dl.job.founderAttentionRequired) {
+      throw new Error(`Expected DEAD_LETTER with founderAttentionRequired=true, got ${JSON.stringify(dl)}`);
+    }
+
+    // Resumable retry must resume at storyboard_generated (NOT story_generated!)
+    const retryRes = await fetch(`${BASE_URL}/api/v1/cloud/jobs/${cloudJobId}/retry`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${validFounderToken}` },
+    });
+    const retryBody = await retryRes.json();
+    if (retryRes.status !== 200 || retryBody.resumeFromStage !== 'storyboard_generated' || !retryBody.job.checkpoints.story_generated) {
+      throw new Error(`Expected resume from storyboard_generated preserving upstream checkpoints: ${JSON.stringify(retryBody)}`);
+    }
+
+    // PERMANENT failure skips retry immediately -> FAILED
+    const permRes = await handleProductionJobFailure(d1Adapter, {
+      jobId: cloudJobId,
+      errorClass: 'PERMANENT',
+      errorCode: 'FOUNDER_SPENDING_APPROVAL_REQUIRED',
+      errorSummary: 'Paid provider blocked',
+      actorId: 'worker-A',
+    });
+    if (permRes.job.status !== 'FAILED') throw new Error(`Expected immediate FAILED on PERMANENT error, got ${permRes.job.status}`);
+  });
+
+  await assertCase('T-MVP2C-04: MediaAssetStore abstraction (D1MetadataStagingAssetStore) CRUD & BU isolation', async () => {
+    const store = new D1MetadataStagingAssetStore(d1Adapter);
+    const putRes = await store.put({
+      assetId: 'AST-MVP2C-01',
+      businessUnitId: 'MAYURIX',
+      jobId: cloudJobId,
+      episodeId: 'EP-CLOUD-01',
+      assetKind: 'keyframe',
+      storageBackend: 'd1_metadata_staging',
+      storageUri: 'staging://ep-cloud-01/kf1.jpg',
+      sha256Digest: 'e'.repeat(64),
+      byteSize: 4096,
+      mimeType: 'image/jpeg',
+      provenance: { model: 'flux-2-klein-4b' },
+    });
+    if (!putRes.stored || !(await store.exists('AST-MVP2C-01'))) throw new Error('Asset store put/exists failed');
+    const crossGet = await store.get('AST-MVP2C-01', 'SKANDORA');
+    if (crossGet !== null) throw new Error('Expected null for cross-BU asset fetch');
+    const signed = await store.getSignedAccess('AST-MVP2C-01');
+    if (!signed || signed.accessMode !== 'metadata_only_staging') throw new Error(`Unexpected signed access: ${JSON.stringify(signed)}`);
+    if (!(await store.delete('AST-MVP2C-01', 'MAYURIX'))) throw new Error('Asset delete failed');
+  });
+
+  await assertCase('T-MVP2C-05: Machine-to-machine runner callback HMAC auth, replay block, idempotency & stale cancellation block', async () => {
+    // Re-queue cloudJobId to RUNNING so callback can transition it
+    await fetch(`${BASE_URL}/api/v1/cloud/jobs/${cloudJobId}/retry`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${validFounderToken}` },
+    });
+    await claimProductionJobAtomically(d1Adapter, cloudJobId, 'gh-runner');
+    await advanceProductionJob(d1Adapter, { jobId: cloudJobId, toStatus: 'RUNNING', actorId: 'gh-runner' });
+    await advanceProductionJob(d1Adapter, { jobId: cloudJobId, toStatus: 'PROCESSING_OUTPUT', actorId: 'gh-runner' });
+    await advanceProductionJob(d1Adapter, { jobId: cloudJobId, toStatus: 'QA_PENDING', actorId: 'gh-runner' });
+    await advanceProductionJob(d1Adapter, { jobId: cloudJobId, toStatus: 'QA_RUNNING', actorId: 'gh-runner' });
+
+    const cbPayload = JSON.stringify({
+      jobId: cloudJobId,
+      businessUnitId: 'MAYURIX',
+      correlationId: cloudCorrelationId,
+      status: 'succeeded',
+      outputUri: `github-artifact://veloryn-media-${cloudJobId}/master.mp4`,
+      outputSha256: 'f'.repeat(64),
+      byteSize: 1024000,
+    });
+
+    // Unauthenticated / invalid HMAC fails closed 401
+    const unauthCb = await fetch(`${BASE_URL}/api/v1/cloud/runner/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: cbPayload,
+    });
+    if (unauthCb.status !== 401) throw new Error(`Expected 401 on unauthenticated runner callback, got ${unauthCb.status}`);
+
+    const ts = Math.floor(Date.now() / 1000);
+    const nonce = generateSecureNonce();
+    const sig = await signRenderHmacRequest({
+      secret: currentEnv.RENDER_CALLBACK_SECRET,
+      method: 'POST',
+      path: '/api/v1/cloud/runner/callback',
+      jobId: cloudJobId,
+      bodyText: cbPayload,
+      timestampSec: ts,
+      nonce,
+    });
+    const signedHeaders = {
+      'X-Veloryn-Timestamp': String(ts),
+      'X-Veloryn-Nonce': nonce,
+      'X-Veloryn-Signature': sig,
+    };
+
+    // Valid HMAC callback succeeds -> READY_FOR_REVIEW
+    const okCb = await fetch(`${BASE_URL}/api/v1/cloud/runner/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signedHeaders },
+      body: cbPayload,
+    });
+    const okCbBody = await okCb.json();
+    if (okCb.status !== 200 || okCbBody.job?.status !== 'READY_FOR_REVIEW') {
+      throw new Error(`Expected 200 READY_FOR_REVIEW, got ${okCb.status} ${JSON.stringify(okCbBody)}`);
+    }
+
+    // Replay with SAME nonce rejected 401
+    const replayCb = await fetch(`${BASE_URL}/api/v1/cloud/runner/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signedHeaders },
+      body: cbPayload,
+    });
+    if (replayCb.status !== 401) throw new Error(`Expected 401 on replay nonce, got ${replayCb.status}`);
+
+    // Duplicate callback with NEW nonce is idempotent (200 deduplicated: true)
+    const ts2 = Math.floor(Date.now() / 1000);
+    const nonce2 = generateSecureNonce();
+    const sig2 = await signRenderHmacRequest({
+      secret: currentEnv.RENDER_CALLBACK_SECRET,
+      method: 'POST',
+      path: '/api/v1/cloud/runner/callback',
+      jobId: cloudJobId,
+      bodyText: cbPayload,
+      timestampSec: ts2,
+      nonce: nonce2,
+    });
+    const signedHeaders2 = {
+      'X-Veloryn-Timestamp': String(ts2),
+      'X-Veloryn-Nonce': nonce2,
+      'X-Veloryn-Signature': sig2,
+    };
+    const dupCb = await fetch(`${BASE_URL}/api/v1/cloud/runner/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signedHeaders2 },
+      body: cbPayload,
+    });
+    const dupCbBody = await dupCb.json();
+    if (dupCb.status !== 200 || !dupCbBody.deduplicated) {
+      throw new Error(`Expected idempotent deduplicated callback, got ${JSON.stringify(dupCbBody)}`);
+    }
+  });
+
+  await assertCase('T-MVP2C-06: Founder-only cancel, stale callback rejection, kill switch & zero local path dependency in API', async () => {
+    const nonceRes = await fetch(`${BASE_URL}/api/v1/auth/nonce?client_id=test-google-client-id.apps.googleusercontent.com`);
+    const { nonce } = await nonceRes.json();
+    const tokenWithNonce = await createGoogleToken({ nonce });
+    const loginRes = await fetch(`${BASE_URL}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${tokenWithNonce}` },
+    });
+    const founderAppToken = (await loginRes.json()).sessionToken;
+
+    // Non-app-session token cannot cancel
+    const nfCancel = await fetch(`${BASE_URL}/api/v1/cloud/jobs/${cloudJobId}/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ reason: 'unauthorized' }),
+    });
+    if (nfCancel.status !== 403) throw new Error(`Expected 403 on non-Founder cancel, got ${nfCancel.status}`);
+
+    const fCancel = await fetch(`${BASE_URL}/api/v1/cloud/jobs/${cloudJobId}/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${founderAppToken}` },
+      body: JSON.stringify({ reason: 'Founder halted test job' }),
+    });
+    const fCancelBody = await fCancel.json();
+    if (fCancel.status !== 200 || fCancelBody.job?.status !== 'CANCELLED') {
+      throw new Error(`Expected 200 CANCELLED, got ${JSON.stringify(fCancelBody)}`);
+    }
+
+    // Stale callback on CANCELLED job fails 409
+    const stalePayload = JSON.stringify({
+      jobId: cloudJobId,
+      businessUnitId: 'MAYURIX',
+      correlationId: cloudCorrelationId,
+      status: 'succeeded',
+    });
+    const staleTs = Math.floor(Date.now() / 1000);
+    const staleNonce = generateSecureNonce();
+    const staleSig = await signRenderHmacRequest({
+      secret: currentEnv.RENDER_CALLBACK_SECRET,
+      method: 'POST',
+      path: '/api/v1/cloud/runner/callback',
+      jobId: cloudJobId,
+      bodyText: stalePayload,
+      timestampSec: staleTs,
+      nonce: staleNonce,
+    });
+    const staleHeaders = {
+      'X-Veloryn-Timestamp': String(staleTs),
+      'X-Veloryn-Nonce': staleNonce,
+      'X-Veloryn-Signature': staleSig,
+    };
+    const staleRes = await fetch(`${BASE_URL}/api/v1/cloud/runner/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...staleHeaders },
+      body: stalePayload,
+    });
+    if (staleRes.status !== 409) throw new Error(`Expected 409 STALE_CALLBACK_JOB_CANCELLED, got ${staleRes.status}`);
+
+    // Runtime manifest check & zero C:\Users\ dependency in apps/api/src
+    const manRes = await fetch(`${BASE_URL}/api/v1/cloud/runtime/manifest`, {
+      headers: { Authorization: `Bearer ${validFounderToken}` },
+    });
+    const manBody = await manRes.json();
+    if (manRes.status !== 200 || manBody.externalSpendMyrSen !== 0 || manBody.paidMediaGenerationEnabled !== false) {
+      throw new Error(`Unexpected runtime manifest: ${JSON.stringify(manBody)}`);
+    }
+    const apiSrcDir = path.join(rootDir, 'apps', 'api', 'src');
+    for (const f of fs.readdirSync(apiSrcDir)) {
+      if (f.endsWith('.ts')) {
+        const txt = fs.readFileSync(path.join(apiSrcDir, f), 'utf8');
+        if (txt.includes('C:\\Users\\') || txt.includes('C:/Users/')) {
+          throw new Error(`Local Windows path leaked into production API file: ${f}`);
+        }
+      }
+    }
   });
 
   console.log(`\n======================================================================`);

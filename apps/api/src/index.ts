@@ -152,6 +152,16 @@ import {
 	type VideoAssetState,
 	type VideoProviderId,
 } from "./cinematic_engine.js";
+import {
+	cancelProductionJob,
+	createProductionJob,
+	getProductionJob,
+	getProductionResourceManifest,
+	processCloudProductionQueueMessage,
+	processMediaRunnerCallback,
+	type QueueProducerBinding,
+	retryProductionStage,
+} from "./cloud_runtime.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -373,6 +383,18 @@ export default {
 			}
 			const res = await getAuthorizedRenderManifestInD1(env.DB as D1Database, jobId);
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/cloud/runner/callback" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const rawBody = await request.text();
+			const cbRes = await processMediaRunnerCallback(
+				env.DB as D1Database,
+				env.RENDER_CALLBACK_SECRET,
+				request.headers,
+				rawBody,
+			);
+			return new Response(JSON.stringify(cbRes), { status: cbRes.httpStatus, headers });
 		}
 
 		const renderCallbackMatch = /^\/api\/v1\/g4\/render\/jobs\/([^/]+)\/callback$/.exec(path);
@@ -2004,6 +2026,87 @@ export default {
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}
 
+		// MVP-2C: Off-Laptop Cloud Production Runtime Routes
+		if (path === "/api/v1/cloud/runtime/manifest" && method === "GET") {
+			return new Response(JSON.stringify(getProductionResourceManifest()), { status: 200, headers });
+		}
+
+		if (path === "/api/v1/cloud/jobs" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.businessUnitId || !body?.projectId || !body?.episodeId || !body?.jobType) {
+				return new Response(JSON.stringify({ error: "MISSING_CLOUD_JOB_FIELDS" }), { status: 400, headers });
+			}
+			const res = await createProductionJob(
+				env.DB as D1Database,
+				env.VELORYN_JOBS as QueueProducerBinding | undefined,
+				{
+					businessUnitId: body.businessUnitId as "MAYURIX" | "SKANDORA",
+					projectId: String(body.projectId),
+					episodeId: String(body.episodeId),
+					jobType: String(body.jobType),
+					requestedByActorId: auth.actorId || "system",
+					requestedByAgentId: body.requestedByAgentId ? String(body.requestedByAgentId) : undefined,
+					priority: typeof body.priority === "number" ? body.priority : undefined,
+					maxRetries: typeof body.maxRetries === "number" ? body.maxRetries : undefined,
+					inputReference: body.inputReference ? String(body.inputReference) : undefined,
+					provider: body.provider ? String(body.provider) : undefined,
+					model: body.model ? String(body.model) : undefined,
+					estimatedCost: typeof body.estimatedCost === "number" ? body.estimatedCost : 0,
+					killSwitchActive,
+				},
+			);
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		const cloudJobGetMatch = /^\/api\/v1\/cloud\/jobs\/([^/]+)$/.exec(path);
+		if (cloudJobGetMatch && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const jobId = decodeURIComponent(cloudJobGetMatch[1] || "");
+			const buParam = url.searchParams.get("businessUnitId") as "MAYURIX" | "SKANDORA" | null;
+			const res = await getProductionJob(env.DB as D1Database, jobId, buParam || undefined);
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		const cloudJobRetryMatch = /^\/api\/v1\/cloud\/jobs\/([^/]+)\/retry$/.exec(path);
+		if (cloudJobRetryMatch && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const jobId = decodeURIComponent(cloudJobRetryMatch[1] || "");
+			const res = await retryProductionStage(
+				env.DB as D1Database,
+				env.VELORYN_JOBS as QueueProducerBinding | undefined,
+				{
+				jobId,
+				actorId: auth.actorId || "system",
+				killSwitchActive,
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		const cloudJobCancelMatch = /^\/api\/v1\/cloud\/jobs\/([^/]+)\/cancel$/.exec(path);
+		if (cloudJobCancelMatch && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(
+					JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }),
+					{ status: 403, headers },
+				);
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const jobId = decodeURIComponent(cloudJobCancelMatch[1] || "");
+			const body = (await request.json().catch(() => null)) as { reason?: string } | null;
+			const res = await cancelProductionJob(env.DB as D1Database, {
+				jobId,
+				reason: body?.reason ? String(body.reason) : "Cancelled by Founder",
+				actorId: auth.actorId,
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
 		// Stage G4.4: Founder Hash-Bound Approval, Integrity Check & G4 Queue Dispatch
 		if (
 			path.startsWith("/api/v1/g4/content-items/") &&
@@ -2671,7 +2774,20 @@ export default {
 	): Promise<void> {
 		for (const message of batch.messages) {
 			try {
-				const body = message.body;
+				const body = message.body as QueueMessagePayload & { kind?: string; businessUnitId?: "MAYURIX" | "SKANDORA" };
+
+				// MVP-2C: Asynchronous cloud_production_job processing
+				if (body && body.kind === "cloud_production_job" && body.jobId && body.businessUnitId) {
+					if (env.DB) {
+						await processCloudProductionQueueMessage(
+							env.DB as D1Database,
+							{ kind: body.kind, jobId: body.jobId, businessUnitId: body.businessUnitId },
+							{ killSwitchActive },
+						);
+					}
+					message.ack();
+					continue;
+				}
 
 				// 1. Validate message payload schema
 				if (

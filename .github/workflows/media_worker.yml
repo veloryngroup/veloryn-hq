@@ -1,0 +1,64 @@
+name: Veloryn Off-Laptop Media Runner (MVP-2C)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Cloud Production Job ID'
+        required: true
+        type: string
+      business_unit_id:
+        description: 'MAYURIX or SKANDORA'
+        required: true
+        type: string
+      episode_id:
+        description: 'Episode ID'
+        required: true
+        type: string
+      correlation_id:
+        description: 'Correlation ID'
+        required: true
+        type: string
+      callback_url:
+        description: 'Cloudflare Worker HMAC callback URL'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  media-render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install FFmpeg (RM0 Ubuntu package)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Execute Off-Laptop Media Job
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          BUSINESS_UNIT_ID: ${{ inputs.business_unit_id }}
+          EPISODE_ID: ${{ inputs.episode_id }}
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          RENDER_CALLBACK_SECRET: ${{ secrets.RENDER_CALLBACK_SECRET }}
+        run: node ./scripts/run_offlaptop_media_job.mjs
+
+      - name: Upload Ephemeral Render Artifact (7-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: veloryn-media-${{ inputs.job_id }}
+          path: artifacts_media_offlaptop/${{ inputs.job_id }}/*.mp4
+          retention-days: 7
+          if-no-files-found: warn
