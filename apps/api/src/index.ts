@@ -162,6 +162,13 @@ import {
 	type QueueProducerBinding,
 	retryProductionStage,
 } from "./cloud_runtime.js";
+import {
+	AGENT_REGISTRY,
+	createCompanyObjective,
+	decideFounderEscalation,
+	executeObjectivePipeline,
+	getFounderCommandCenterSnapshot,
+} from "./agent_workforce_runtime.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -2105,6 +2112,114 @@ export default {
 			const res = await cancelProductionJob(env.DB as D1Database, {
 				jobId,
 				reason: body?.reason ? String(body.reason) : "Cancelled by Founder",
+				actorId: auth.actorId,
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		// MVP-3: AI Workforce Operation & Founder Command Center Routes
+		if (path === "/api/v1/workforce/registry" && method === "GET") {
+			return new Response(
+				JSON.stringify({
+					agentCount: Object.keys(AGENT_REGISTRY).length,
+					agents: Object.values(AGENT_REGISTRY),
+				}),
+				{ status: 200, headers },
+			);
+		}
+
+		if (path === "/api/v1/workforce/command-center" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const snap = await getFounderCommandCenterSnapshot(env.DB as D1Database, killSwitchActive);
+			return new Response(JSON.stringify(snap), { status: 200, headers });
+		}
+
+		if (path === "/api/v1/workforce/objectives" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as {
+				businessUnitId?: "HQ" | "MAYURIX" | "SKANDORA";
+				founderInstruction?: string;
+				priority?: number;
+				constraints?: string[];
+				autoRun?: boolean;
+				simulateQaRevisionOnce?: boolean;
+				externalUntrustedContext?: string;
+			} | null;
+			if (!body?.businessUnitId || !body?.founderInstruction) {
+				return new Response(JSON.stringify({ error: "MISSING_OBJECTIVE_FIELDS" }), { status: 400, headers });
+			}
+			const created = await createCompanyObjective(env.DB as D1Database, env.AI as never, {
+				businessUnitId: body.businessUnitId,
+				founderInstruction: String(body.founderInstruction),
+				priority: typeof body.priority === "number" ? body.priority : undefined,
+				constraints: Array.isArray(body.constraints) ? body.constraints : undefined,
+				actorId: auth.actorId || "founder",
+				killSwitchActive,
+			});
+			if (!created.success || !created.objective) {
+				return new Response(JSON.stringify(created), { status: created.httpStatus, headers });
+			}
+			if (body.autoRun === false) {
+				return new Response(JSON.stringify(created), { status: 201, headers });
+			}
+			const runRes = await executeObjectivePipeline(env.DB as D1Database, env.AI as never, {
+				objectiveId: String(created.objective.objectiveId),
+				simulateQaRevisionOnce: Boolean(body.simulateQaRevisionOnce),
+				externalUntrustedContext: body.externalUntrustedContext ? String(body.externalUntrustedContext) : undefined,
+				killSwitchActive,
+			});
+			return new Response(
+				JSON.stringify({
+					success: runRes.success,
+					httpStatus: 201,
+					objective: created.objective,
+					tasks: created.tasks,
+					executionSummary: runRes,
+				}),
+				{ status: 201, headers },
+			);
+		}
+
+		const objRunMatch = /^\/api\/v1\/workforce\/objectives\/([^/]+)\/run$/.exec(path);
+		if (objRunMatch && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const objectiveId = decodeURIComponent(objRunMatch[1] || "");
+			const body = (await request.json().catch(() => null)) as {
+				simulateQaRevisionOnce?: boolean;
+				externalUntrustedContext?: string;
+			} | null;
+			const runRes = await executeObjectivePipeline(env.DB as D1Database, env.AI as never, {
+				objectiveId,
+				simulateQaRevisionOnce: Boolean(body?.simulateQaRevisionOnce),
+				externalUntrustedContext: body?.externalUntrustedContext ? String(body.externalUntrustedContext) : undefined,
+				killSwitchActive,
+			});
+			return new Response(JSON.stringify(runRes), { status: runRes.httpStatus, headers });
+		}
+
+		const escDecideMatch = /^\/api\/v1\/workforce\/escalations\/([^/]+)\/decide$/.exec(path);
+		if (escDecideMatch && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const escalationId = decodeURIComponent(escDecideMatch[1] || "");
+			const body = (await request.json().catch(() => null)) as {
+				decision?: "APPROVED" | "REJECTED" | "REVISION_REQUESTED";
+				notes?: string;
+			} | null;
+			if (!body?.decision) {
+				return new Response(JSON.stringify({ error: "MISSING_ESCALATION_DECISION" }), { status: 400, headers });
+			}
+			const res = await decideFounderEscalation(env.DB as D1Database, {
+				escalationId,
+				decision: body.decision,
+				notes: body.notes,
 				actorId: auth.actorId,
 			});
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });

@@ -344,6 +344,7 @@ interface G4MediaAsset {
 
 export const App: React.FC = () => {
 	const [activeTab, setActiveTab] = useState<
+		| "command"
 		| "finance"
 		| "workforce"
 		| "units"
@@ -355,7 +356,7 @@ export const App: React.FC = () => {
 		| "approvals"
 		| "events"
 		| "emergency"
-	>("finance");
+	>("command");
 	const [authToken, setAuthToken] = useState<string>(
 		() => sessionStorage.getItem("veloryn_auth_token") || "",
 	);
@@ -502,6 +503,33 @@ export const App: React.FC = () => {
 	const [newMeetingAgenda, setNewMeetingAgenda] = useState(
 		"Lore authenticity, shot budgeting, zero-cost pipeline",
 	);
+	const [commandCenter, setCommandCenter] = useState<{
+		agentCount?: number;
+		objectives?: Array<Record<string, unknown>>;
+		tasks?: Array<Record<string, unknown>>;
+		handoffs?: Array<Record<string, unknown>>;
+		executions?: Array<{
+			execution_id: string;
+			agent_id: string;
+			action_type: string;
+			model: string;
+			quota_used: number;
+			handoff_from?: string;
+			handoff_to?: string;
+			decision: string;
+		}>;
+		escalations?: Array<{
+			escalation_id: string;
+			business_unit_id: string;
+			requested_by_agent_id: string;
+			issue: string;
+			status: string;
+		}>;
+		incidentsAndQueueAlerts?: Array<Record<string, unknown>>;
+	} | null>(null);
+	const [objectiveInstruction, setObjectiveInstruction] = useState("");
+	const [objectiveBu, setObjectiveBu] = useState<"MAYURIX" | "SKANDORA" | "HQ">("MAYURIX");
+	const [submittingObjective, setSubmittingObjective] = useState(false);
 
 	const authenticatedFetch = useCallback(async (path: string, options: RequestInit = {}) => {
 		const headers = new Headers(options.headers || {});
@@ -518,6 +546,52 @@ export const App: React.FC = () => {
 		}
 		return fetch(`${API_BASE}${path}`, { ...options, headers });
 	}, [authToken]);
+
+	const handleSubmitFounderObjective = async () => {
+		if (!objectiveInstruction.trim()) return;
+		setSubmittingObjective(true);
+		try {
+			const res = await authenticatedFetch("/api/v1/workforce/objectives", {
+				method: "POST",
+				body: JSON.stringify({
+					businessUnitId: objectiveBu,
+					founderInstruction: objectiveInstruction.trim(),
+					autoRun: true,
+				}),
+			});
+			const data = await res.json();
+			if (res.ok) {
+				setObjectiveInstruction("");
+				setFeedback({
+					message: `Objective ${data.objective?.objectiveId} executed by Veloryn workforce (${data.executionSummary?.objectiveStatus}).`,
+					type: "success",
+				});
+				const snapRes = await authenticatedFetch("/api/v1/workforce/command-center");
+				if (snapRes.ok) setCommandCenter(await snapRes.json());
+			} else {
+				setFeedback({ message: `Objective failed: ${data.error || res.status}`, type: "error" });
+			}
+		} catch (e) {
+			setFeedback({ message: `Error: ${e instanceof Error ? e.message : "unknown"}`, type: "error" });
+		} finally {
+			setSubmittingObjective(false);
+		}
+	};
+
+	const handleDecideEscalation = async (
+		escalationId: string,
+		decision: "APPROVED" | "REJECTED" | "REVISION_REQUESTED",
+	) => {
+		const res = await authenticatedFetch(`/api/v1/workforce/escalations/${encodeURIComponent(escalationId)}/decide`, {
+			method: "POST",
+			body: JSON.stringify({ decision }),
+		});
+		if (res.ok) {
+			setFeedback({ message: `Escalation ${escalationId} marked ${decision}.`, type: "success" });
+			const snapRes = await authenticatedFetch("/api/v1/workforce/command-center");
+			if (snapRes.ok) setCommandCenter(await snapRes.json());
+		}
+	};
 
 	const loadDashboardData = useCallback(async () => {
 		try {
@@ -544,6 +618,7 @@ export const App: React.FC = () => {
 				g5YtRes,
 				g5TtRes,
 				g5AnalyticsRes,
+				cmdCenterRes,
 			] = await Promise.all([
 				authenticatedFetch("/api/v1/finance/summary"),
 				authenticatedFetch("/api/v1/workforce/agents"),
@@ -652,6 +727,10 @@ export const App: React.FC = () => {
 			if (g5NotifRes.ok) {
 				const d = await g5NotifRes.json();
 				setG5Notifications(d.notifications || []);
+			}
+			if (cmdCenterRes?.ok) {
+				const d = await cmdCenterRes.json();
+				setCommandCenter(d);
 			}
 			if (g5AccRes.ok) {
 				const d = await g5AccRes.json();
@@ -1540,6 +1619,13 @@ export const App: React.FC = () => {
 			<nav className="tabs-nav">
 				<button
 					type="button"
+					className={`tab-btn ${activeTab === "command" ? "active" : ""}`}
+					onClick={() => setActiveTab("command")}
+				>
+					Command Center
+				</button>
+				<button
+					type="button"
 					className={`tab-btn ${activeTab === "finance" ? "active" : ""}`}
 					onClick={() => setActiveTab("finance")}
 				>
@@ -1618,6 +1704,127 @@ export const App: React.FC = () => {
 			</nav>
 
 			{/* Tab 1: Finance & Ledger */}
+			{activeTab === "command" && (
+				<div className="dashboard-grid" style={{ display: "grid", gap: 16 }}>
+					<div className="card">
+						<div className="card-header">
+							<h3 className="card-title">Founder Command Center (MVP-3 Supervised Autonomy)</h3>
+							<span className="badge badge-green">RM0.00 Spend | Publishing Disabled</span>
+						</div>
+						<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12, marginBottom: 16 }}>
+							<div><strong>Active Agents:</strong> {commandCenter?.agentCount ?? agents.length} / 15</div>
+							<div><strong>Objectives:</strong> {commandCenter?.objectives?.length ?? 0}</div>
+							<div><strong>Tasks:</strong> {commandCenter?.tasks?.length ?? 0}</div>
+							<div><strong>Handoffs:</strong> {commandCenter?.handoffs?.length ?? 0}</div>
+							<div><strong>Awaiting Founder:</strong> {(commandCenter?.escalations || []).filter((e) => e.status === "FOUNDER_DECISION_REQUIRED").length}</div>
+							<div><strong>Queue / Incident Alerts:</strong> {commandCenter?.incidentsAndQueueAlerts?.length ?? 0}</div>
+						</div>
+						<div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+							<select
+								value={objectiveBu}
+								onChange={(e) => setObjectiveBu(e.target.value as "MAYURIX" | "SKANDORA" | "HQ")}
+								style={{ padding: "8px 10px", borderRadius: 6, background: "#0f172a", color: "#f8fafc", border: "1px solid #334155" }}
+							>
+								<option value="MAYURIX">MAYURIX WORLDS</option>
+								<option value="SKANDORA">SKANDORA PICKS</option>
+								<option value="HQ">VELORYN HQ</option>
+							</select>
+							<input
+								type="text"
+								value={objectiveInstruction}
+								onChange={(e) => setObjectiveInstruction(e.target.value)}
+								placeholder="Enter Founder objective (e.g., Develop 3 Mayurix sci-fi concepts and prepare review package)..."
+								style={{ flex: 1, minWidth: 260, padding: "8px 12px", borderRadius: 6, background: "#0f172a", color: "#f8fafc", border: "1px solid #334155" }}
+							/>
+							<button
+								type="button"
+								className="btn btn-primary"
+								disabled={submittingObjective || !objectiveInstruction.trim()}
+								onClick={handleSubmitFounderObjective}
+							>
+								{submittingObjective ? "Dispatching Workforce..." : "Submit & Run Workforce"}
+							</button>
+						</div>
+					</div>
+
+					<div className="card">
+						<div className="card-header">
+							<h3 className="card-title">Founder Escalations & Approvals Inbox</h3>
+						</div>
+						{(commandCenter?.escalations || []).length === 0 ? (
+							<p style={{ color: "var(--text-muted)" }}>No pending Founder escalations.</p>
+						) : (
+							<div className="table-container">
+								<table>
+									<thead>
+										<tr>
+											<th>Escalation</th>
+											<th>Unit</th>
+											<th>Agent</th>
+											<th>Issue</th>
+											<th>Status</th>
+											<th>Decision</th>
+										</tr>
+									</thead>
+									<tbody>
+										{(commandCenter?.escalations || []).map((esc) => (
+											<tr key={esc.escalation_id}>
+												<td>{esc.escalation_id}</td>
+												<td>{esc.business_unit_id}</td>
+												<td>{esc.requested_by_agent_id}</td>
+												<td>{esc.issue}</td>
+												<td>{esc.status}</td>
+												<td style={{ display: "flex", gap: 6 }}>
+													{esc.status === "FOUNDER_DECISION_REQUIRED" && (
+														<>
+															<button type="button" className="btn btn-sm btn-primary" onClick={() => handleDecideEscalation(esc.escalation_id, "APPROVED")}>Approve</button>
+															<button type="button" className="btn btn-sm btn-secondary" onClick={() => handleDecideEscalation(esc.escalation_id, "REVISION_REQUESTED")}>Revise</button>
+															<button type="button" className="btn btn-sm btn-danger" onClick={() => handleDecideEscalation(esc.escalation_id, "REJECTED")}>Reject</button>
+														</>
+													)}
+												</td>
+											</tr>
+										))}
+									</tbody>
+								</table>
+							</div>
+						)}
+					</div>
+
+					<div className="card">
+						<div className="card-header">
+							<h3 className="card-title">Agent Execution Attribution & Handoffs</h3>
+						</div>
+						<div className="table-container">
+							<table>
+								<thead>
+									<tr>
+										<th>Agent</th>
+										<th>Action</th>
+										<th>Model</th>
+										<th>Quota</th>
+										<th>Handoff</th>
+										<th>Decision</th>
+									</tr>
+								</thead>
+								<tbody>
+									{(commandCenter?.executions || []).slice(0, 15).map((ex) => (
+										<tr key={ex.execution_id}>
+											<td>{ex.agent_id}</td>
+											<td>{ex.action_type}</td>
+											<td>{ex.model}</td>
+											<td>{ex.quota_used}</td>
+											<td>{ex.handoff_from || "-"} → {ex.handoff_to || "-"}</td>
+											<td>{ex.decision}</td>
+										</tr>
+									))}
+								</tbody>
+							</table>
+						</div>
+					</div>
+				</div>
+			)}
+
 			{activeTab === 'finance' && (
 				<div className="grid-2">
 					<div className="card">
