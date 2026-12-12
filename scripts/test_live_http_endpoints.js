@@ -38,6 +38,13 @@ import {
   buildMayurixVisualPrompt,
 } from '../dist/apps/api/src/shot_planner.js';
 import {
+  validateStoryBible,
+  buildShotKeyframePrompt,
+  directStoryboardFromBibles,
+  evaluateMayurixCreativeQuality,
+  DisabledPaidVideoProviderGuard,
+} from '../dist/apps/api/src/mayurix_studio.js';
+import {
   assertSafeRemoteUrl,
   cleanupRenderWorkspace,
   downloadVerifiedExternalAsset,
@@ -6225,6 +6232,389 @@ async function runTestSuite() {
       !qaFail.defects.some(d => d.includes('ANTI_SLIDESHOW_VIOLATION'))
     ) {
       throw new Error(`Expected duplicate + anti-slideshow defects, got ${JSON.stringify(qaFail)}`);
+    }
+  });
+
+  // ======================================================================
+  // STAGE MVP-2B.5: MAYURIX CREATIVE DIRECTION, STORYBOARD & STUDIO TESTS
+  // ======================================================================
+  const sciFiChar = {
+    characterId: 'CHAR-LYRA-01',
+    businessUnitId: 'MAYURIX',
+    storyId: 'STORY-SCIFI-SIGNAL-ZERO',
+    canonicalName: 'Commander Lyra Vance',
+    ageRange: '30-35',
+    genderPresentation: 'female',
+    physicalCharacteristics: 'athletic, alert posture',
+    facialCharacteristics: 'sharp cheekbones, subtle scar above left eyebrow',
+    hair: 'dark cropped bob with silver streaks',
+    bodyBuild: 'lean, agile',
+    wardrobe: 'weathered burnt-orange EVA flight suit with dark tactical harness',
+    accessories: 'wrist holographic telemetry cuff',
+    distinguishingFeatures: 'amber eyes, faint bioluminescent visor reflection',
+    personality: 'calm under catastrophic pressure',
+    emotionalBaseline: 'focused determination',
+    role: 'protagonist',
+    voiceProfileReference: 'piper:en_US-amy-medium',
+    visualReferenceAssets: ['REF-LYRA-01'],
+    continuityConstraints: ['Always wear weathered burnt-orange EVA flight suit', 'Keep subtle eyebrow scar consistent'],
+    locked: true,
+  };
+
+  const sciFiWorld = {
+    environmentId: 'WORLD-VESPERA-09',
+    businessUnitId: 'MAYURIX',
+    storyId: 'STORY-SCIFI-SIGNAL-ZERO',
+    name: 'Vespera-9 Orbital Relay',
+    architecture: 'brutalist titanium orbital ring with fractured glass observation domes',
+    geography: 'low orbit above a crimson gas giant',
+    era: '2340 CE',
+    technologyLevel: 'hard sci-fi deep-space fusion & optical relay',
+    culture: 'isolated deep-space frontier crew',
+    lightingAtmosphere: 'cold cyan console glow against deep crimson planetary rim light',
+    colorPalette: 'obsidian, slate blue, cyan telemetry, crimson gas-giant rim',
+    weatherTimeOfDay: 'perpetual orbital twilight',
+    recurringVisualMotifs: ['fractured observation glass', 'crimson planet horizon', 'floating dust motes'],
+    continuityRules: ['Maintain crimson planet rim light', 'Keep brutalist titanium framing'],
+  };
+
+  const sciFiStory = {
+    storyId: 'STORY-SCIFI-SIGNAL-ZERO',
+    businessUnitId: 'MAYURIX',
+    workingTitle: 'Signal Zero: Echo from Vespera-9',
+    genre: 'science fiction',
+    subgenre: 'cosmic mystery thriller',
+    targetAudience: 'global sci-fi short-form viewers',
+    targetPlatform: 'multi_vertical',
+    targetDurationSec: 28,
+    tone: 'tense, atmospheric, cinematic',
+    storytellingStyle: 'mystery-driven visual escalation',
+    visualStyle: 'stylized cinematic hard sci-fi',
+    worldSetting: 'Vespera-9 Orbital Relay',
+    era: '2340 CE',
+    corePremise: 'A lone orbital engineer intercepts an impossible distress pulse from her own station—dated twelve hours in the future.',
+    hook: 'Every ship that enters Vespera-9 orbit goes silent—except for one transmission.',
+    protagonist: 'Commander Lyra Vance',
+    antagonistOrForce: 'Temporal anomaly collapsing the relay orbit',
+    supportingCharacters: [],
+    centralConflict: 'Lyra must decode the future warning before the relay breaches atmosphere.',
+    stakes: 'Loss of the relay crew and the only deep-space beacon in the sector.',
+    storyBeats: [
+      {
+        beatId: 'BEAT-01',
+        narrativePurpose: 'hook',
+        summary: 'Vespera-9 drifts above the crimson gas giant as an anomalous pulse hits the array.',
+        narration: 'Every ship that enters Vespera-9 orbit goes silent—except for one transmission.',
+        environmentId: 'WORLD-VESPERA-09',
+        characterIds: ['CHAR-LYRA-01'],
+        action: 'Lyra monitors the cockpit telemetry console as storm particles drift outside.',
+        emotionalObjective: 'eeriness',
+        shotSize: 'medium-close',
+        cameraAngle: 'eye-level',
+        cameraMovement: 'zoom-in',
+        durationTargetSec: 4,
+      },
+      {
+        beatId: 'BEAT-02',
+        narrativePurpose: 'establishing',
+        summary: 'Two scout vessels hover over the fractured relay towers amid purple lightning.',
+        narration: 'Twelve hours ahead of schedule, the relay began broadcasting to itself.',
+        environmentId: 'WORLD-VESPERA-09',
+        characterIds: [],
+        action: 'Reconnaissance craft sweep across the lightning-lit canyon relay.',
+        emotionalObjective: 'scale and mystery',
+        shotSize: 'wide',
+        cameraAngle: 'low-angle',
+        cameraMovement: 'pan-right',
+        durationTargetSec: 4,
+      },
+      {
+        beatId: 'BEAT-03',
+        narrativePurpose: 'development',
+        summary: 'Lyra inspects the wrist telemetry waveform inside the observation corridor.',
+        narration: 'The timestamp did not match any known beacon.',
+        environmentId: 'WORLD-VESPERA-09',
+        characterIds: ['CHAR-LYRA-01'],
+        action: 'Lyra isolates the harmonic spike on her holographic cuff.',
+        emotionalObjective: 'focus',
+        shotSize: 'close-up',
+        cameraAngle: 'three-quarter',
+        cameraMovement: 'zoom-out',
+        durationTargetSec: 4,
+      },
+      {
+        beatId: 'BEAT-04',
+        narrativePurpose: 'escalation',
+        summary: 'Orbital debris grazes the outer dome as warning strobes ignite.',
+        narration: 'Then the hull sensors picked up footsteps inside the sealed airlock.',
+        environmentId: 'WORLD-VESPERA-09',
+        characterIds: ['CHAR-LYRA-01'],
+        action: 'Sparks cascade across the titanium bulkhead while Lyra braces.',
+        emotionalObjective: 'urgency',
+        shotSize: 'medium',
+        cameraAngle: 'dutch-tilt',
+        cameraMovement: 'pan-left',
+        durationTargetSec: 4,
+      },
+      {
+        beatId: 'BEAT-05',
+        narrativePurpose: 'climax',
+        summary: 'Lyra reaches the main relay tower beneath violet lightning to override the clamp.',
+        narration: 'Her own voice crackled through the static: do not open the airlock.',
+        environmentId: 'WORLD-VESPERA-09',
+        characterIds: ['CHAR-LYRA-01'],
+        action: 'Lyra raises an illuminated beacon flare before the leaning relay spire.',
+        emotionalObjective: 'resolve',
+        shotSize: 'wide',
+        cameraAngle: 'low-angle',
+        cameraMovement: 'zoom-in',
+        durationTargetSec: 4,
+      },
+      {
+        beatId: 'BEAT-06',
+        narrativePurpose: 'resolution',
+        summary: 'The relay stabilizes, leaving one unanswered coordinate blinking on glass.',
+        narration: 'The orbit held—yet a new coordinate had already begun transmitting.',
+        environmentId: 'WORLD-VESPERA-09',
+        characterIds: ['CHAR-LYRA-01'],
+        action: 'Lyra watches the crimson horizon settle through cracked glass.',
+        emotionalObjective: 'intrigue',
+        shotSize: 'medium-wide',
+        cameraAngle: 'eye-level',
+        cameraMovement: 'zoom-out',
+        durationTargetSec: 4,
+      },
+      {
+        beatId: 'BEAT-07',
+        narrativePurpose: 'cta',
+        summary: 'End card inviting viewers to follow for Part 2.',
+        narration: 'Follow Mayurix Worlds for Part 2 of Signal Zero.',
+        environmentId: 'WORLD-VESPERA-09',
+        characterIds: [],
+        action: 'Display crisp series continuation prompt.',
+        emotionalObjective: 'curiosity',
+        assetType: 'procedural_card',
+        durationTargetSec: 2,
+      },
+    ],
+    escalation: 'Telemetry reveals the signal originates from inside the sealed airlock.',
+    climax: 'Lyra manual-overrides the docking clamp seconds before the anomaly tears the hull.',
+    resolution: 'The beacon survives, but a new coordinate blinks on the glass.',
+    ctaStrategy: 'Follow for Part 2 of Signal Zero.',
+    seriesUniverseId: 'UNIVERSE-SIGNAL-ZERO',
+    episodeNumber: 1,
+    continuityReferences: ['CHAR-LYRA-01', 'WORLD-VESPERA-09'],
+    localizationMetadata: { primaryLanguage: 'en', regionNeutral: true },
+  };
+
+  await assertCase('T-MVP2B5-01: Story/Character/World Bible genre independence, validation & BU isolation', async () => {
+    const validSciFi = validateStoryBible(sciFiStory);
+    if (!validSciFi.valid) throw new Error(`Expected valid sci-fi bible, got ${JSON.stringify(validSciFi.defects)}`);
+
+    const validHorror = validateStoryBible({
+      ...sciFiStory,
+      storyId: 'STORY-HORROR-01',
+      workingTitle: 'The Hollow Stairwell',
+      genre: 'horror',
+      worldSetting: 'abandoned brutalist concrete apartment block in winter',
+      era: '1998',
+    });
+    if (!validHorror.valid) throw new Error(`Expected genre-independent horror bible to pass, got ${JSON.stringify(validHorror.defects)}`);
+
+    const badBu = validateStoryBible({ ...sciFiStory, businessUnitId: 'SKANDORA' });
+    if (badBu.valid) throw new Error('Expected SKANDORA story bible to fail MAYURIX isolation check');
+
+    const sRes = await fetch(`${BASE_URL}/api/v1/mayurix/story-bibles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify(sciFiStory),
+    });
+    if (sRes.status !== 201) throw new Error(`Story bible save failed: ${sRes.status}`);
+
+    const cRes = await fetch(`${BASE_URL}/api/v1/mayurix/characters`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify(sciFiChar),
+    });
+    if (cRes.status !== 201) throw new Error(`Character save failed: ${cRes.status}`);
+
+    const wRes = await fetch(`${BASE_URL}/api/v1/mayurix/worlds`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify(sciFiWorld),
+    });
+    if (wRes.status !== 201) throw new Error(`World save failed: ${wRes.status}`);
+
+    const crossBuRes = await fetch(`${BASE_URL}/api/v1/mayurix/story-bibles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ ...sciFiStory, storyId: 'STORY-BAD-BU', businessUnitId: 'SKANDORA' }),
+    });
+    if (crossBuRes.status !== 403) throw new Error(`Expected 403 on cross-BU story bible, got ${crossBuRes.status}`);
+  });
+
+  let createdStoryboardId = '';
+
+  await assertCase('T-MVP2B5-02: Storyboard generation, shot ordering & character/world visual inheritance', async () => {
+    const sbRes = await fetch(`${BASE_URL}/api/v1/mayurix/storyboards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ storyId: sciFiStory.storyId }),
+    });
+    const sbBody = await sbRes.json();
+    if (sbRes.status !== 201 || !sbBody.storyboard) {
+      throw new Error(`Storyboard creation failed: ${sbRes.status} ${JSON.stringify(sbBody)}`);
+    }
+    const sb = sbBody.storyboard;
+    createdStoryboardId = sb.storyboardId;
+    if (sb.shots.length !== 7) throw new Error(`Expected 7 shots, got ${sb.shots.length}`);
+    for (let i = 0; i < sb.shots.length; i++) {
+      if (sb.shots[i].orderIndex !== i + 1) throw new Error(`Shot ordering mismatch at index ${i}: ${sb.shots[i].orderIndex}`);
+      if (!sb.shots[i].voiceDirection || !sb.shots[i].audioDirection) {
+        throw new Error(`Missing voice/audio direction on shot ${i + 1}`);
+      }
+    }
+    const charShot = sb.shots[0];
+    if (!charShot.keyframePrompt.includes('weathered burnt-orange EVA flight suit') || !charShot.keyframePrompt.includes('Vespera-9 Orbital Relay')) {
+      throw new Error(`Character/world continuity not inherited in keyframePrompt: ${charShot.keyframePrompt}`);
+    }
+    if (!charShot.negativePrompt.toLowerCase().includes('text')) {
+      throw new Error(`Missing no-text negativePrompt guardrail: ${charShot.negativePrompt}`);
+    }
+  });
+
+  await assertCase('T-MVP2B5-03: Storyboard actions (edit_prompt, reorder_shots, approve)', async () => {
+    const sbRes = await fetch(`${BASE_URL}/api/v1/mayurix/storyboards/${createdStoryboardId}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        action: 'edit_prompt',
+        shotId: `${createdStoryboardId}_SH_01`,
+        newPrompt: 'Close-up of Commander Lyra Vance in weathered burnt-orange EVA flight suit inside Vespera-9 Orbital Relay',
+      }),
+    });
+    const editData = await sbRes.json();
+    if (sbRes.status !== 200 || !editData.storyboard.shots[0].keyframePrompt.includes('Close-up of Commander Lyra Vance')) {
+      throw new Error(`edit_prompt failed: ${JSON.stringify(editData)}`);
+    }
+
+    const ids = editData.storyboard.shots.map(s => s.shotId);
+    const swapped = [ids[1], ids[0], ...ids.slice(2)];
+    const reorderRes = await fetch(`${BASE_URL}/api/v1/mayurix/storyboards/${createdStoryboardId}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ action: 'reorder_shots', orderedShotIds: swapped }),
+    });
+    const reorderData = await reorderRes.json();
+    if (reorderRes.status !== 200 || reorderData.storyboard.shots[0].shotId !== ids[1] || reorderData.storyboard.shots[0].orderIndex !== 1) {
+      throw new Error(`reorder_shots failed: ${JSON.stringify(reorderData)}`);
+    }
+
+    const appRes = await fetch(`${BASE_URL}/api/v1/mayurix/storyboards/${createdStoryboardId}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ action: 'approve' }),
+    });
+    const appData = await appRes.json();
+    if (appRes.status !== 200 || appData.storyboard.status !== 'approved') {
+      throw new Error(`approve failed: ${JSON.stringify(appData)}`);
+    }
+  });
+
+  await assertCase('T-MVP2B5-04: Creative QA states (PASS, REVISE_SHOTS, REVISE_STORY, REJECT) & Founder authority', async () => {
+    const sbGood = directStoryboardFromBibles({
+      storyboardId: 'SB-QA-TEST',
+      storyBible: sciFiStory,
+      characters: [sciFiChar],
+      worlds: [sciFiWorld],
+    });
+    const passQa = evaluateMayurixCreativeQuality({
+      storyBible: sciFiStory,
+      storyboard: sbGood,
+      characters: [sciFiChar],
+      worlds: [sciFiWorld],
+    });
+    if (passQa.verdict !== 'PASS' || !passQa.requiresFounderApproval) {
+      throw new Error(`Expected PASS with requiresFounderApproval=true, got ${JSON.stringify(passQa)}`);
+    }
+
+    const sbLowDiv = {
+      ...sbGood,
+      shots: sbGood.shots.map(s => ({ ...s, shotSize: 'medium' })),
+    };
+    const revShots = evaluateMayurixCreativeQuality({
+      storyBible: sciFiStory,
+      storyboard: sbLowDiv,
+      characters: [sciFiChar],
+      worlds: [sciFiWorld],
+    });
+    if (revShots.verdict !== 'REVISE_SHOTS') {
+      throw new Error(`Expected REVISE_SHOTS for low shot diversity, got ${JSON.stringify(revShots)}`);
+    }
+
+    const sbWeakStory = {
+      ...sbGood,
+      shots: sbGood.shots.map((s, idx) => (idx === 0 ? { ...s, narrativePurpose: 'development' } : s)),
+    };
+    const revStory = evaluateMayurixCreativeQuality({
+      storyBible: sciFiStory,
+      storyboard: sbWeakStory,
+      characters: [sciFiChar],
+      worlds: [sciFiWorld],
+    });
+    if (revStory.verdict !== 'REVISE_STORY') {
+      throw new Error(`Expected REVISE_STORY for weak hook/arc, got ${JSON.stringify(revStory)}`);
+    }
+
+    const sbReject = {
+      ...sbGood,
+      shots: sbGood.shots.map((s, idx) => (idx === 0 || idx === 4 ? { ...s, narrativePurpose: 'development' } : s)),
+    };
+    const rejQa = evaluateMayurixCreativeQuality({
+      storyBible: sciFiStory,
+      storyboard: sbReject,
+      characters: [sciFiChar],
+      worlds: [sciFiWorld],
+    });
+    if (rejQa.verdict !== 'REJECT') {
+      throw new Error(`Expected REJECT for missing both hook and climax, got ${JSON.stringify(rejQa)}`);
+    }
+  });
+
+  await assertCase('T-MVP2B5-05: DisabledPaidVideoProviderGuard & free-neuron safety guard', async () => {
+    const videoGuard = new DisabledPaidVideoProviderGuard();
+    if (videoGuard.isPaidProvider !== true) throw new Error('Expected isPaidProvider=true metadata');
+    const genRes = await videoGuard.generateVideoShot({
+      shotId: 'SHOT-01',
+      keyframePath: 'keyframe_01.jpg',
+      motionPrompt: 'slow push in',
+      durationSec: 4,
+      aspectRatio: '9:16',
+      fps: 30,
+      seed: 1,
+    });
+    if (genRes.success || genRes.errorCode !== 'PAID_VIDEO_PROVIDER_DISABLED' || genRes.costMyrSen !== 0) {
+      throw new Error(`Expected PAID_VIDEO_PROVIDER_DISABLED with costMyrSen=0, got ${JSON.stringify(genRes)}`);
+    }
+  });
+
+  await assertCase('T-MVP2B5-06: Prompt builder preserves shot-level character/world continuity without regional bias', async () => {
+    const built = buildShotKeyframePrompt({
+      storyBible: sciFiStory,
+      beat: sciFiStory.storyBeats[0],
+      characters: [sciFiChar],
+      world: sciFiWorld,
+      previousShot: null,
+      shotSize: 'medium-close',
+      cameraAngle: 'eye-level',
+      lighting: 'cold cyan console glow against crimson planetary rim light',
+    });
+    if (
+      !built.keyframePrompt.includes('Commander Lyra Vance') ||
+      !built.keyframePrompt.includes('Vespera-9 Orbital Relay') ||
+      built.keyframePrompt.toLowerCase().includes('malacca')
+    ) {
+      throw new Error(`Unexpected prompt content: ${built.keyframePrompt}`);
     }
   });
 

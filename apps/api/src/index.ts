@@ -123,6 +123,17 @@ import {
 	transitionRenderJobInD1,
 	verifyRenderHmacRequest,
 } from "./render_jobs.js";
+import {
+	applyStoryboardActionInD1,
+	createAndSaveStoryboardInD1,
+	type DirectorShot,
+	type MayurixCharacterBible,
+	type MayurixStoryBible,
+	type MayurixWorldBible,
+	saveCharacterBibleInD1,
+	saveStoryBibleInD1,
+	saveWorldBibleInD1,
+} from "./mayurix_studio.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -1748,6 +1759,57 @@ export default {
 				errorReason: body.errorReason ? String(body.errorReason) : undefined,
 			});
 			return new Response(JSON.stringify(result), { status: result.httpStatus, headers });
+		}
+
+		// MVP-2B.5: Mayurix Creative Studio (Story, Character, World Bibles & Storyboard)
+		if (path === "/api/v1/mayurix/story-bibles" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as MayurixStoryBible | null;
+			if (!body) return new Response(JSON.stringify({ error: "INVALID_JSON" }), { status: 400, headers });
+			const res = await saveStoryBibleInD1(env.DB as D1Database, body, auth.actorId || "founder");
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/mayurix/characters" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as MayurixCharacterBible | null;
+			if (!body) return new Response(JSON.stringify({ error: "INVALID_JSON" }), { status: 400, headers });
+			const res = await saveCharacterBibleInD1(env.DB as D1Database, body, auth.actorId || "founder");
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/mayurix/worlds" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as MayurixWorldBible | null;
+			if (!body) return new Response(JSON.stringify({ error: "INVALID_JSON" }), { status: 400, headers });
+			const res = await saveWorldBibleInD1(env.DB as D1Database, body, auth.actorId || "founder");
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/mayurix/storyboards" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as { storyId?: string } | null;
+			if (!body?.storyId) return new Response(JSON.stringify({ error: "MISSING_STORY_ID" }), { status: 400, headers });
+			const res = await createAndSaveStoryboardInD1(env.DB as D1Database, String(body.storyId), auth.actorId || "founder");
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		const sbActionMatch = /^\/api\/v1\/mayurix\/storyboards\/([^/]+)\/action$/.exec(path);
+		if (sbActionMatch && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const storyboardId = decodeURIComponent(sbActionMatch[1] || "");
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body?.action) return new Response(JSON.stringify({ error: "MISSING_STORYBOARD_ACTION" }), { status: 400, headers });
+			const res = await applyStoryboardActionInD1(env.DB as D1Database, {
+				storyboardId,
+				action: body.action as "approve" | "reject" | "edit_prompt" | "reorder_shots" | "replace_shot",
+				shotId: body.shotId ? String(body.shotId) : undefined,
+				newPrompt: body.newPrompt ? String(body.newPrompt) : undefined,
+				orderedShotIds: Array.isArray(body.orderedShotIds) ? (body.orderedShotIds as string[]) : undefined,
+				replacementShot: body.replacementShot as DirectorShot | undefined,
+				actorId: auth.actorId || "founder",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}
 
 		// Stage G4.4: Founder Hash-Bound Approval, Integrity Check & G4 Queue Dispatch
