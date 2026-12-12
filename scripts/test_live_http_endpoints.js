@@ -27,7 +27,22 @@ import {
   validateRenderManifestServerSide,
   recoverStalledRenderJobsInD1,
 } from '../dist/apps/api/src/render_jobs.js';
-import { FfmpegTier1RenderAdapter, probeMediaWithFfprobe } from './ffmpeg_renderer.mjs';
+import { FfmpegTier1RenderAdapter, probeMediaWithFfprobe, renderMultiSceneVerticalMaster, runTechnicalQaCheck } from './ffmpeg_renderer.mjs';
+import {
+  assertSafeRemoteUrl,
+  cleanupRenderWorkspace,
+  downloadVerifiedExternalAsset,
+  initRenderWorkspace,
+  renderProceduralCardPng,
+  resolveWorkspacePath,
+  validateLocalImageAsset,
+} from './render_assets.mjs';
+import {
+  EdgeTtsOptionalAdapter,
+  inspectWavFile,
+  PiperTtsAdapter,
+  sanitizeNarrationText,
+} from './tts_engine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -5768,6 +5783,252 @@ async function runTestSuite() {
     if (cbRes.status !== 422 || cbData.job?.status !== 'technical_qa_failed' || failEvents[0] !== 'render_job_render_complete' || failEvents[1] !== 'render_technical_qa_failed') {
       throw new Error(`Expected canonical technical_qa_failed sequence, got status=${cbRes.status}, events=${JSON.stringify(failEvents)}`);
     }
+  });
+
+  // ======================================================================
+  // STAGE MVP-2B: REAL MEDIA ENGINE TESTS (18 FOCUSED SECURITY & RENDER TESTS)
+  // ======================================================================
+  const mvp2bWs = initRenderWorkspace(path.join(rootDir, 'artifacts_media'), 'MVP2B_TEST_WS');
+
+  function writeTestWav(wavPath, durationSec = 1.6, freqHz = 330) {
+    const sampleRate = 22050;
+    const numSamples = Math.round(sampleRate * durationSec);
+    const dataSize = numSamples * 2;
+    const buf = Buffer.alloc(44 + dataSize);
+    buf.write('RIFF', 0);
+    buf.writeUInt32LE(36 + dataSize, 4);
+    buf.write('WAVE', 8);
+    buf.write('fmt ', 12);
+    buf.writeUInt32LE(16, 16);
+    buf.writeUInt16LE(1, 20);
+    buf.writeUInt16LE(1, 22);
+    buf.writeUInt32LE(sampleRate, 24);
+    buf.writeUInt32LE(sampleRate * 2, 28);
+    buf.writeUInt16LE(2, 32);
+    buf.writeUInt16LE(16, 34);
+    buf.write('data', 36);
+    buf.writeUInt32LE(dataSize, 40);
+    for (let i = 0; i < numSamples; i++) {
+      const val = Math.round(Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * 6000);
+      buf.writeInt16LE(val, 44 + i * 2);
+    }
+    fs.writeFileSync(wavPath, buf);
+  }
+
+  await assertCase('T-MVP2B-01 & T-MVP2B-14: Valid local PNG & Mayurix/Skandora distinct procedural cards', async () => {
+    const mayCard = path.join(mvp2bWs.assetsDir, 'may_card.png');
+    const skaCard = path.join(mvp2bWs.assetsDir, 'ska_card.png');
+    const rMay = renderProceduralCardPng({
+      brandTemplate: 'mayurix_vertical_v1',
+      cardType: 'hook_card',
+      headline: 'The Lost Fleet of Malacca',
+      subtext: 'Untold maritime legends',
+      outputPath: mayCard,
+    });
+    const rSka = renderProceduralCardPng({
+      brandTemplate: 'skandora_vertical_v1',
+      cardType: 'spec_card',
+      headline: '65W GaN Charger Specs',
+      specRows: [{ label: 'Output', value: '65W USB-C PD' }],
+      disclosureText: 'Affiliate disclosure: Commission earned.',
+      outputPath: skaCard,
+    });
+    const vMay = validateLocalImageAsset(mayCard, 'image/png', rMay.sha256Digest);
+    if (vMay.width !== 1080 || vMay.height !== 1920 || rMay.sha256Digest === rSka.sha256Digest) {
+      throw new Error('Expected valid 1080x1920 PNGs with distinct Mayurix/Skandora styling');
+    }
+  });
+
+  await assertCase('T-MVP2B-02, T-MVP2B-03, T-MVP2B-05: Invalid magic bytes, oversized, and unsupported MIME rejected', async () => {
+    const fakePng = path.join(mvp2bWs.assetsDir, 'fake.png');
+    fs.writeFileSync(fakePng, 'NOT_A_REAL_PNG_FILE_CONTENT');
+    let magicErr = false;
+    try { validateLocalImageAsset(fakePng); } catch (e) { magicErr = String(e.message).includes('INVALID_MAGIC_BYTES'); }
+    if (!magicErr) throw new Error('Expected INVALID_MAGIC_BYTES');
+
+    const badExt = path.join(mvp2bWs.assetsDir, 'bad.webp');
+    fs.writeFileSync(badExt, 'RIFF0000WEBP');
+    let extErr = false;
+    try { validateLocalImageAsset(badExt); } catch (e) { extErr = String(e.message).includes('UNSUPPORTED_EXTENSION'); }
+    if (!extErr) throw new Error('Expected UNSUPPORTED_EXTENSION');
+
+    let sizeErr = false;
+    try {
+      await downloadVerifiedExternalAsset({
+        sourceUrl: 'https://images.pexels.com/photos/1/big.png',
+        targetDir: mvp2bWs.assetsDir,
+        filename: 'big.png',
+        maxBytes: 100,
+        skipDnsCheck: true,
+        fetchImpl: async () => new Response(Buffer.alloc(200), { status: 200, headers: { 'content-type': 'image/png', 'content-length': '200' } }),
+      });
+    } catch (e) { sizeErr = String(e.message).includes('ASSET_TOO_LARGE'); }
+    if (!sizeErr) throw new Error('Expected ASSET_TOO_LARGE');
+  });
+
+  await assertCase('T-MVP2B-04 & T-MVP2B-13: Unsafe filename and workspace path traversal rejected', async () => {
+    let travErr = false;
+    try { resolveWorkspacePath(mvp2bWs.jobDir, '..', 'escape.png'); } catch (e) { travErr = String(e.message).includes('PATH_TRAVERSAL_REJECTED'); }
+    if (!travErr) throw new Error('Expected PATH_TRAVERSAL_REJECTED');
+
+    let nameErr = false;
+    try { validateLocalImageAsset(path.join(mvp2bWs.assetsDir, 'bad;name.png')); } catch (e) { nameErr = String(e.message).includes('UNSAFE_FILENAME'); }
+    if (!nameErr) throw new Error('Expected UNSAFE_FILENAME');
+  });
+
+  await assertCase('T-MVP2B-06 & T-MVP2B-07: SSRF private destination & redirect-to-private rejected', async () => {
+    let ssrfErr = false;
+    try { await assertSafeRemoteUrl('http://127.0.0.1/secret.png', { skipDnsCheck: true }); } catch (e) { ssrfErr = String(e.message).includes('INSECURE_PROTOCOL'); }
+    if (!ssrfErr) throw new Error('Expected INSECURE_PROTOCOL');
+
+    let metaErr = false;
+    try { await assertSafeRemoteUrl('https://169.254.169.254/latest/meta-data', { skipDnsCheck: true }); } catch (e) { metaErr = String(e.message).includes('SSRF_BLOCKED_HOST'); }
+    if (!metaErr) throw new Error('Expected SSRF_BLOCKED_HOST');
+
+    let redirErr = false;
+    try {
+      await downloadVerifiedExternalAsset({
+        sourceUrl: 'https://images.pexels.com/photos/1/ok.png',
+        targetDir: mvp2bWs.assetsDir,
+        filename: 'redir.png',
+        skipDnsCheck: true,
+        fetchImpl: async () => new Response(null, { status: 302, headers: { location: 'https://192.168.1.1/internal.png' } }),
+      });
+    } catch (e) { redirErr = String(e.message).includes('SSRF_BLOCKED_HOST'); }
+    if (!redirErr) throw new Error('Expected SSRF_BLOCKED_HOST on redirect to private IP');
+  });
+
+  await assertCase('T-MVP2B-08 & T-MVP2B-09: TTS sanitization, Piper failure handling, and Edge-TTS default OFF', async () => {
+    let injErr = false;
+    try { sanitizeNarrationText('Hello $(rm -rf /)'); } catch (e) { injErr = String(e.message).includes('UNSAFE_NARRATION_INPUT'); }
+    if (!injErr) throw new Error('Expected UNSAFE_NARRATION_INPUT');
+
+    const piper = new PiperTtsAdapter({ piperBin: 'nonexistent_piper_bin_xyz' });
+    let piperErr = false;
+    try {
+      piper.synthesizeToWav({ text: 'Clean narration', outputPath: path.join(mvp2bWs.audioDir, 'out.wav') });
+    } catch (e) {
+      piperErr = String(e.message).includes('PIPER_BINARY_MISSING') || String(e.message).includes('PIPER_MODEL_MISSING');
+    }
+    if (!piperErr) throw new Error('Expected fail-closed Piper error when binary/model missing');
+
+    const edge = new EdgeTtsOptionalAdapter();
+    let edgeErr = false;
+    try { edge.synthesizeWithFallback({ text: 'Clean', outputPath: path.join(mvp2bWs.audioDir, 'e.mp3') }); } catch (e) { edgeErr = String(e.message).includes('EDGE_TTS_DISABLED_BY_DEFAULT'); }
+    if (!edgeErr) throw new Error('Expected EDGE_TTS_DISABLED_BY_DEFAULT');
+  });
+
+  await assertCase('T-MVP2B-10, 11, 12, 15, 16, 17, 18: Multi-scene render, transitions, captions, disclosure, QA, SHA-256, and no sine in prod', async () => {
+    const scenes = [];
+    for (let i = 0; i < 4; i++) {
+      const imgPath = path.join(mvp2bWs.assetsDir, `sc_${i}.png`);
+      const wavPath = path.join(mvp2bWs.audioDir, `sc_${i}.wav`);
+      renderProceduralCardPng({
+        brandTemplate: 'mayurix_vertical_v1',
+        cardType: i === 3 ? 'cta_card' : 'story_scene_card',
+        headline: `Scene ${i + 1} Malacca Legend`,
+        subtext: 'Cinematic vertical render verification',
+        outputPath: imgPath,
+      });
+      writeTestWav(wavPath, 1.8, 320 + i * 30);
+      const wavInfo = inspectWavFile(wavPath);
+      if (wavInfo.durationSec < 1.7) throw new Error('WAV duration inspection failed');
+      scenes.push({
+        sceneIndex: i + 1,
+        imagePath: imgPath,
+        audioPath: wavPath,
+        captionText: `Scene ${i + 1} Malacca Legend unfolds`,
+        transition: i % 2 === 0 ? 'fade' : 'slide-left',
+        motion: i % 2 === 0 ? 'zoom-in' : 'pan-right',
+      });
+    }
+
+    // 1. Invalid transition rejected
+    let badTrans = false;
+    try {
+      await renderMultiSceneVerticalMaster({
+        jobId: 'MVP2B_BAD_TRANS',
+        contentId: 'CNT_BAD_TRANS',
+        businessUnitId: 'MAYURIX',
+        brandTemplate: 'mayurix_vertical_v1',
+        scenes: [{ ...scenes[0], transition: 'arbitrary_filter_exec' }],
+      }, { workDir: path.join(rootDir, 'artifacts_media') });
+    } catch (e) { badTrans = String(e.message).includes('INVALID_TRANSITION'); }
+    if (!badTrans) throw new Error('Expected INVALID_TRANSITION');
+
+    // 2. Caption injection rejected
+    let badCap = false;
+    try {
+      await renderMultiSceneVerticalMaster({
+        jobId: 'MVP2B_BAD_CAP',
+        contentId: 'CNT_BAD_CAP',
+        businessUnitId: 'MAYURIX',
+        brandTemplate: 'mayurix_vertical_v1',
+        scenes: [{ ...scenes[0], captionText: 'bad `whoami` caption' }],
+      }, { workDir: path.join(rootDir, 'artifacts_media') });
+    } catch (e) { badCap = String(e.message).includes('UNSAFE_RENDER_INPUT'); }
+    if (!badCap) throw new Error('Expected UNSAFE_RENDER_INPUT for caption injection');
+
+    // 3. Skandora missing disclosure rejected
+    let badDisc = false;
+    try {
+      await renderMultiSceneVerticalMaster({
+        jobId: 'MVP2B_NO_DISC',
+        contentId: 'CNT_NO_DISC',
+        businessUnitId: 'SKANDORA',
+        brandTemplate: 'skandora_vertical_v1',
+        disclosureText: '',
+        scenes,
+      }, { workDir: path.join(rootDir, 'artifacts_media') });
+    } catch (e) { badDisc = String(e.message).includes('MISSING_AFFILIATE_DISCLOSURE'); }
+    if (!badDisc) throw new Error('Expected MISSING_AFFILIATE_DISCLOSURE');
+
+    // 4. Production mode forbids sine test-tone fallback
+    let prodSineErr = false;
+    try {
+      await renderMultiSceneVerticalMaster({
+        jobId: 'MVP2B_NO_AUDIO',
+        contentId: 'CNT_NO_AUDIO',
+        businessUnitId: 'MAYURIX',
+        brandTemplate: 'mayurix_vertical_v1',
+        scenes: [{ ...scenes[0], audioPath: null }],
+      }, { workDir: path.join(rootDir, 'artifacts_media'), productionMode: true });
+    } catch (e) { prodSineErr = String(e.message).includes('PRODUCTION_AUDIO_REQUIRED'); }
+    if (!prodSineErr) throw new Error('Expected PRODUCTION_AUDIO_REQUIRED');
+
+    const qaSineCheck = runTechnicalQaCheck({
+      outputPath: mvp2bWs.assetsDir,
+      technicalMetadata: { widthPx: 1080, heightPx: 1920, codecVideo: 'h264', codecAudio: 'aac', fps: 24, durationMs: 6000, captionPlacementMode: 'renderer_safe_area_generated' },
+      sha256Digest: 'a'.repeat(64),
+      businessUnitId: 'MAYURIX',
+      usedSineFallback: true,
+      productionMode: true,
+    });
+    if (qaSineCheck.passed) throw new Error('Expected runTechnicalQaCheck to reject usedSineFallback in productionMode');
+
+    // 5. Full 4-scene production render + ffprobe + SHA-256 verification
+    const renderRes = await renderMultiSceneVerticalMaster({
+      jobId: 'MVP2B_4SCENE_OK',
+      contentId: 'CNT_MVP2B_4SCENE',
+      businessUnitId: 'MAYURIX',
+      brandTemplate: 'mayurix_vertical_v1',
+      scenes,
+    }, { workDir: path.join(rootDir, 'artifacts_media') });
+
+    if (
+      !renderRes.success ||
+      !renderRes.qa.passed ||
+      renderRes.technicalMetadata.widthPx !== 1080 ||
+      renderRes.technicalMetadata.heightPx !== 1920 ||
+      renderRes.technicalMetadata.codecVideo !== 'h264' ||
+      renderRes.technicalMetadata.codecAudio !== 'aac' ||
+      !/^[a-f0-9]{64}$/.test(renderRes.masterAsset.sha256Digest)
+    ) {
+      throw new Error(`Multi-scene render QA failed: ${JSON.stringify(renderRes)}`);
+    }
+
+    cleanupRenderWorkspace(mvp2bWs.jobDir);
+    cleanupRenderWorkspace(renderRes.workspaceDir);
   });
 
   console.log(`\n======================================================================`);

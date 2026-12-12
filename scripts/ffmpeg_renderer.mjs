@@ -13,6 +13,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sanitizeRenderCaptionText } from '../dist/apps/api/src/media_engine.js';
+import {
+  assertSafeFilename,
+  initRenderWorkspace,
+  resolveWorkspacePath,
+  validateLocalImageAsset,
+} from './render_assets.mjs';
+import { inspectWavFile } from './tts_engine.mjs';
 
 /**
  * Resolves ffmpeg or ffprobe executable portably across Linux/CI, macOS, and Windows.
@@ -255,4 +262,386 @@ export class FfmpegTier1RenderAdapter {
       technicalMetadata,
     };
   }
+}
+
+export const ALLOWED_TRANSITIONS = {
+  fade: 'fade',
+  dissolve: 'dissolve',
+  'slide-left': 'slideleft',
+  'slide-right': 'slideright',
+};
+
+const MOTION_FILTERS = {
+  'zoom-in': (frames) =>
+    `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='min(zoom+0.0011,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=24`,
+  'zoom-out': (frames) =>
+    `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='if(eq(on,1),1.10,max(1.0,zoom-0.0010))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=24`,
+  'pan-left': (frames) =>
+    `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='1.08':x='max(0,(iw-iw/zoom)*(1-on/${frames}))':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=24`,
+  'pan-right': (frames) =>
+    `scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='1.08':x='min(iw-iw/zoom,(iw-iw/zoom)*(on/${frames}))':y='ih/2-(ih/zoom/2)':d=${frames}:s=1080x1920:fps=24`,
+};
+
+function formatAssTime(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  return `${h}:${String(m).padStart(2, '0')}:${rem.toFixed(2).padStart(5, '0')}`;
+}
+
+function wrapCaptionAss(text, maxChars = 30) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  const lines = [];
+  let cur = '';
+  for (const w of words) {
+    if (!cur) cur = w;
+    else if (cur.length + 1 + w.length <= maxChars) cur += ` ${w}`;
+    else {
+      lines.push(cur);
+      cur = w;
+    }
+  }
+  if (cur) lines.push(cur);
+  return lines.slice(0, 3).join('\\N');
+}
+
+function buildAssSubtitles({ brandTemplate, scenes, disclosureText = '' }) {
+  const isSkandora = brandTemplate === 'skandora_vertical_v1';
+  const primaryColor = '&H00FFFFFF';
+  const backColor = isSkandora ? '&H800F766E' : '&H88090D1F';
+  const outlineColor = isSkandora ? '&H000F172A' : '&H001A1336';
+  const fontName = isSkandora ? 'Arial' : 'Georgia';
+
+  const header = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,${fontName},54,${primaryColor},&H000000FF,${outlineColor},${backColor},1,0,0,0,100,100,0,0,4,3,0,2,72,72,330,1
+Style: Disclosure,Arial,28,&H00A7F3D0,&H000000FF,&H000F172A,&HAA0F172A,1,0,0,0,100,100,0,0,4,2,0,2,60,60,180,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`;
+
+  const events = [];
+  let t = 0;
+  for (const sc of scenes) {
+    const start = formatAssTime(t + 0.08);
+    const end = formatAssTime(t + Math.max(0.5, sc.durationSec - 0.12));
+    const check = sanitizeRenderCaptionText(sc.captionText || '');
+    if (!check.safe) {
+      throw new Error(check.reason || 'UNSAFE_CAPTION_INPUT');
+    }
+    const wrapped = wrapCaptionAss(check.sanitized);
+    events.push(`Dialogue: 0,${start},${end},Default,,0,0,0,,${wrapped}`);
+    t += sc.durationSec;
+  }
+
+  if (isSkandora && disclosureText) {
+    const discCheck = sanitizeRenderCaptionText(disclosureText);
+    if (!discCheck.safe) {
+      throw new Error(discCheck.reason || 'UNSAFE_DISCLOSURE_INPUT');
+    }
+    events.push(`Dialogue: 1,0:00:00.00,${formatAssTime(t)},Disclosure,,0,0,0,,${discCheck.sanitized}`);
+  }
+
+  return `${header}${events.join('\n')}\n`;
+}
+
+export function runTechnicalQaCheck({
+  outputPath,
+  technicalMetadata,
+  sha256Digest,
+  businessUnitId,
+  disclosureText = '',
+  usedSineFallback = false,
+  productionMode = true,
+}) {
+  const defects = [];
+  if (productionMode && usedSineFallback) {
+    defects.push('PRODUCTION_AUDIO_REQUIRED: Sine test-tone fallback is forbidden in production mode.');
+  }
+  if (!outputPath || !fs.existsSync(outputPath)) {
+    defects.push('OUTPUT_FILE_MISSING: Rendered MP4 file does not exist.');
+  } else if (fs.statSync(outputPath).size <= 0) {
+    defects.push('OUTPUT_FILE_EMPTY: Rendered MP4 file is 0 bytes.');
+  }
+  if (!/^[a-f0-9]{64}$/i.test(String(sha256Digest || ''))) {
+    defects.push('INVALID_SHA256: Output SHA-256 must be 64-char hex.');
+  }
+  if (!technicalMetadata) {
+    defects.push('FFPROBE_METADATA_MISSING');
+  } else {
+    if (technicalMetadata.widthPx !== 1080 || technicalMetadata.heightPx !== 1920) {
+      defects.push(`INVALID_RESOLUTION: Expected 1080x1920, got ${technicalMetadata.widthPx}x${technicalMetadata.heightPx}.`);
+    }
+    if (!/^h264$/i.test(technicalMetadata.codecVideo || '')) {
+      defects.push(`INVALID_VIDEO_CODEC: Expected h264, got "${technicalMetadata.codecVideo}".`);
+    }
+    if (!/^aac$/i.test(technicalMetadata.codecAudio || '')) {
+      defects.push(`INVALID_AUDIO_CODEC: Expected aac, got "${technicalMetadata.codecAudio}".`);
+    }
+    if (technicalMetadata.fps < 24 || technicalMetadata.fps > 30) {
+      defects.push(`INVALID_FPS: Expected 24-30, got ${technicalMetadata.fps}.`);
+    }
+    if (technicalMetadata.durationMs < 3000 || technicalMetadata.durationMs > 120000) {
+      defects.push(`INVALID_DURATION_MS: ${technicalMetadata.durationMs}ms out of bounds.`);
+    }
+    if (technicalMetadata.captionPlacementMode !== 'renderer_safe_area_generated') {
+      defects.push('MISSING_CAPTION_PLACEMENT');
+    }
+  }
+  if (businessUnitId === 'SKANDORA' && !String(disclosureText || '').trim()) {
+    defects.push('MISSING_AFFILIATE_DISCLOSURE: SKANDORA production render requires disclosureText.');
+  }
+
+  return { passed: defects.length === 0, defects };
+}
+
+/**
+ * MVP-2B Multi-Scene Production Renderer
+ * Renders 4-7+ scenes with Ken Burns motion, allowlisted xfade transitions,
+ * ASS burned-in captions, narration + ducked BGM audio mixing, and ffprobe QA.
+ */
+export async function renderMultiSceneVerticalMaster(manifest, options = {}) {
+  const productionMode = options.productionMode !== false;
+  const ffmpegBin = options.ffmpegBin || resolveMediaBinary('ffmpeg');
+  const ffprobeBin = options.ffprobeBin || resolveMediaBinary('ffprobe');
+  const baseWorkDir = options.workDir || path.join(process.cwd(), 'artifacts_media');
+
+  if (!manifest?.jobId || !manifest?.businessUnitId || !Array.isArray(manifest?.scenes) || manifest.scenes.length === 0) {
+    throw new Error('INVALID_RENDER_MANIFEST: jobId, businessUnitId, and scenes[] are required.');
+  }
+  if (manifest.businessUnitId === 'SKANDORA' && !String(manifest.disclosureText || '').trim()) {
+    throw new Error('MISSING_AFFILIATE_DISCLOSURE: SKANDORA render requires disclosureText.');
+  }
+
+  const ws = initRenderWorkspace(baseWorkDir, manifest.jobId);
+  const startMs = Date.now();
+  const xfadeDur = 0.35;
+  const motionKeys = Object.keys(MOTION_FILTERS);
+  const normalizedScenes = [];
+
+  // 1. Validate inputs, measure narration WAV durations, and build per-scene motion clips
+  for (let i = 0; i < manifest.scenes.length; i++) {
+    const sc = manifest.scenes[i];
+    const transitionKey = sc.transition || 'fade';
+    if (!ALLOWED_TRANSITIONS[transitionKey]) {
+      throw new Error(`INVALID_TRANSITION: Transition "${transitionKey}" is not on the safe allowlist.`);
+    }
+
+    if (!sc.imagePath) {
+      throw new Error(`MISSING_SCENE_IMAGE: Scene ${i + 1} requires a validated imagePath.`);
+    }
+    validateLocalImageAsset(sc.imagePath);
+
+    if (!sc.audioPath) {
+      if (productionMode) {
+        throw new Error(`PRODUCTION_AUDIO_REQUIRED: Scene ${i + 1} missing narration audioPath.`);
+      }
+      throw new Error(`MISSING_SCENE_AUDIO: Scene ${i + 1} requires audioPath.`);
+    }
+    const wavInfo = inspectWavFile(sc.audioPath);
+    const sceneDurationSec = Math.max(2.2, Math.round((wavInfo.durationSec + 0.45) * 100) / 100);
+    const motion = sc.motion && MOTION_FILTERS[sc.motion] ? sc.motion : motionKeys[i % motionKeys.length];
+    const frames = Math.max(48, Math.round(sceneDurationSec * 24));
+    const clipPath = resolveWorkspacePath(ws.intermediateDir, `scene_${i}.mp4`);
+
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-protocol_whitelist', 'file,pipe',
+        '-loop', '1',
+        '-i', sc.imagePath,
+        '-vf', MOTION_FILTERS[motion](frames),
+        '-t', String(sceneDurationSec),
+        '-c:v', 'libx264',
+        '-pix_fmt', 'yuv420p',
+        '-r', '24',
+        '-an',
+        clipPath,
+      ],
+      { stdio: 'pipe', shell: false }
+    );
+
+    normalizedScenes.push({
+      ...sc,
+      transition: ALLOWED_TRANSITIONS[transitionKey],
+      durationSec: sceneDurationSec,
+      clipPath,
+      wavInfo,
+    });
+  }
+
+  // 2. Concatenate scene audio tracks with per-scene padding
+  const audioInputs = [];
+  const audioFilterParts = [];
+  for (let i = 0; i < normalizedScenes.length; i++) {
+    audioInputs.push('-i', normalizedScenes[i].audioPath);
+    audioFilterParts.push(`[${i}:a]aresample=44100,aformat=channel_layouts=mono,apad=whole_dur=${normalizedScenes[i].durationSec}[a${i}]`);
+  }
+  const concatLabels = normalizedScenes.map((_, i) => `[a${i}]`).join('');
+  const narrationWav = resolveWorkspacePath(ws.audioDir, 'narration_combined.wav');
+  execFileSync(
+    ffmpegBin,
+    [
+      '-y',
+      '-protocol_whitelist', 'file,pipe',
+      ...audioInputs,
+      '-filter_complex', `${audioFilterParts.join(';')};${concatLabels}concat=n=${normalizedScenes.length}:v=0:a=1[aout]`,
+      '-map', '[aout]',
+      narrationWav,
+    ],
+    { stdio: 'pipe', shell: false }
+  );
+
+  // 3. Mix narration with optional BGM (ducked to 14% so narration stays dominant)
+  const mixedAudio = resolveWorkspacePath(ws.audioDir, 'mixed_audio.m4a');
+  if (manifest.bgmPath) {
+    if (!fs.existsSync(manifest.bgmPath)) {
+      throw new Error(`BGM_NOT_FOUND: ${manifest.bgmPath}`);
+    }
+    const totalSec = normalizedScenes.reduce((acc, s) => acc + s.durationSec, 0);
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-protocol_whitelist', 'file,pipe',
+        '-i', narrationWav,
+        '-stream_loop', '-1',
+        '-i', manifest.bgmPath,
+        '-filter_complex',
+        `[0:a]volume=1.0[narr];[1:a]volume=0.14,afade=t=in:st=0:d=0.6,afade=t=out:st=${Math.max(0.5, totalSec - 0.8)}:d=0.8[bgm];[narr][bgm]amix=inputs=2:duration=first:dropout_transition=2,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`,
+        '-map', '[aout]',
+        '-c:a', 'aac',
+        '-b:a', '128k',
+        '-ar', '44100',
+        mixedAudio,
+      ],
+      { stdio: 'pipe', shell: false }
+    );
+  } else {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-protocol_whitelist', 'file,pipe',
+        '-i', narrationWav,
+        '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11',
+        '-c:a', 'aac',
+        '-b:a', '128k',
+        '-ar', '44100',
+        mixedAudio,
+      ],
+      { stdio: 'pipe', shell: false }
+    );
+  }
+
+  // 4. Write ASS subtitles & compose multi-scene xfade + subtitle burn-in
+  const assPath = resolveWorkspacePath(ws.captionsDir, 'subtitles.ass');
+  const assContent = buildAssSubtitles({
+    brandTemplate: manifest.brandTemplate,
+    scenes: normalizedScenes,
+    disclosureText: manifest.disclosureText || '',
+  });
+  fs.writeFileSync(assPath, assContent, 'utf8');
+
+  const safeOutName = assertSafeFilename(options.outputFilename || `${manifest.contentId}_1080x1920.mp4`);
+  const outFile = resolveWorkspacePath(ws.outputDir, safeOutName);
+
+  const videoInputs = [];
+  for (const sc of normalizedScenes) {
+    videoInputs.push('-i', sc.clipPath);
+  }
+  const mixedAudioInputIdx = normalizedScenes.length;
+  videoInputs.push('-i', mixedAudio);
+
+  let vChain = '';
+  if (normalizedScenes.length === 1) {
+    vChain = '[0:v]';
+  } else {
+    const parts = [];
+    let prev = '[0:v]';
+    let offsetAcc = normalizedScenes[0].durationSec - xfadeDur;
+    for (let i = 1; i < normalizedScenes.length; i++) {
+      const outLabel = i === normalizedScenes.length - 1 ? '[vxf]' : `[vx${i}]`;
+      parts.push(
+        `${prev}[${i}:v]xfade=transition=${normalizedScenes[i].transition}:duration=${xfadeDur}:offset=${offsetAcc.toFixed(2)}${outLabel}`
+      );
+      prev = outLabel;
+      offsetAcc += normalizedScenes[i].durationSec - xfadeDur;
+    }
+    vChain = `${parts.join(';')};[vxf]`;
+  }
+
+  const assFilterEscaped = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+  const fullVideoFilter =
+    normalizedScenes.length === 1
+      ? `[0:v]ass='${assFilterEscaped}'[vout]`
+      : `${vChain}ass='${assFilterEscaped}'[vout]`;
+
+  execFileSync(
+    ffmpegBin,
+    [
+      '-y',
+      '-protocol_whitelist', 'file,pipe',
+      ...videoInputs,
+      '-filter_complex', fullVideoFilter,
+      '-map', '[vout]',
+      '-map', `${mixedAudioInputIdx}:a`,
+      '-c:v', 'libx264',
+      '-pix_fmt', 'yuv420p',
+      '-preset', 'medium',
+      '-crf', '22',
+      '-r', '24',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-shortest',
+      '-movflags', '+faststart',
+      outFile,
+    ],
+    { stdio: 'pipe', shell: false }
+  );
+
+  // 5. Probe, hash, and run strict production Technical QA
+  const technicalMetadata = probeMediaWithFfprobe(outFile, ffprobeBin);
+  const fileBytes = fs.readFileSync(outFile);
+  const sha256Digest = crypto.createHash('sha256').update(fileBytes).digest('hex');
+
+  const qa = runTechnicalQaCheck({
+    outputPath: outFile,
+    technicalMetadata,
+    sha256Digest,
+    businessUnitId: manifest.businessUnitId,
+    disclosureText: manifest.disclosureText || '',
+    usedSineFallback: false,
+    productionMode,
+  });
+
+  if (!qa.passed) {
+    throw new Error(`TECHNICAL_QA_FAILED: ${qa.defects.join('; ')}`);
+  }
+
+  return {
+    success: true,
+    outputPath: outFile,
+    workspaceDir: ws.jobDir,
+    renderDurationMs: Date.now() - startMs,
+    sceneCount: normalizedScenes.length,
+    masterAsset: {
+      storageBackend: 'local_ci_artifact',
+      storageRef: `ci-artifact://${path.basename(outFile)}`,
+      sha256Digest,
+      byteSize: fileBytes.byteLength,
+      mimeType: 'video/mp4',
+    },
+    technicalMetadata,
+    qa,
+  };
 }
