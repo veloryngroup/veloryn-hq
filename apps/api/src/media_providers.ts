@@ -292,9 +292,6 @@ export class CloudflareWorkersAiImageProvider implements MediaGenerationProvider
 				raw = await this.aiRunner.run(this.model, {
 					prompt: promptWithGuidance,
 					steps: req.steps ?? 4,
-					width: req.width,
-					height: req.height,
-					seed: req.seed,
 				});
 			}
 
@@ -336,9 +333,6 @@ export class CloudflareWorkersAiImageProvider implements MediaGenerationProvider
 				body: JSON.stringify({
 					prompt: promptWithGuidance,
 					steps: req.steps ?? 4,
-					width: req.width,
-					height: req.height,
-					seed: req.seed,
 				}),
 			});
 		}
