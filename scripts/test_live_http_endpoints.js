@@ -5601,6 +5601,175 @@ async function runTestSuite() {
     }
   });
 
+  await assertCase('T-MVP2A-R2-01: Retry attempt refreshes started_at_utc and is not immediately re-staled', async () => {
+    const r2ContentId = `CNT-MAYURIX-R201-${Date.now()}`;
+    const now = new Date().toISOString();
+    sqliteDb.prepare(
+      "INSERT INTO content_items (id, business_unit_id, format, title, status, rights_manifest_ref, qa_state, created_at_utc, updated_at_utc) VALUES (?, 'MAYURIX', 'vertical_9_16_short', 'R2-01 Retry Timestamp', 'shot_plan_ready', ?, 'passed', ?, ?)"
+    ).run(r2ContentId, mvp2aRmId, now, now);
+
+    const createRes = await fetch(`${BASE_URL}/api/v1/g4/render/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: r2ContentId,
+        businessUnitId: 'MAYURIX',
+        scriptSha256: '1'.repeat(64),
+        shotPlanSha256: '2'.repeat(64),
+        scenes: [{ sceneIndex: 1, durationSec: 4, visualType: 'internal_procedural', narrationText: 'Retry test', captionText: 'Retry test' }],
+      }),
+    });
+    const created = await createRes.json();
+    const jobId = created.job.id;
+    const manifestPath = `/api/v1/g4/render/jobs/${jobId}/manifest`;
+
+    // Attempt 1 starts
+    const ts1 = Math.floor(Date.now() / 1000);
+    const n1 = generateSecureNonce();
+    const s1 = await signRenderHmacRequest({ secret: mvp2aSecret, method: 'GET', path: manifestPath, jobId, timestampSec: ts1, nonce: n1, bodyText: '' });
+    const claim1 = await (await fetch(`${BASE_URL}${manifestPath}`, {
+      headers: { 'X-Veloryn-Timestamp': String(ts1), 'X-Veloryn-Nonce': n1, 'X-Veloryn-Signature': s1 },
+    })).json();
+    if (claim1.job?.attemptCount !== 1 || !claim1.job?.startedAtUtc) {
+      throw new Error(`Attempt 1 failed: ${JSON.stringify(claim1)}`);
+    }
+
+    // Simulate Attempt 1 becoming stale 30 minutes ago, then run recovery -> render_retryable
+    const oldStart = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    sqliteDb.prepare('UPDATE render_jobs SET started_at_utc = ? WHERE id = ?').run(oldStart, jobId);
+    const rec1 = await recoverStalledRenderJobsInD1(d1Adapter);
+    const afterRec1 = sqliteDb.prepare('SELECT status FROM render_jobs WHERE id = ?').get(jobId);
+    if (rec1.retryableCount < 1 || afterRec1.status !== 'render_retryable') {
+      throw new Error(`Expected render_retryable after stale recovery, got ${afterRec1?.status}`);
+    }
+
+    // Attempt 2 starts with fresh nonce -> started_at_utc must be refreshed
+    const ts2 = Math.floor(Date.now() / 1000);
+    const n2 = generateSecureNonce();
+    const s2 = await signRenderHmacRequest({ secret: mvp2aSecret, method: 'GET', path: manifestPath, jobId, timestampSec: ts2, nonce: n2, bodyText: '' });
+    const claim2 = await (await fetch(`${BASE_URL}${manifestPath}`, {
+      headers: { 'X-Veloryn-Timestamp': String(ts2), 'X-Veloryn-Nonce': n2, 'X-Veloryn-Signature': s2 },
+    })).json();
+    if (claim2.job?.attemptCount !== 2 || claim2.job?.status !== 'render_running' || claim2.job.startedAtUtc <= oldStart) {
+      throw new Error(`Attempt 2 did not refresh started_at_utc: old=${oldStart}, new=${claim2.job?.startedAtUtc}`);
+    }
+
+    // Immediate recovery must NOT mark Attempt 2 stale
+    await recoverStalledRenderJobsInD1(d1Adapter);
+    const afterRec2 = sqliteDb.prepare('SELECT status FROM render_jobs WHERE id = ?').get(jobId);
+    if (afterRec2.status !== 'render_running') {
+      throw new Error(`Expected Attempt 2 to stay render_running, got ${afterRec2.status}`);
+    }
+  });
+
+  await assertCase('T-MVP2A-R2-02: Concurrent/duplicate worker manifest claim fails closed with 409 for second worker', async () => {
+    const r2ContentId = `CNT-MAYURIX-R202-${Date.now()}`;
+    const now = new Date().toISOString();
+    sqliteDb.prepare(
+      "INSERT INTO content_items (id, business_unit_id, format, title, status, rights_manifest_ref, qa_state, created_at_utc, updated_at_utc) VALUES (?, 'MAYURIX', 'vertical_9_16_short', 'R2-02 Concurrent Claim', 'shot_plan_ready', ?, 'passed', ?, ?)"
+    ).run(r2ContentId, mvp2aRmId, now, now);
+
+    const created = await (await fetch(`${BASE_URL}/api/v1/g4/render/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: r2ContentId,
+        businessUnitId: 'MAYURIX',
+        scriptSha256: '3'.repeat(64),
+        shotPlanSha256: '4'.repeat(64),
+        scenes: [{ sceneIndex: 1, durationSec: 4, visualType: 'internal_procedural', narrationText: 'Race test', captionText: 'Race test' }],
+      }),
+    })).json();
+    const jobId = created.job.id;
+    const manifestPath = `/api/v1/g4/render/jobs/${jobId}/manifest`;
+
+    const ts = Math.floor(Date.now() / 1000);
+    const nA = generateSecureNonce();
+    const nB = generateSecureNonce();
+    const sA = await signRenderHmacRequest({ secret: mvp2aSecret, method: 'GET', path: manifestPath, jobId, timestampSec: ts, nonce: nA, bodyText: '' });
+    const sB = await signRenderHmacRequest({ secret: mvp2aSecret, method: 'GET', path: manifestPath, jobId, timestampSec: ts, nonce: nB, bodyText: '' });
+
+    const [resA, resB] = await Promise.all([
+      fetch(`${BASE_URL}${manifestPath}`, { headers: { 'X-Veloryn-Timestamp': String(ts), 'X-Veloryn-Nonce': nA, 'X-Veloryn-Signature': sA } }),
+      fetch(`${BASE_URL}${manifestPath}`, { headers: { 'X-Veloryn-Timestamp': String(ts), 'X-Veloryn-Nonce': nB, 'X-Veloryn-Signature': sB } }),
+    ]);
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    const bodyA = await resA.json();
+    const bodyB = await resB.json();
+    const loser = resA.status === 409 ? bodyA : bodyB;
+    if (statuses[0] !== 200 || statuses[1] !== 409 || loser.manifest) {
+      throw new Error(`Expected exactly one 200 and one 409 without manifest, got statuses=${statuses.join(',')}`);
+    }
+  });
+
+  await assertCase('T-MVP2A-R2-03: Callback enforces canonical render_running -> render_complete -> technical_qa_failed/awaiting_visual_qa transitions', async () => {
+    // 1. Verify T-MVP2A-12 success job logged render_running -> render_complete -> awaiting_visual_qa
+    const okEvents = sqliteDb
+      .prepare("SELECT event_type FROM event_log WHERE job_id = ? AND event_type IN ('render_job_render_complete', 'render_job_completed_awaiting_visual_qa') ORDER BY rowid ASC")
+      .all(mvp2aJobId)
+      .map(r => r.event_type);
+    if (okEvents[0] !== 'render_job_render_complete' || okEvents[1] !== 'render_job_completed_awaiting_visual_qa') {
+      throw new Error(`Expected canonical success transition events, got ${JSON.stringify(okEvents)}`);
+    }
+
+    // 2. Verify technical QA failure transitions render_running -> render_complete -> technical_qa_failed
+    const qaFailContentId = `CNT-MAYURIX-R203-${Date.now()}`;
+    const now = new Date().toISOString();
+    sqliteDb.prepare(
+      "INSERT INTO content_items (id, business_unit_id, format, title, status, rights_manifest_ref, qa_state, created_at_utc, updated_at_utc) VALUES (?, 'MAYURIX', 'vertical_9_16_short', 'R2-03 QA Fail Flow', 'shot_plan_ready', ?, 'passed', ?, ?)"
+    ).run(qaFailContentId, mvp2aRmId, now, now);
+
+    const created = await (await fetch(`${BASE_URL}/api/v1/g4/render/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${validFounderToken}` },
+      body: JSON.stringify({
+        contentId: qaFailContentId,
+        businessUnitId: 'MAYURIX',
+        scriptSha256: '5'.repeat(64),
+        shotPlanSha256: '6'.repeat(64),
+        scenes: [{ sceneIndex: 1, durationSec: 4, visualType: 'internal_procedural', narrationText: 'QA fail', captionText: 'QA fail' }],
+      }),
+    })).json();
+    const jobId = created.job.id;
+
+    // Claim manifest -> render_running
+    const ts1 = Math.floor(Date.now() / 1000);
+    const n1 = generateSecureNonce();
+    const mPath = `/api/v1/g4/render/jobs/${jobId}/manifest`;
+    const s1 = await signRenderHmacRequest({ secret: mvp2aSecret, method: 'GET', path: mPath, jobId, timestampSec: ts1, nonce: n1, bodyText: '' });
+    await fetch(`${BASE_URL}${mPath}`, { headers: { 'X-Veloryn-Timestamp': String(ts1), 'X-Veloryn-Nonce': n1, 'X-Veloryn-Signature': s1 } });
+
+    // Send callback with bad resolution (640x480) -> must pass through render_complete to technical_qa_failed
+    const cbPath = `/api/v1/g4/render/jobs/${jobId}/callback`;
+    const cbBody = JSON.stringify({
+      businessUnitId: 'MAYURIX',
+      outcome: 'complete',
+      storageBackend: 'external_signed_ref',
+      storageRef: 'gh-release://veloryngroup/veloryn-hq/bad.mp4',
+      sha256Digest: '7'.repeat(64),
+      byteSize: 1024,
+      technicalMetadata: { codecVideo: 'h264', codecAudio: 'aac', widthPx: 640, heightPx: 480, fps: 24, durationMs: 4000, captionPlacementMode: 'renderer_safe_area_generated', structuralValidationPassed: false },
+    });
+    const ts2 = Math.floor(Date.now() / 1000);
+    const n2 = generateSecureNonce();
+    const s2 = await signRenderHmacRequest({ secret: mvp2aSecret, method: 'POST', path: cbPath, jobId, timestampSec: ts2, nonce: n2, bodyText: cbBody });
+    const cbRes = await fetch(`${BASE_URL}${cbPath}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Veloryn-Timestamp': String(ts2), 'X-Veloryn-Nonce': n2, 'X-Veloryn-Signature': s2 },
+      body: cbBody,
+    });
+    const cbData = await cbRes.json();
+    const failEvents = sqliteDb
+      .prepare("SELECT event_type FROM event_log WHERE job_id = ? AND event_type IN ('render_job_render_complete', 'render_technical_qa_failed') ORDER BY rowid ASC")
+      .all(jobId)
+      .map(r => r.event_type);
+
+    if (cbRes.status !== 422 || cbData.job?.status !== 'technical_qa_failed' || failEvents[0] !== 'render_job_render_complete' || failEvents[1] !== 'render_technical_qa_failed') {
+      throw new Error(`Expected canonical technical_qa_failed sequence, got status=${cbRes.status}, events=${JSON.stringify(failEvents)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);

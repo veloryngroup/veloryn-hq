@@ -755,10 +755,18 @@ export async function transitionRenderJobInD1(
 	}
 
 	const now = new Date().toISOString();
+	const upd = await db
+		.prepare('UPDATE render_jobs SET status = ?, last_error = COALESCE(?, last_error), updated_at_utc = ? WHERE id = ? AND status = ?')
+		.bind(params.toStatus, params.errorReason || null, now, params.jobId, fromStatus)
+		.run();
+	if (!upd.success || (upd.meta?.changes ?? 0) !== 1) {
+		return {
+			success: false,
+			httpStatus: 409,
+			error: `RENDER_JOB_STATE_CONFLICT: Job ${params.jobId} state changed concurrently.`,
+		};
+	}
 	await db.batch([
-		db
-			.prepare('UPDATE render_jobs SET status = ?, last_error = COALESCE(?, last_error), updated_at_utc = ? WHERE id = ?')
-			.bind(params.toStatus, params.errorReason || null, now, params.jobId),
 		await buildRenderAuditStmt(db, 'render_job_transitioned', params.businessUnitId, params.actorId, params.jobId, {
 			fromStatus,
 			toStatus: params.toStatus,
@@ -785,21 +793,15 @@ export async function getAuthorizedRenderManifestInD1(
 
 	const status = row.status as RenderJobStatus;
 	const bu = row.business_unit_id as 'MAYURIX' | 'SKANDORA';
-	const now = new Date().toISOString();
 
-	if (status === 'render_queued' || status === 'render_retryable') {
-		const nextAttempt = Number(row.attempt_count || 0) + 1;
-		await db.batch([
-			db
-				.prepare(
-					"UPDATE render_jobs SET status = 'render_running', attempt_count = ?, started_at_utc = COALESCE(started_at_utc, ?), updated_at_utc = ? WHERE id = ?"
-				)
-				.bind(nextAttempt, now, now, jobId),
-			await buildRenderAuditStmt(db, 'render_job_started', bu, 'render_worker_hmac', jobId, {
-				attemptCount: nextAttempt,
-			}),
-		]);
-	} else if (status !== 'render_running') {
+	if (status === 'render_running') {
+		return {
+			success: false,
+			httpStatus: 409,
+			error: `RENDER_JOB_ALREADY_CLAIMED: Job ${jobId} is already in "render_running".`,
+		};
+	}
+	if (status !== 'render_queued' && status !== 'render_retryable') {
 		return {
 			success: false,
 			httpStatus: 422,
@@ -807,18 +809,47 @@ export async function getAuthorizedRenderManifestInD1(
 		};
 	}
 
+	assertValidRenderTransition(status, 'render_running');
+
 	const manifest = JSON.parse(String(row.manifest_json)) as RenderJobManifest;
 	const check = validateRenderManifestServerSide(manifest);
 	if (!check.valid) {
 		return { success: false, httpStatus: 422, error: check.defects[0] };
 	}
 
+	// Atomic compare-and-set claim; refreshes started_at_utc on every claimed attempt (R2-01 & R2-02)
+	const now = new Date().toISOString();
+	const claimRes = await db
+		.prepare(
+			"UPDATE render_jobs SET status = 'render_running', attempt_count = attempt_count + 1, started_at_utc = ?, updated_at_utc = ? WHERE id = ? AND status IN ('render_queued', 'render_retryable')"
+		)
+		.bind(now, now, jobId)
+		.run();
+
+	if (!claimRes.success || (claimRes.meta?.changes ?? 0) !== 1) {
+		return {
+			success: false,
+			httpStatus: 409,
+			error: `RENDER_JOB_ALREADY_CLAIMED: Concurrent worker already claimed ${jobId}.`,
+		};
+	}
+
 	const latest = await db.prepare('SELECT * FROM render_jobs WHERE id = ?').bind(jobId).first<Record<string, unknown>>();
+	const claimedJob = latest ? mapRenderJobRow(latest) : undefined;
+	await db.batch([
+		await buildRenderAuditStmt(db, 'render_job_started', bu, 'render_worker_hmac', jobId, {
+			fromStatus: status,
+			toStatus: 'render_running',
+			attemptCount: claimedJob?.attemptCount ?? Number(row.attempt_count || 0) + 1,
+			startedAtUtc: now,
+		}),
+	]);
+
 	return {
 		success: true,
 		httpStatus: 200,
 		manifest,
-		job: latest ? mapRenderJobRow(latest) : undefined,
+		job: claimedJob,
 	};
 }
 
@@ -881,17 +912,24 @@ export async function processRenderCallbackInD1(
 		const attempts = Number(row.attempt_count || 1);
 		const maxAttempts = Number(row.max_attempts || 3);
 		const nextStatus: RenderJobStatus = attempts < maxAttempts ? 'render_retryable' : 'render_failed';
+		assertValidRenderTransition('render_running', nextStatus);
+
+		const failUpd = await db
+			.prepare("UPDATE render_jobs SET status = ?, last_error = ?, updated_at_utc = ? WHERE id = ? AND status = 'render_running'")
+			.bind(nextStatus, params.errorMessage || 'RENDER_EXECUTION_FAILED', now, params.jobId)
+			.run();
+		if (!failUpd.success || (failUpd.meta?.changes ?? 0) !== 1) {
+			return { success: false, httpStatus: 409, error: `RENDER_JOB_STATE_CONFLICT: ${params.jobId}` };
+		}
+
 		await db.batch([
-			db
-				.prepare('UPDATE render_jobs SET status = ?, last_error = ?, updated_at_utc = ? WHERE id = ?')
-				.bind(nextStatus, params.errorMessage || 'RENDER_EXECUTION_FAILED', now, params.jobId),
 			await buildRenderAuditStmt(
 				db,
 				nextStatus === 'render_failed' ? 'render_job_terminal_failure' : 'render_job_retry_scheduled',
 				params.businessUnitId,
 				'render_worker_hmac',
 				params.jobId,
-				{ attempts, maxAttempts, errorMessage: params.errorMessage || null },
+				{ fromStatus: 'render_running', toStatus: nextStatus, attempts, maxAttempts, errorMessage: params.errorMessage || null },
 				nextStatus === 'render_failed' ? 'failed' : 'retryable'
 			),
 		]);
@@ -899,6 +937,23 @@ export async function processRenderCallbackInD1(
 		return { success: true, httpStatus: 200, job: updated ? mapRenderJobRow(updated) : undefined };
 	}
 
+	// Step 1 (R2-03): Enforce canonical transition render_running -> render_complete
+	assertValidRenderTransition('render_running', 'render_complete');
+	const completeUpd = await db
+		.prepare("UPDATE render_jobs SET status = 'render_complete', completed_at_utc = ?, updated_at_utc = ? WHERE id = ? AND status = 'render_running'")
+		.bind(now, now, params.jobId)
+		.run();
+	if (!completeUpd.success || (completeUpd.meta?.changes ?? 0) !== 1) {
+		return { success: false, httpStatus: 409, error: `RENDER_JOB_STATE_CONFLICT: ${params.jobId}` };
+	}
+	await db.batch([
+		await buildRenderAuditStmt(db, 'render_job_render_complete', params.businessUnitId, 'render_worker_hmac', params.jobId, {
+			fromStatus: 'render_running',
+			toStatus: 'render_complete',
+		}),
+	]);
+
+	// Step 2: Technical QA & D1 master registration
 	const reg = await registerRenderedMasterInD1(db, {
 		contentId: String(row.content_id),
 		businessUnitId: params.businessUnitId,
@@ -912,9 +967,11 @@ export async function processRenderCallbackInD1(
 	});
 
 	if (!reg.success) {
+		// Step 3a (R2-03): Enforce canonical transition render_complete -> technical_qa_failed
+		assertValidRenderTransition('render_complete', 'technical_qa_failed');
 		await db.batch([
 			db
-				.prepare("UPDATE render_jobs SET status = 'technical_qa_failed', last_error = ?, updated_at_utc = ? WHERE id = ?")
+				.prepare("UPDATE render_jobs SET status = 'technical_qa_failed', last_error = ?, updated_at_utc = ? WHERE id = ? AND status = 'render_complete'")
 				.bind(reg.defects.join('; '), now, params.jobId),
 			await buildRenderAuditStmt(
 				db,
@@ -922,7 +979,7 @@ export async function processRenderCallbackInD1(
 				params.businessUnitId,
 				'render_worker_hmac',
 				params.jobId,
-				{ defects: reg.defects },
+				{ fromStatus: 'render_complete', toStatus: 'technical_qa_failed', defects: reg.defects },
 				'failed'
 			),
 		]);
@@ -936,19 +993,21 @@ export async function processRenderCallbackInD1(
 		};
 	}
 
+	// Step 3b (R2-03): Enforce canonical transition render_complete -> awaiting_visual_qa
+	assertValidRenderTransition('render_complete', 'awaiting_visual_qa');
 	await db.batch([
 		db
 			.prepare(
-				"UPDATE render_jobs SET status = 'awaiting_visual_qa', output_asset_id = ?, completed_at_utc = ?, updated_at_utc = ? WHERE id = ?"
+				"UPDATE render_jobs SET status = 'awaiting_visual_qa', output_asset_id = ?, updated_at_utc = ? WHERE id = ? AND status = 'render_complete'"
 			)
-			.bind(reg.assetId || null, now, now, params.jobId),
+			.bind(reg.assetId || null, now, params.jobId),
 		await buildRenderAuditStmt(
 			db,
 			'render_job_completed_awaiting_visual_qa',
 			params.businessUnitId,
 			'render_worker_hmac',
 			params.jobId,
-			{ assetId: reg.assetId, sha256Digest: reg.sha256Digest }
+			{ fromStatus: 'render_complete', toStatus: 'awaiting_visual_qa', assetId: reg.assetId, sha256Digest: reg.sha256Digest }
 		),
 	]);
 
@@ -987,18 +1046,22 @@ export async function recoverStalledRenderJobsInD1(
 		const attempts = Number(row.attempt_count || 0);
 		const maxAttempts = Number(row.max_attempts || 3);
 		const nextStatus: RenderJobStatus = attempts < maxAttempts ? 'render_retryable' : 'render_failed';
+		assertValidRenderTransition('render_running', nextStatus);
+
+		const recUpd = await db
+			.prepare("UPDATE render_jobs SET status = ?, last_error = ?, updated_at_utc = ? WHERE id = ? AND status = 'render_running'")
+			.bind(nextStatus, 'RENDER_JOB_TIMEOUT_RECOVERED', now, jobId)
+			.run();
+		if (!recUpd.success || (recUpd.meta?.changes ?? 0) !== 1) continue;
 
 		await db.batch([
-			db
-				.prepare('UPDATE render_jobs SET status = ?, last_error = ?, updated_at_utc = ? WHERE id = ?')
-				.bind(nextStatus, 'RENDER_JOB_TIMEOUT_RECOVERED', now, jobId),
 			await buildRenderAuditStmt(
 				db,
 				nextStatus === 'render_failed' ? 'render_job_timeout_failed' : 'render_job_timeout_retryable',
 				bu,
 				'system_cron',
 				jobId,
-				{ attempts, maxAttempts, cutoffIso },
+				{ fromStatus: 'render_running', toStatus: nextStatus, attempts, maxAttempts, cutoffIso },
 				nextStatus === 'render_failed' ? 'failed' : 'retryable'
 			),
 		]);
