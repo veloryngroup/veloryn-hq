@@ -306,13 +306,65 @@ function wrapCaptionAss(text, maxChars = 30) {
   return lines.slice(0, 3).join('\\N');
 }
 
-function buildAssSubtitles({ brandTemplate, scenes, disclosureText = '' }) {
+export function buildCanonicalTimeline(scenes, xfadeDur = 0.35) {
+  const entries = [];
+  let cursor = 0;
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const dur = Number(sc.durationSec || 0);
+    const wavDur = Number(sc.wavInfo?.durationSec ?? sc.narrationDurationSec ?? Math.max(0.5, dur - 0.55));
+    const sceneStartSec = i === 0 ? 0 : Math.round((cursor - xfadeDur) * 1000) / 1000;
+    const sceneEndSec = Math.round((sceneStartSec + dur) * 1000) / 1000;
+    const transitionInSec = i === 0 ? 0 : xfadeDur;
+    const transitionOutSec = i === scenes.length - 1 ? 0 : xfadeDur;
+    const narrationStartSec = Math.round((i === 0 ? 0.15 : sceneStartSec + xfadeDur) * 1000) / 1000;
+    const narrationEndSec = Math.round(Math.min(sceneEndSec - 0.08, narrationStartSec + wavDur) * 1000) / 1000;
+
+    // Split caption text into clean phrase-level segments inside [narrationStartSec, narrationEndSec]
+    const cleanText = sanitizeRenderCaptionText(sc.captionText || '');
+    if (!cleanText.safe) {
+      throw new Error(cleanText.reason || 'UNSAFE_CAPTION_INPUT');
+    }
+    const words = cleanText.sanitized.split(/\s+/).filter(Boolean);
+    const chunks = [];
+    for (let w = 0; w < words.length; w += 6) {
+      chunks.push(words.slice(w, w + 6).join(' '));
+    }
+    if (chunks.length === 0) chunks.push('');
+    const narrSpan = Math.max(0.4, narrationEndSec - narrationStartSec);
+    const chunkDur = narrSpan / chunks.length;
+    const captionSegments = chunks.map((text, idx) => ({
+      startSec: Math.round((narrationStartSec + idx * chunkDur) * 1000) / 1000,
+      endSec: Math.round((narrationStartSec + (idx + 1) * chunkDur) * 1000) / 1000,
+      text,
+    }));
+
+    entries.push({
+      sceneIndex: i,
+      sceneStartSec,
+      sceneEndSec,
+      durationSec: dur,
+      transitionInSec,
+      transitionOutSec,
+      narrationStartSec,
+      narrationEndSec,
+      captionSegments,
+    });
+    cursor = sceneEndSec;
+  }
+
+  const totalDurationSec = entries.length > 0 ? entries[entries.length - 1].sceneEndSec : 0;
+  return { xfadeDur, totalDurationSec, scenes: entries };
+}
+
+function buildAssSubtitles({ brandTemplate, timeline, disclosureText = '' }) {
   const isSkandora = brandTemplate === 'skandora_vertical_v1';
   const primaryColor = '&H00FFFFFF';
-  const backColor = isSkandora ? '&H800F766E' : '&H88090D1F';
-  const outlineColor = isSkandora ? '&H000F172A' : '&H001A1336';
+  const outlineColor = isSkandora ? '&H000F172A' : '&H000B1020';
+  const backColor = '&H66000000';
   const fontName = isSkandora ? 'Arial' : 'Georgia';
 
+  // BorderStyle=1: crisp outlined text with subtle drop shadow (no giant opaque rectangle)
   const header = `[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -321,25 +373,22 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,${fontName},54,${primaryColor},&H000000FF,${outlineColor},${backColor},1,0,0,0,100,100,0,0,4,3,0,2,72,72,330,1
-Style: Disclosure,Arial,28,&H00A7F3D0,&H000000FF,&H000F172A,&HAA0F172A,1,0,0,0,100,100,0,0,4,2,0,2,60,60,180,1
+Style: Default,${fontName},56,${primaryColor},&H000000FF,${outlineColor},${backColor},1,0,0,0,100,100,0,0,1,4,2,2,84,84,340,1
+Style: Disclosure,Arial,28,&H00A7F3D0,&H000000FF,&H000F172A,&H880F172A,1,0,0,0,100,100,0,0,1,3,1,2,60,60,180,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 `;
 
   const events = [];
-  let t = 0;
-  for (const sc of scenes) {
-    const start = formatAssTime(t + 0.08);
-    const end = formatAssTime(t + Math.max(0.5, sc.durationSec - 0.12));
-    const check = sanitizeRenderCaptionText(sc.captionText || '');
-    if (!check.safe) {
-      throw new Error(check.reason || 'UNSAFE_CAPTION_INPUT');
+  for (const entry of timeline.scenes) {
+    for (const seg of entry.captionSegments) {
+      if (!seg.text) continue;
+      const start = formatAssTime(seg.startSec);
+      const end = formatAssTime(Math.max(seg.startSec + 0.25, seg.endSec));
+      const wrapped = wrapCaptionAss(seg.text, 26);
+      events.push(`Dialogue: 0,${start},${end},Default,,0,0,0,,${wrapped}`);
     }
-    const wrapped = wrapCaptionAss(check.sanitized);
-    events.push(`Dialogue: 0,${start},${end},Default,,0,0,0,,${wrapped}`);
-    t += sc.durationSec;
   }
 
   if (isSkandora && disclosureText) {
@@ -347,10 +396,76 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if (!discCheck.safe) {
       throw new Error(discCheck.reason || 'UNSAFE_DISCLOSURE_INPUT');
     }
-    events.push(`Dialogue: 1,0:00:00.00,${formatAssTime(t)},Disclosure,,0,0,0,,${discCheck.sanitized}`);
+    events.push(`Dialogue: 1,0:00:00.00,${formatAssTime(timeline.totalDurationSec)},Disclosure,,0,0,0,,${discCheck.sanitized}`);
   }
 
   return `${header}${events.join('\n')}\n`;
+}
+
+export function runVisualQualityGates({
+  businessUnitId,
+  scenes,
+  timeline,
+  technicalMetadata,
+  enforceAntiSlideshow = true,
+}) {
+  const defects = [];
+  if (!Array.isArray(scenes) || scenes.length === 0) {
+    return { passed: false, defects: ['EMPTY_SCENE_LIST'], visualFirstRatio: 0 };
+  }
+
+  const seenHashes = new Set();
+  let totalDur = 0;
+  let visualFirstDur = 0;
+
+  for (let i = 0; i < scenes.length; i++) {
+    const sc = scenes[i];
+    const tEntry = timeline.scenes[i];
+    if (!sc.imagePath || !fs.existsSync(sc.imagePath)) {
+      defects.push(`MISSING_SCENE_ASSET_${i + 1}`);
+    } else {
+      const size = fs.statSync(sc.imagePath).size;
+      if (size < 1024) {
+        defects.push(`EMPTY_OR_BLANK_ASSET_${i + 1}: Image too small (${size} bytes).`);
+      }
+      const hash = crypto.createHash('sha256').update(fs.readFileSync(sc.imagePath)).digest('hex');
+      if (seenHashes.has(hash)) {
+        defects.push(`DUPLICATE_SCENE_ASSET_${i + 1}: Reused image SHA-256 ${hash.slice(0, 12)}.`);
+      }
+      seenHashes.add(hash);
+    }
+
+    if (!sc.audioPath) {
+      defects.push(`MISSING_SCENE_NARRATION_${i + 1}`);
+    }
+
+    const dur = tEntry?.durationSec || 0;
+    totalDur += dur;
+    if (sc.assetType !== 'procedural_card') {
+      visualFirstDur += dur;
+    }
+
+    if (tEntry) {
+      for (const seg of tEntry.captionSegments) {
+        if (seg.startSec < tEntry.narrationStartSec - 0.05 || seg.endSec > tEntry.narrationEndSec + 0.05) {
+          defects.push(`CAPTION_TIMELINE_DRIFT_${i + 1}: Caption exceeds canonical narration window.`);
+        }
+      }
+    }
+  }
+
+  const visualFirstRatio = totalDur > 0 ? Math.round((visualFirstDur / totalDur) * 1000) / 1000 : 0;
+  if (enforceAntiSlideshow && businessUnitId === 'MAYURIX' && visualFirstRatio < 0.7) {
+    defects.push(`ANTI_SLIDESHOW_VIOLATION: Mayurix visual-first ratio ${visualFirstRatio} < 0.70.`);
+  }
+
+  if (technicalMetadata && Math.abs(technicalMetadata.durationMs - timeline.totalDurationSec * 1000) > 850) {
+    defects.push(
+      `DURATION_TIMELINE_MISMATCH: Output ${technicalMetadata.durationMs}ms vs canonical ${Math.round(timeline.totalDurationSec * 1000)}ms.`
+    );
+  }
+
+  return { passed: defects.length === 0, defects, visualFirstRatio };
 }
 
 export function runTechnicalQaCheck({
@@ -479,14 +594,20 @@ export async function renderMultiSceneVerticalMaster(manifest, options = {}) {
     });
   }
 
-  // 2. Concatenate scene audio tracks with per-scene padding
+  // 2. Build Canonical Timeline (single source of truth for video xfade, audio adelay, and ASS captions)
+  const timeline = buildCanonicalTimeline(normalizedScenes, xfadeDur);
+
+  // 3. Align narration audio tracks precisely to canonical narrationStartSec using adelay + amix
   const audioInputs = [];
   const audioFilterParts = [];
   for (let i = 0; i < normalizedScenes.length; i++) {
     audioInputs.push('-i', normalizedScenes[i].audioPath);
-    audioFilterParts.push(`[${i}:a]aresample=44100,aformat=channel_layouts=mono,apad=whole_dur=${normalizedScenes[i].durationSec}[a${i}]`);
+    const delayMs = Math.round(timeline.scenes[i].narrationStartSec * 1000);
+    audioFilterParts.push(
+      `[${i}:a]aresample=44100,aformat=channel_layouts=mono,adelay=${delayMs}|${delayMs}[a${i}]`
+    );
   }
-  const concatLabels = normalizedScenes.map((_, i) => `[a${i}]`).join('');
+  const mixLabels = normalizedScenes.map((_, i) => `[a${i}]`).join('');
   const narrationWav = resolveWorkspacePath(ws.audioDir, 'narration_combined.wav');
   execFileSync(
     ffmpegBin,
@@ -494,20 +615,22 @@ export async function renderMultiSceneVerticalMaster(manifest, options = {}) {
       '-y',
       '-protocol_whitelist', 'file,pipe',
       ...audioInputs,
-      '-filter_complex', `${audioFilterParts.join(';')};${concatLabels}concat=n=${normalizedScenes.length}:v=0:a=1[aout]`,
+      '-filter_complex',
+      `${audioFilterParts.join(';')};${mixLabels}amix=inputs=${normalizedScenes.length}:duration=longest:normalize=0,apad=whole_dur=${timeline.totalDurationSec}[aout]`,
       '-map', '[aout]',
+      '-t', String(timeline.totalDurationSec),
       narrationWav,
     ],
     { stdio: 'pipe', shell: false }
   );
 
-  // 3. Mix narration with optional BGM (ducked to 14% so narration stays dominant)
+  // 4. Mix narration with optional BGM (ducked to 14% so narration stays dominant)
   const mixedAudio = resolveWorkspacePath(ws.audioDir, 'mixed_audio.m4a');
   if (manifest.bgmPath) {
     if (!fs.existsSync(manifest.bgmPath)) {
       throw new Error(`BGM_NOT_FOUND: ${manifest.bgmPath}`);
     }
-    const totalSec = normalizedScenes.reduce((acc, s) => acc + s.durationSec, 0);
+    const totalSec = timeline.totalDurationSec;
     execFileSync(
       ffmpegBin,
       [
@@ -543,11 +666,11 @@ export async function renderMultiSceneVerticalMaster(manifest, options = {}) {
     );
   }
 
-  // 4. Write ASS subtitles & compose multi-scene xfade + subtitle burn-in
+  // 5. Write ASS subtitles from the exact same Canonical Timeline & compose xfade
   const assPath = resolveWorkspacePath(ws.captionsDir, 'subtitles.ass');
   const assContent = buildAssSubtitles({
     brandTemplate: manifest.brandTemplate,
-    scenes: normalizedScenes,
+    timeline,
     disclosureText: manifest.disclosureText || '',
   });
   fs.writeFileSync(assPath, assContent, 'utf8');
@@ -624,8 +747,19 @@ export async function renderMultiSceneVerticalMaster(manifest, options = {}) {
     productionMode,
   });
 
+  const visualQa = runVisualQualityGates({
+    businessUnitId: manifest.businessUnitId,
+    scenes: normalizedScenes,
+    timeline,
+    technicalMetadata,
+    enforceAntiSlideshow: options.enforceAntiSlideshow !== false,
+  });
+
   if (!qa.passed) {
     throw new Error(`TECHNICAL_QA_FAILED: ${qa.defects.join('; ')}`);
+  }
+  if (!visualQa.passed) {
+    throw new Error(`VISUAL_QA_GATE_FAILED: ${visualQa.defects.join('; ')}`);
   }
 
   return {
@@ -634,6 +768,7 @@ export async function renderMultiSceneVerticalMaster(manifest, options = {}) {
     workspaceDir: ws.jobDir,
     renderDurationMs: Date.now() - startMs,
     sceneCount: normalizedScenes.length,
+    timeline,
     masterAsset: {
       storageBackend: 'local_ci_artifact',
       storageRef: `ci-artifact://${path.basename(outFile)}`,
@@ -643,5 +778,6 @@ export async function renderMultiSceneVerticalMaster(manifest, options = {}) {
     },
     technicalMetadata,
     qa,
+    visualQa,
   };
 }

@@ -27,7 +27,16 @@ import {
   validateRenderManifestServerSide,
   recoverStalledRenderJobsInD1,
 } from '../dist/apps/api/src/render_jobs.js';
-import { FfmpegTier1RenderAdapter, probeMediaWithFfprobe, renderMultiSceneVerticalMaster, runTechnicalQaCheck } from './ffmpeg_renderer.mjs';
+import { FfmpegTier1RenderAdapter, probeMediaWithFfprobe, renderMultiSceneVerticalMaster, runTechnicalQaCheck, buildCanonicalTimeline, runVisualQualityGates } from './ffmpeg_renderer.mjs';
+import {
+  AiMediaBudgetGuard,
+  CloudflareWorkersAiImageProvider,
+  CLOUDFLARE_IMAGE_MODELS,
+} from '../dist/apps/api/src/media_providers.js';
+import {
+  buildMayurixCinematicShotPlan,
+  buildMayurixVisualPrompt,
+} from '../dist/apps/api/src/shot_planner.js';
 import {
   assertSafeRemoteUrl,
   cleanupRenderWorkspace,
@@ -5935,6 +5944,7 @@ async function runTestSuite() {
       if (wavInfo.durationSec < 1.7) throw new Error('WAV duration inspection failed');
       scenes.push({
         sceneIndex: i + 1,
+        assetType: i === 3 ? 'procedural_card' : 'ai_generated',
         imagePath: imgPath,
         audioPath: wavPath,
         captionText: `Scene ${i + 1} Malacca Legend unfolds`,
@@ -6029,6 +6039,193 @@ async function runTestSuite() {
 
     cleanupRenderWorkspace(mvp2bWs.jobDir);
     cleanupRenderWorkspace(renderRes.workspaceDir);
+  });
+
+  // ======================================================================
+  // STAGE MVP-2B R2: AI PROVIDER, QUOTA GUARD, PROMPT BUILDER, TIMELINE & QUALITY GATES
+  // ======================================================================
+  await assertCase('T-MVP2B-R2-01..08: Provider schema, response validation, quota guard, exhaustion fail-closed, corruption, MIME, SHA-256, provenance', async () => {
+    const validPngBytes = (() => {
+      const p = path.join(rootDir, 'artifacts_media', 'tmp_r2_probe.png');
+      renderProceduralCardPng({ brandTemplate: 'mayurix_vertical_v1', headline: 'Probe', outputPath: p });
+      const b = new Uint8Array(fs.readFileSync(p));
+      fs.unlinkSync(p);
+      return b;
+    })();
+
+    const guard = new AiMediaBudgetGuard({ safetyCeilingNeurons: 250 });
+    const provider = new CloudflareWorkersAiImageProvider({
+      model: CLOUDFLARE_IMAGE_MODELS.FLUX_2_KLEIN_4B,
+      budgetGuard: guard,
+      aiRunner: {
+        run: async () => validPngBytes,
+      },
+    });
+
+    // 1. Valid generation + provenance + SHA-256
+    const okRes = await provider.generateImage({
+      businessUnitId: 'MAYURIX',
+      contentId: 'CNT-R2-01',
+      sceneId: 'SC_01',
+      prompt: '15th-century wooden ship in Malacca Strait, vertical 9:16, no text',
+      negativePrompt: 'text, watermark',
+      width: 768,
+      height: 1344,
+      seed: 42,
+      styleProfile: 'mayurix_cinematic',
+    });
+    if (!okRes.success || okRes.state !== 'accepted' || okRes.mimeType !== 'image/png' || !okRes.provenance?.sha256Digest) {
+      throw new Error(`Expected accepted AI image result, got ${JSON.stringify(okRes)}`);
+    }
+
+    // 2. Paid-provider prohibition & Skandora product fabrication prohibition
+    const paidRes = await provider.generateImage({
+      businessUnitId: 'MAYURIX',
+      contentId: 'CNT-R2-01',
+      sceneId: 'SC_02',
+      prompt: 'Test',
+      width: 768,
+      height: 1344,
+      styleProfile: 'mayurix_cinematic',
+      isPaidProvider: true,
+    });
+    if (paidRes.success || paidRes.errorCode !== 'PAID_MEDIA_PROVIDER_DISABLED') {
+      throw new Error(`Expected PAID_MEDIA_PROVIDER_DISABLED, got ${JSON.stringify(paidRes)}`);
+    }
+
+    const skRes = await provider.generateImage({
+      businessUnitId: 'SKANDORA',
+      contentId: 'CNT-R2-SKA',
+      sceneId: 'SC_01',
+      prompt: 'Fake product photo',
+      width: 768,
+      height: 1344,
+      styleProfile: 'skandora_commerce',
+      isProductRepresentation: true,
+    });
+    if (skRes.success || skRes.errorCode !== 'SKANDORA_PRODUCT_IMAGE_FABRICATION_BLOCKED') {
+      throw new Error(`Expected SKANDORA_PRODUCT_IMAGE_FABRICATION_BLOCKED, got ${JSON.stringify(skRes)}`);
+    }
+
+    // 3. Quota exhaustion fails closed
+    const tinyGuard = new AiMediaBudgetGuard({ safetyCeilingNeurons: 50 });
+    const quotaProvider = new CloudflareWorkersAiImageProvider({
+      model: CLOUDFLARE_IMAGE_MODELS.FLUX_2_KLEIN_4B,
+      budgetGuard: tinyGuard,
+      aiRunner: { run: async () => validPngBytes },
+    });
+    const exRes = await quotaProvider.generateImage({
+      businessUnitId: 'MAYURIX',
+      contentId: 'CNT-R2-02',
+      sceneId: 'SC_01',
+      prompt: 'Test',
+      width: 768,
+      height: 1344,
+      styleProfile: 'mayurix_cinematic',
+    });
+    if (exRes.success || exRes.errorCode !== 'FREE_AI_MEDIA_QUOTA_EXHAUSTED') {
+      throw new Error(`Expected FREE_AI_MEDIA_QUOTA_EXHAUSTED, got ${JSON.stringify(exRes)}`);
+    }
+
+    // 4. Corrupt/invalid MIME bytes trigger retry up to MAX_IMAGE_GENERATION_ATTEMPTS_PER_SCENE=2 then fail closed
+    let callCount = 0;
+    const corruptGuard = new AiMediaBudgetGuard({ safetyCeilingNeurons: 2000 });
+    const corruptProvider = new CloudflareWorkersAiImageProvider({
+      model: CLOUDFLARE_IMAGE_MODELS.FLUX_2_KLEIN_4B,
+      budgetGuard: corruptGuard,
+      aiRunner: {
+        run: async () => {
+          callCount++;
+          return new TextEncoder().encode('CORRUPT_NOT_IMAGE_BYTES');
+        },
+      },
+    });
+    const badRes = await corruptProvider.generateImage({
+      businessUnitId: 'MAYURIX',
+      contentId: 'CNT-R2-03',
+      sceneId: 'SC_01',
+      prompt: 'Test',
+      width: 768,
+      height: 1344,
+      styleProfile: 'mayurix_cinematic',
+    });
+    if (badRes.success || callCount !== 2 || badRes.errorCode !== 'MAX_GENERATION_RETRIES_EXCEEDED') {
+      throw new Error(`Expected 2 retries and MAX_GENERATION_RETRIES_EXCEEDED, got calls=${callCount}, res=${JSON.stringify(badRes)}`);
+    }
+  });
+
+  await assertCase('T-MVP2B-R2-09..16: Shot planner, prompt builder (no AI text), anti-slideshow, duplicate detection, and xfade caption sync', async () => {
+    // 1. Visual prompt builder strips text-rendering requests and enforces no-text guidance
+    const vp = buildMayurixVisualPrompt({
+      visualSubject: '15th-century wooden trading junk render text here',
+      environment: 'Strait of Malacca at dusk',
+      timePeriod: '15th century',
+      cameraFraming: 'wide cinematic shot',
+      cameraAngle: 'low angle 35mm',
+      lighting: 'stormy golden-hour rim light',
+      mood: 'dramatic',
+      action: 'sailing into gathering clouds',
+    });
+    if (!vp.prompt.includes('no text') || vp.prompt.includes('render text') || !vp.negativePrompt.includes('watermark')) {
+      throw new Error(`Prompt builder failed anti-text rules: ${JSON.stringify(vp)}`);
+    }
+
+    // 2. Shot planner enforces >= 70% visual-first story imagery
+    const plan = buildMayurixCinematicShotPlan({
+      contentId: 'CNT-PLAN-01',
+      title: 'Lost Fleet',
+      continuityBible: '15th-century wooden Malacca merchant ships, amber-indigo dusk palette',
+      scenes: [
+        { narrativePurpose: 'hook', narration: 'Hook', visualSubject: 'Ship', environment: 'Sea', timePeriod: '15th c.', action: 'Sailing', durationTarget: 4 },
+        { narrativePurpose: 'development', narration: 'Dev', visualSubject: 'Crew', environment: 'Deck', timePeriod: '15th c.', action: 'Looking', durationTarget: 4 },
+        { narrativePurpose: 'climax', narration: 'Climax', visualSubject: 'Storm', environment: 'Ocean', timePeriod: '15th c.', action: 'Crashing', durationTarget: 4 },
+        { narrativePurpose: 'cta', narration: 'Follow', visualSubject: 'End', environment: 'Card', timePeriod: 'Modern', action: 'CTA', durationTarget: 3, assetType: 'procedural_card' },
+      ],
+    });
+    if (!plan.passesAntiSlideshowRule || plan.visualFirstRatio < 0.7) {
+      throw new Error(`Expected passesAntiSlideshowRule=true, got ${JSON.stringify(plan)}`);
+    }
+
+    // 3. Canonical timeline xfade caption synchronization check
+    const tl = buildCanonicalTimeline([
+      { durationSec: 3.4, wavInfo: { durationSec: 2.8 }, captionText: 'Scene one narration words here' },
+      { durationSec: 3.6, wavInfo: { durationSec: 3.0 }, captionText: 'Scene two narration words here' },
+      { durationSec: 3.6, wavInfo: { durationSec: 3.0 }, captionText: 'Scene three narration words here' },
+    ], 0.35);
+    // Scene 2 starts at 3.4 - 0.35 = 3.05; narration starts at 3.05 + 0.35 = 3.40; Scene 3 starts at 3.05 + 3.6 - 0.35 = 6.30
+    if (
+      Math.abs(tl.scenes[1].sceneStartSec - 3.05) > 0.01 ||
+      Math.abs(tl.scenes[1].narrationStartSec - 3.4) > 0.01 ||
+      Math.abs(tl.scenes[2].sceneStartSec - 6.3) > 0.01 ||
+      tl.scenes[1].captionSegments[0].startSec < tl.scenes[1].narrationStartSec
+    ) {
+      throw new Error(`Canonical xfade timeline drift detected: ${JSON.stringify(tl)}`);
+    }
+
+    // 4. Visual quality gates catch duplicate assets & procedural-card ratio violations
+    const tmpWs = initRenderWorkspace(path.join(rootDir, 'artifacts_media'), 'MVP2B_R2_QA_TEST');
+    const dupImg = path.join(tmpWs.assetsDir, 'dup.png');
+    renderProceduralCardPng({ brandTemplate: 'mayurix_vertical_v1', headline: 'Dup', outputPath: dupImg });
+    const qaFail = runVisualQualityGates({
+      businessUnitId: 'MAYURIX',
+      scenes: [
+        { assetType: 'procedural_card', imagePath: dupImg, audioPath: 'a.wav' },
+        { assetType: 'procedural_card', imagePath: dupImg, audioPath: 'b.wav' },
+      ],
+      timeline: buildCanonicalTimeline([
+        { durationSec: 3.0, wavInfo: { durationSec: 2.4 }, captionText: 'One' },
+        { durationSec: 3.0, wavInfo: { durationSec: 2.4 }, captionText: 'Two' },
+      ], 0.35),
+      technicalMetadata: { durationMs: 5650 },
+    });
+    cleanupRenderWorkspace(tmpWs.jobDir);
+    if (
+      qaFail.passed ||
+      !qaFail.defects.some(d => d.includes('DUPLICATE_SCENE_ASSET')) ||
+      !qaFail.defects.some(d => d.includes('ANTI_SLIDESHOW_VIOLATION'))
+    ) {
+      throw new Error(`Expected duplicate + anti-slideshow defects, got ${JSON.stringify(qaFail)}`);
+    }
   });
 
   console.log(`\n======================================================================`);
