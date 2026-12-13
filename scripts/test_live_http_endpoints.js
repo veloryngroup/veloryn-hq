@@ -78,6 +78,17 @@ import {
   MAX_AUTONOMOUS_ASSET_REGEN_ATTEMPTS,
 } from '../dist/apps/api/src/visual_continuity.js';
 import {
+  FAL_MINIMAX_DEFAULT_CAPABILITY,
+  FalImageToVideoProvider,
+  upsertVideoProviderCapability,
+  preparePaidVideoPilotJob,
+  authorizePaidVideoPilotSpend,
+  executePaidVideoPilotSubmission,
+  pollPaidVideoPilotInfrastructure,
+  evaluatePaidVideoTechnicalQa,
+  decideFounderSh01Pilot,
+} from '../dist/apps/api/src/fal_video_provider.js';
+import {
   buildMayurixCinematicShotPlan,
   buildMayurixVisualPrompt,
 } from '../dist/apps/api/src/shot_planner.js';
@@ -8622,6 +8633,197 @@ async function runTestSuite() {
       req.requiresPaidImageToVideo !== true
     ) {
       throw new Error(`Invalid CinematicGenerationRequestV2: ${JSON.stringify(req)}`);
+    }
+  });
+
+  await assertCase('T-MVP4-FAL-01: Missing FAL_KEY fail-closed, no secret leak, model-configurable adapter & capability persistence', async () => {
+    await upsertVideoProviderCapability(d1Adapter, FAL_MINIMAX_DEFAULT_CAPABILITY);
+    const noKeyProvider = new FalImageToVideoProvider({ modelId: 'fal-ai/minimax/custom-model' });
+    if (noKeyProvider.isCredentialConfigured() || noKeyProvider.getModelId() !== 'fal-ai/minimax/custom-model') {
+      throw new Error('Expected configurable modelId and unconfigured key detection');
+    }
+    const blockedRes = await noKeyProvider.submitQueueRequest({
+      imageUrlOrDataUri: 'https://example.com/sh01.jpg',
+      prompt: 'test',
+      durationSec: 6,
+    });
+    if (blockedRes.success || blockedRes.errorCode !== 'MISSING_FAL_KEY_CREDENTIAL') {
+      throw new Error(`Expected MISSING_FAL_KEY_CREDENTIAL, got ${JSON.stringify(blockedRes)}`);
+    }
+    const secretVal = 'fal-test-key-never-leak-999';
+    const keyProvider = new FalImageToVideoProvider({
+      falKey: secretVal,
+      fetchImpl: async () => new Response(JSON.stringify({ error: 'bad' }), { status: 401 }),
+    });
+    const errRes = await keyProvider.submitQueueRequest({ imageUrlOrDataUri: 'https://example.com/sh01.jpg', prompt: 'test', durationSec: 6 });
+    if (JSON.stringify(errRes).includes(secretVal)) {
+      throw new Error('Credential leaked into error response!');
+    }
+  });
+
+  await assertCase('T-MVP4-FAL-02: Source SHA mismatch, BU isolation, publishing gate & SH-02..04 lock', async () => {
+    const sh01Sha = '1bcd965d9c941b64d9fccf80608c7d8b0492b39ed4ecb57e4b0cf0b7faef169b';
+    const makeReq = (shotId, sha = sh01Sha) => ({
+      episodeId: 'MAYURIX-EP001-PILOT',
+      shotId,
+      sourceImageAssetId: `KF-${shotId}`,
+      sourceImageSha256: sha,
+      sourceImageFileName: `MAYURIX-EP001_${shotId}.jpg`,
+      canonReferenceAssetIds: ['CANON-EMMA-01'],
+      canonReferenceSha256s: ['a'.repeat(64)],
+      visualStyleId: 'STYLE-EP001-ECHOES-V2',
+      durationSec: 6,
+      aspectRatio: '9:16',
+      desiredResolution: '1080x1920',
+      motionSpecification: { compiledPrompt: 'slow push-in', referenceConditioningSupported: true },
+      motionContinuity: { camera: 'slow dolly', character: 'turns head', environment: 'dust motes', echoCrystal: 'cyan pulse' },
+      negativeMotionConstraints: ['no face morphing'],
+      continuityInstructions: 'preserve Emma',
+      requiresPaidImageToVideo: true,
+    });
+
+    const pubBlocked = await preparePaidVideoPilotJob(d1Adapter, { businessUnitId: 'MAYURIX', request: makeReq('SH-01'), expectedSourceSha256: sh01Sha, publishingEnabled: true });
+    const buBlocked = await preparePaidVideoPilotJob(d1Adapter, { businessUnitId: 'SKANDORA', request: makeReq('SH-01'), expectedSourceSha256: sh01Sha });
+    const sh02Locked = await preparePaidVideoPilotJob(d1Adapter, { businessUnitId: 'MAYURIX', request: makeReq('SH-02'), expectedSourceSha256: sh01Sha });
+    const shaMismatch = await preparePaidVideoPilotJob(d1Adapter, { businessUnitId: 'MAYURIX', request: makeReq('SH-01', 'badsha'), expectedSourceSha256: sh01Sha });
+
+    if (
+      pubBlocked.httpStatus !== 403 ||
+      buBlocked.httpStatus !== 403 ||
+      !String(sh02Locked.error).includes('SHOT_LOCKED_PENDING_SH01_APPROVAL') ||
+      shaMismatch.error !== 'SOURCE_SHA256_MISMATCH'
+    ) {
+      throw new Error(`Guardrail failed: ${JSON.stringify({ pubBlocked, buBlocked, sh02Locked, shaMismatch })}`);
+    }
+  });
+
+  await assertCase('T-MVP4-FAL-03: Founder spend authority, RM200 ceiling, deduplication & infra polling safety', async () => {
+    const sh01Sha = '1bcd965d9c941b64d9fccf80608c7d8b0492b39ed4ecb57e4b0cf0b7faef169b';
+    const sh01Req = {
+      episodeId: 'MAYURIX-EP001-PILOT',
+      shotId: 'SH-01',
+      sourceImageAssetId: 'KF-SH-01',
+      sourceImageSha256: sh01Sha,
+      sourceImageFileName: 'MAYURIX-EP001_SH-01.jpg',
+      canonReferenceAssetIds: ['CANON-EMMA-01'],
+      canonReferenceSha256s: ['a'.repeat(64)],
+      visualStyleId: 'STYLE-EP001-ECHOES-V2',
+      durationSec: 6,
+      aspectRatio: '9:16',
+      desiredResolution: '1080x1920',
+      motionSpecification: { compiledPrompt: 'slow push-in', referenceConditioningSupported: true },
+      motionContinuity: { camera: 'slow dolly', character: 'turns head', environment: 'dust motes', echoCrystal: 'cyan pulse' },
+      negativeMotionConstraints: ['no face morphing'],
+      continuityInstructions: 'preserve Emma',
+      requiresPaidImageToVideo: true,
+    };
+
+    const prep1 = await preparePaidVideoPilotJob(d1Adapter, { businessUnitId: 'MAYURIX', request: sh01Req, expectedSourceSha256: sh01Sha });
+    const prepDup = await preparePaidVideoPilotJob(d1Adapter, { businessUnitId: 'MAYURIX', request: sh01Req, expectedSourceSha256: sh01Sha });
+    if (!prep1.success || !prepDup.deduplicated || prep1.jobId !== prepDup.jobId) {
+      throw new Error(`Expected idempotent deduplication: ${JSON.stringify({ prep1, prepDup })}`);
+    }
+
+    let postCalls = 0;
+    const mockFal = new FalImageToVideoProvider({
+      falKey: 'mock-fal-key-for-test',
+      fetchImpl: async (_url, init) => {
+        if (init?.method === 'POST') {
+          postCalls++;
+          return new Response(JSON.stringify({ request_id: 'REQ-FAL-1', status_url: 'https://queue.fal.run/status/1', response_url: 'https://queue.fal.run/res/1' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ status: 'COMPLETED' }), { status: 200 });
+      },
+    });
+
+    // Submitting before Founder spend approval must fail
+    const unapprovedSubmit = await executePaidVideoPilotSubmission(d1Adapter, mockFal, { jobId: prep1.jobId, imageUrlOrDataUri: 'https://example.com/1.jpg', prompt: 'test', durationSec: 6 });
+    if (unapprovedSubmit.httpStatus !== 403 || postCalls !== 0) {
+      throw new Error(`Expected unapproved submission to fail closed: ${JSON.stringify(unapprovedSubmit)}`);
+    }
+
+    // Non-founder & full RM200 ceiling & insufficient reservation all blocked
+    const nonFounder = await authorizePaidVideoPilotSpend(d1Adapter, { jobId: prep1.jobId, founderActorId: 'ag', role: 'agent', sessionType: 'x', reservedBudgetSen: 252 });
+    const fullCeiling = await authorizePaidVideoPilotSpend(d1Adapter, { jobId: prep1.jobId, founderActorId: 'veloryngroup@gmail.com', role: 'founder', sessionType: 'veloryn_app_session', reservedBudgetSen: 20000 });
+    const lowRes = await authorizePaidVideoPilotSpend(d1Adapter, { jobId: prep1.jobId, founderActorId: 'veloryngroup@gmail.com', role: 'founder', sessionType: 'veloryn_app_session', reservedBudgetSen: 10 });
+    if (nonFounder.httpStatus !== 403 || fullCeiling.httpStatus !== 403 || lowRes.httpStatus !== 400) {
+      throw new Error(`Spend authorization checks failed: ${JSON.stringify({ nonFounder, fullCeiling, lowRes })}`);
+    }
+
+    // Valid Founder reservation for pilot (RM2.52 = 252 sen)
+    const okAuth = await authorizePaidVideoPilotSpend(d1Adapter, { jobId: prep1.jobId, founderActorId: 'veloryngroup@gmail.com', role: 'founder', sessionType: 'veloryn_app_session', reservedBudgetSen: 252 });
+    if (!okAuth.success) throw new Error(`Founder spend auth failed: ${JSON.stringify(okAuth)}`);
+
+    const sub1 = await executePaidVideoPilotSubmission(d1Adapter, mockFal, { jobId: prep1.jobId, imageUrlOrDataUri: 'https://example.com/1.jpg', prompt: 'test', durationSec: 6 });
+    const subDup = await executePaidVideoPilotSubmission(d1Adapter, mockFal, { jobId: prep1.jobId, imageUrlOrDataUri: 'https://example.com/1.jpg', prompt: 'test', durationSec: 6 });
+    if (!sub1.success || subDup.httpStatus !== 409 || postCalls !== 1) {
+      throw new Error(`Expected exactly 1 POST and 409 duplicate block: ${JSON.stringify({ sub1, subDup, postCalls })}`);
+    }
+
+    // Infrastructure polling retry must NOT submit a second POST
+    const pollRes = await pollPaidVideoPilotInfrastructure(d1Adapter, mockFal, prep1.jobId);
+    if (pollRes.status !== 'PROVIDER_COMPLETED' || postCalls !== 1) {
+      throw new Error(`Expected PROVIDER_COMPLETED with postCalls=1, got ${JSON.stringify({ pollRes, postCalls })}`);
+    }
+  });
+
+  await assertCase('T-MVP4-FAL-04: Technical QA, generation retry requires new spend, and APPROVE_SH01 unlocks SH-02', async () => {
+    const qaOk = evaluatePaidVideoTechnicalQa({
+      container: 'mp4',
+      codec: 'h264',
+      durationSec: 6.0,
+      expectedDurationSec: 6,
+      resolution: '768x1365',
+      aspectRatio: '9:16',
+      fps: 24,
+      fileSizeBytes: 1200000,
+      sha256: 'e'.repeat(64),
+    });
+    if (!qaOk.passed) throw new Error(`Expected 768p Technical QA to pass: ${JSON.stringify(qaOk)}`);
+
+    const sh01Sha = '1bcd965d9c941b64d9fccf80608c7d8b0492b39ed4ecb57e4b0cf0b7faef169b';
+    const sh01Req = {
+      episodeId: 'MAYURIX-EP001-PILOT',
+      shotId: 'SH-01',
+      sourceImageAssetId: 'KF-SH-01',
+      sourceImageSha256: sh01Sha,
+      sourceImageFileName: 'MAYURIX-EP001_SH-01.jpg',
+      canonReferenceAssetIds: ['CANON-EMMA-01'],
+      canonReferenceSha256s: ['a'.repeat(64)],
+      visualStyleId: 'STYLE-EP001-ECHOES-V2',
+      durationSec: 6,
+      aspectRatio: '9:16',
+      desiredResolution: '1080x1920',
+      motionSpecification: { compiledPrompt: 'slow push-in', referenceConditioningSupported: true },
+      motionContinuity: { camera: 'slow dolly', character: 'turns head', environment: 'dust motes', echoCrystal: 'cyan pulse' },
+      negativeMotionConstraints: ['no face morphing'],
+      continuityInstructions: 'preserve Emma',
+      requiresPaidImageToVideo: true,
+    };
+
+    // Attempt 2 generation retry creates a new job requiring new Founder spend decision
+    const prepRetry = await preparePaidVideoPilotJob(d1Adapter, { businessUnitId: 'MAYURIX', request: sh01Req, expectedSourceSha256: sh01Sha, generationAttempt: 2 });
+    const retryUnapproved = await executePaidVideoPilotSubmission(d1Adapter, new FalImageToVideoProvider({ falKey: 'mock' }), { jobId: prepRetry.jobId, imageUrlOrDataUri: 'https://example.com/1.jpg', prompt: 'test', durationSec: 6 });
+    if (!prepRetry.success || retryUnapproved.httpStatus !== 403) {
+      throw new Error(`Expected attempt 2 retry to require new Founder approval: ${JSON.stringify({ prepRetry, retryUnapproved })}`);
+    }
+
+    // Approve SH-01 -> unlocks SH-02
+    const job1Id = 'PVJ-MAYURIX-EP001-PILOT-SH-01-A1';
+    const appRes = await decideFounderSh01Pilot(d1Adapter, {
+      jobId: job1Id,
+      decision: 'APPROVE_SH01',
+      founderActorId: 'veloryngroup@gmail.com',
+      role: 'founder',
+      sessionType: 'veloryn_app_session',
+    });
+    const sh02Unlocked = await preparePaidVideoPilotJob(d1Adapter, {
+      businessUnitId: 'MAYURIX',
+      request: { ...sh01Req, shotId: 'SH-02' },
+      expectedSourceSha256: sh01Sha,
+    });
+    if (!appRes.success || !sh02Unlocked.success) {
+      throw new Error(`Expected APPROVE_SH01 to unlock SH-02: ${JSON.stringify({ appRes, sh02Unlocked })}`);
     }
   });
 

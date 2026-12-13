@@ -13,7 +13,7 @@ export const REAL_VIDEO_VALIDATION_STATUS = 'DEFERRED_TO_MVP4' as const;
 export const DEFAULT_PAID_MEDIA_GENERATION_ENABLED = false;
 export const HARD_CAPITAL_CEILING_SEN = 20000; // RM200.00
 
-export type VideoProviderId = 'RUNWAY' | 'GOOGLE_VEO' | 'KLING' | 'SEEDANCE' | 'FUTURE_PROVIDER' | 'MOCK_VIDEO_PROVIDER';
+export type VideoProviderId = 'FAL' | 'RUNWAY' | 'GOOGLE_VEO' | 'KLING' | 'SEEDANCE' | 'FUTURE_PROVIDER' | 'MOCK_VIDEO_PROVIDER';
 
 export type VideoAssetState =
 	| 'PLANNED'
@@ -79,7 +79,7 @@ export interface ImageToVideoRequest {
 	motionSpec: CanonicalMotionSpec;
 	durationSec: number;
 	aspectRatio: '9:16' | '16:9' | '1:1';
-	requestedResolution: '720p' | '1080p';
+	requestedResolution: '720p' | '768p' | '1080p';
 	seed?: number;
 	continuityMetadata: string[];
 	qualityProfile: 'draft' | 'standard' | 'cinematic';
@@ -149,7 +149,7 @@ export interface VideoProviderCapabilityEntry {
 	startEndFrameSupport: boolean;
 	maxDurationSec: number;
 	supportedAspectRatios: Array<'9:16' | '16:9' | '1:1'>;
-	resolutions: Array<'720p' | '1080p'>;
+	resolutions: Array<'720p' | '768p' | '1080p'>;
 	audioGeneration: boolean;
 	estimatedCostPerSecSen: number;
 	commercialSuitability: 'commercial_on_paid_api' | 'verify_at_mvp4';
@@ -159,6 +159,24 @@ export interface VideoProviderCapabilityEntry {
 }
 
 export const VIDEO_PROVIDER_REGISTRY: Record<Exclude<VideoProviderId, 'MOCK_VIDEO_PROVIDER'>, VideoProviderCapabilityEntry> = {
+	FAL: {
+		providerId: 'FAL',
+		displayName: 'fal.ai Gateway (MiniMax H3 Max Turbo 768p)',
+		defaultModel: 'fal-ai/minimax/hailuo-2.3-fast/standard/image-to-video',
+		imageToVideo: true,
+		textToVideo: false,
+		referenceImageSupport: true,
+		startEndFrameSupport: false,
+		maxDurationSec: 10,
+		supportedAspectRatios: ['9:16', '16:9', '1:1'],
+		resolutions: ['768p'],
+		audioGeneration: false,
+		estimatedCostPerSecSen: 21, // ~$0.047/sec -> ~$0.28/6s = ~126 sen
+		commercialSuitability: 'commercial_on_paid_api',
+		enabled: false,
+		credentialConfigured: false,
+		productionApproved: false,
+	},
 	RUNWAY: {
 		providerId: 'RUNWAY',
 		displayName: 'Runway Dev API (Gen-4 Turbo / Gen-4.5)',
