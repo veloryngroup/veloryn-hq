@@ -38,6 +38,8 @@ export interface FalProviderCapabilityConfig {
 	asyncMode: boolean;
 	commercialUseStatus: string;
 	pricingUsdByDuration: Record<number, number>;
+	pricingUsdPerSecAt768p?: number;
+	pricingSource: string;
 	usdToMyrRate: number;
 	docVersionTimestamp: string;
 }
@@ -45,11 +47,11 @@ export interface FalProviderCapabilityConfig {
 export const FAL_MINIMAX_DEFAULT_CAPABILITY: FalProviderCapabilityConfig = {
 	providerId: 'FAL_MINIMAX_H3_MAX_TURBO',
 	gateway: 'fal',
-	modelId: 'fal-ai/minimax/hailuo-2.3/standard/image-to-video',
-	displayName: 'MiniMax H3 Max Turbo (768p)',
+	modelId: 'minimax/h3-max-turbo/image-to-video',
+	displayName: 'MiniMax H3 Max Turbo (768P)',
 	modality: 'IMAGE_TO_VIDEO',
 	supportedDurationsSec: [6, 10],
-	supportedResolutions: ['768p'],
+	supportedResolutions: ['768P'],
 	supportedAspectRatios: ['9:16', '16:9', '1:1'],
 	imageInputRequirements: {
 		formats: ['image/jpeg', 'image/png', 'image/webp'],
@@ -58,9 +60,11 @@ export const FAL_MINIMAX_DEFAULT_CAPABILITY: FalProviderCapabilityConfig = {
 	asyncMode: true,
 	commercialUseStatus: 'commercial_on_paid_api',
 	pricingUsdByDuration: {
-		6: 0.28,
-		10: 0.56,
+		6: 0.24,
+		10: 0.4,
 	},
+	pricingUsdPerSecAt768p: 0.04,
+	pricingSource: 'fal.ai minimax/h3-max-turbo/image-to-video ($0.04/generated sec at 768P)',
 	usdToMyrRate: 4.5,
 	docVersionTimestamp: '2026-12-13',
 };
@@ -145,7 +149,7 @@ export function estimateFalGenerationCost(
 	durationSec: number,
 	remainingCompanyCeilingSen: number = HARD_CAPITAL_CEILING_SEN
 ): FalCostEstimate {
-	const usd = capability.pricingUsdByDuration[durationSec] ?? capability.pricingUsdByDuration[6] ?? 0.28;
+	const usd = capability.pricingUsdByDuration[durationSec] ?? capability.pricingUsdByDuration[6] ?? 0.24;
 	const myrSen = Math.ceil(usd * capability.usdToMyrRate * 100);
 	const pilotMaxGenerations = 2; // 1 initial + max 1 explicitly approved regeneration
 	return {
@@ -153,7 +157,7 @@ export function estimateFalGenerationCost(
 		modelId: capability.modelId,
 		displayName: capability.displayName,
 		durationSec,
-		resolution: capability.supportedResolutions[0] || '768p',
+		resolution: capability.supportedResolutions[0] || '768P',
 		estimatedUsd: Number(usd.toFixed(4)),
 		estimatedMyrSen: myrSen,
 		pilotMaxGenerations,

@@ -161,8 +161,8 @@ export interface VideoProviderCapabilityEntry {
 export const VIDEO_PROVIDER_REGISTRY: Record<Exclude<VideoProviderId, 'MOCK_VIDEO_PROVIDER'>, VideoProviderCapabilityEntry> = {
 	FAL: {
 		providerId: 'FAL',
-		displayName: 'fal.ai Gateway (MiniMax H3 Max Turbo 768p)',
-		defaultModel: 'fal-ai/minimax/hailuo-2.3-fast/standard/image-to-video',
+		displayName: 'fal.ai Gateway (MiniMax H3 Max Turbo 768P)',
+		defaultModel: 'minimax/h3-max-turbo/image-to-video',
 		imageToVideo: true,
 		textToVideo: false,
 		referenceImageSupport: true,
@@ -171,7 +171,7 @@ export const VIDEO_PROVIDER_REGISTRY: Record<Exclude<VideoProviderId, 'MOCK_VIDE
 		supportedAspectRatios: ['9:16', '16:9', '1:1'],
 		resolutions: ['768p'],
 		audioGeneration: false,
-		estimatedCostPerSecSen: 21, // ~$0.047/sec -> ~$0.28/6s = ~126 sen
+		estimatedCostPerSecSen: 18, // $0.04/sec * 4.50 MYR/USD = 18 sen/sec ($0.24 / RM1.08 per 6s)
 		commercialSuitability: 'commercial_on_paid_api',
 		enabled: false,
 		credentialConfigured: false,
