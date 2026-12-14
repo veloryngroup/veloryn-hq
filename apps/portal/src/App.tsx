@@ -1887,25 +1887,54 @@ export const App: React.FC = () => {
 								<h3 className="card-title">Approval Inbox — Next Production Authorization</h3>
 								<span className="badge badge-amber">Founder Spend Decision Required</span>
 							</div>
-							{operatingConsole.approvalInbox.map((item: { episodeId: string; shotId: string; agentRecommendation: string; provider: string; modelId: string; estimatedCostUsd: number; estimatedCostMyrSen: number }) => (
-								<div key={`${item.episodeId}-${item.shotId}`} style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12, padding: 12, background: "#0f172a", borderRadius: 8 }}>
+							{operatingConsole.approvalInbox.map((item: { approvalType?: string; episodeId: string; shotId: string; agentRecommendation: string; provider: string; modelId: string; videoAssetKey?: string | null; videoSha256?: string | null; technicalQaStatus?: string; estimatedCostUsd: number; estimatedCostMyrSen: number }) => (
+								<div key={`${item.approvalType || "AUTH"}-${item.episodeId}-${item.shotId}`} style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12, padding: 12, background: "#0f172a", borderRadius: 8, marginBottom: 8 }}>
 									<div style={{ fontSize: 13 }}>
-										<div><strong>{item.episodeId} / {item.shotId} Production Authorization</strong></div>
+										<div><strong>{item.episodeId} / {item.shotId} {item.approvalType === "SHOT_VISUAL_REVIEW" ? "Visual Review" : "Production Authorization"}</strong></div>
 										<div style={{ color: "#94A3B8", marginTop: 4 }}>{item.agentRecommendation}</div>
 										<div style={{ marginTop: 4 }}>
-											<strong>Provider:</strong> {item.provider} (<code>{item.modelId}</code>) | <strong>Estimated Cost:</strong> ${item.estimatedCostUsd.toFixed(2)} USD (RM {formatMyrAmount(item.estimatedCostMyrSen, 108)})
+											<strong>Provider:</strong> {item.provider} (<code>{item.modelId}</code>) | <strong>Cost:</strong> ${item.estimatedCostUsd.toFixed(2)} USD (RM {formatMyrAmount(item.estimatedCostMyrSen, 108)})
+											{item.technicalQaStatus ? <> | <strong>Technical QA:</strong> <span className="badge badge-green">{item.technicalQaStatus}</span></> : null}
 										</div>
+										{item.videoAssetKey ? (
+											<div style={{ marginTop: 8 }}>
+												<video
+													controls
+													preload="metadata"
+													style={{ width: 140, maxHeight: 220, borderRadius: 6, background: "#000" }}
+													src={`${PORTAL_API_CONFIG.apiBase}/api/v1/media/assets/${encodeURIComponent(item.videoAssetKey)}`}
+												>
+													<track kind="captions" label="English" />
+												</video>
+											</div>
+										) : null}
 									</div>
 									<div style={{ display: "flex", gap: 8 }}>
-										<button type="button" className="btn btn-primary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "APPROVE_SPEND_AND_CONTINUE")}>
-											Approve Spend &amp; Continue
-										</button>
-										<button type="button" className="btn btn-secondary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "HOLD")}>
-											Hold
-										</button>
-										<button type="button" className="btn btn-secondary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "CHANGE_PROVIDER")}>
-											Change Provider
-										</button>
+										{item.approvalType === "SHOT_VISUAL_REVIEW" ? (
+											<>
+												<button type="button" className="btn btn-primary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "APPROVE")}>
+													Approve
+												</button>
+												<button type="button" className="btn btn-secondary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "REGENERATE")}>
+													Regenerate
+												</button>
+												<button type="button" className="btn btn-secondary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "REJECT")}>
+													Reject
+												</button>
+											</>
+										) : (
+											<>
+												<button type="button" className="btn btn-primary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "APPROVE_SPEND_AND_CONTINUE")}>
+													Approve Spend &amp; Continue
+												</button>
+												<button type="button" className="btn btn-secondary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "HOLD")}>
+													Hold
+												</button>
+												<button type="button" className="btn btn-secondary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "CHANGE_PROVIDER")}>
+													Change Provider
+												</button>
+											</>
+										)}
 									</div>
 								</div>
 							))}

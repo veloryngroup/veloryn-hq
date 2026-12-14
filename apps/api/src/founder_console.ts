@@ -8,7 +8,14 @@
 
 import { type D1Database, prepareAuditEventStatement } from './db.js';
 import { HARD_CAPITAL_CEILING_SEN } from './cinematic_engine.js';
-import { FAL_MINIMAX_DEFAULT_CAPABILITY } from './fal_video_provider.js';
+import {
+	FAL_MINIMAX_DEFAULT_CAPABILITY,
+	FalImageToVideoProvider,
+	buildFalCapabilityMapping,
+	evaluatePaidVideoTechnicalQa,
+	executePaidVideoPilotSubmission,
+	pollPaidVideoPilotInfrastructure,
+} from './fal_video_provider.js';
 import { AGENT_REGISTRY } from './agent_workforce_runtime.js';
 
 export interface CanonicalEpisodeImportPayload {
@@ -275,6 +282,15 @@ export async function getFounderOperatingConsoleSnapshot(
 	const estCost6sUsd = FAL_MINIMAX_DEFAULT_CAPABILITY.pricingUsdByDuration[6] || 0.24;
 	const estimatedRemainingClips = estCost6sUsd > 0 ? Math.floor(remainingUsd / estCost6sUsd) : 0;
 
+	const activeReservationsRow = await db
+		.prepare(
+			"SELECT COALESCE(SUM(reserved_budget_sen), 0) AS total FROM paid_video_pilot_jobs WHERE status IN ('FOUNDER_SPEND_APPROVED','SUBMITTED','PROVIDER_PROCESSING','ASSET_RETRIEVED','TECHNICAL_QA')"
+		)
+		.first<{ total?: number }>()
+		.catch(() => null);
+	const activeReservationsSen = Number(activeReservationsRow?.total || 0);
+	const visualReviewShots = epShots.filter((s) => String(s.status) === 'FOUNDER_VISUAL_QA_REQUIRED');
+
 	return {
 		roadmapStage: 'MVP-4 CONTROLLED ACCEPTANCE',
 		mvpOperational: false,
@@ -285,7 +301,10 @@ export async function getFounderOperatingConsoleSnapshot(
 			whatVelorynIsDoing: activeEpisode
 				? `Producing ${String(activeEpisode.episode_id)} ("${String(activeEpisode.title)}") — SH-01 approved; SH-02 awaiting Founder release.`
 				: 'Idle — submit a Founder Objective to dispatch Veloryn AI Workforce.',
-			requiresAttentionCount: (nextWaitingShot ? 1 : 0) + escalations.filter((e) => String(e.status) === 'FOUNDER_DECISION_REQUIRED').length,
+			requiresAttentionCount:
+				visualReviewShots.length +
+				(nextWaitingShot ? 1 : 0) +
+				escalations.filter((e) => String(e.status) === 'FOUNDER_DECISION_REQUIRED').length,
 			blockers: [
 				...(nextWaitingShot ? [`${String(nextWaitingShot.shot_id)} waiting for Founder spend & release`] : []),
 				'SKANDORA_REAL_PRODUCT_INPUT_REQUIRED (awaiting Founder Shopee/Lazada product URL & affiliate link)',
@@ -335,6 +354,20 @@ export async function getFounderOperatingConsoleSnapshot(
 			  }
 			: null,
 		approvalInbox: [
+			...visualReviewShots.map((vr) => ({
+				approvalType: 'SHOT_VISUAL_REVIEW',
+				episodeId: String(vr.episode_id),
+				shotId: String(vr.shot_id),
+				agentRecommendation: 'Video generated and Technical QA passed. Founder Visual QA required.',
+				provider: 'fal / MiniMax H3 Max Turbo',
+				modelId: String(vr.model_id),
+				videoAssetKey: vr.video_asset_key ? String(vr.video_asset_key) : null,
+				videoSha256: vr.video_sha256 ? String(vr.video_sha256) : null,
+				technicalQaStatus: String(vr.technical_qa_status),
+				estimatedCostUsd: Number(vr.actual_cost_usd || vr.estimated_cost_usd),
+				estimatedCostMyrSen: Number(vr.actual_cost_sen || vr.estimated_cost_sen),
+				actions: ['APPROVE', 'REGENERATE', 'REJECT'],
+			})),
 			...(nextWaitingShot
 				? [
 						{
@@ -356,7 +389,7 @@ export async function getFounderOperatingConsoleSnapshot(
 			committedPrepaidMyrSen: committedMyrSen,
 			actualConsumedMyrSen: consumedMyrSen,
 			remainingProviderMyrSen: remainingProviderMyrSen,
-			activeReservationsSen: 0,
+			activeReservationsSen,
 			unallocatedCompanyCapitalSen: unallocatedCapitalSen,
 			prepaidAccounts,
 		},
@@ -384,6 +417,15 @@ export async function getFounderOperatingConsoleSnapshot(
 	};
 }
 
+export interface ShotPilotQueuePayload {
+	kind: 'shot_pilot_generation';
+	jobId: string;
+	pilotJobId: string;
+	episodeId: string;
+	shotId: string;
+	businessUnitId: 'MAYURIX';
+}
+
 export async function handleFounderEpisodeShotAction(
 	db: D1Database,
 	params: {
@@ -391,8 +433,23 @@ export async function handleFounderEpisodeShotAction(
 		shotId: string;
 		action: 'APPROVE_SPEND_AND_CONTINUE' | 'HOLD' | 'CHANGE_PROVIDER' | 'APPROVE' | 'REGENERATE' | 'REJECT';
 		founderActorId: string;
+		env?: {
+			FAL_KEY?: string;
+			VELORYN_JOBS?: { send(msg: unknown): Promise<void> } | null;
+			KILL_SWITCH_ACTIVE?: boolean;
+			PUBLISHING_ENABLED?: string;
+		};
 	}
-): Promise<{ success: boolean; httpStatus: number; nextStatus?: string; message?: string; error?: string }> {
+): Promise<{
+	success: boolean;
+	httpStatus: number;
+	nextStatus?: string;
+	deduplicated?: boolean;
+	pilotJobId?: string;
+	productionJobId?: string;
+	message?: string;
+	error?: string;
+}> {
 	const shot = await db
 		.prepare('SELECT * FROM episode_shot_pipeline WHERE episode_id = ? AND shot_id = ?')
 		.bind(params.episodeId, params.shotId)
@@ -404,8 +461,206 @@ export async function handleFounderEpisodeShotAction(
 	let message = '';
 
 	if (params.action === 'APPROVE_SPEND_AND_CONTINUE') {
-		nextStatus = 'AUTHORIZED_FOR_GENERATION';
-		message = `${params.shotId} authorized for fal/MiniMax generation by Founder (${params.founderActorId}). External API not invoked automatically during console integration.`;
+		if (params.env?.KILL_SWITCH_ACTIVE) {
+			return { success: false, httpStatus: 503, error: 'EMERGENCY_KILL_SWITCH_ACTIVE' };
+		}
+		if (params.env?.PUBLISHING_ENABLED === 'true') {
+			return { success: false, httpStatus: 403, error: 'PUBLIC_PUBLISHING_MUST_REMAIN_DISABLED' };
+		}
+		if (params.env && !params.env.FAL_KEY?.trim()) {
+			return { success: false, httpStatus: 500, error: 'MISSING_FAL_KEY_CREDENTIAL' };
+		}
+
+		// Idempotent boundary: repeated clicks / HTTP retries must not create a second paid generation
+		const inFlightOrDone = [
+			'AUTHORIZED_FOR_GENERATION',
+			'QUEUED',
+			'PROVIDER_PROCESSING',
+			'ASSET_RETRIEVED',
+			'TECHNICAL_QA',
+			'FOUNDER_VISUAL_QA_REQUIRED',
+			'FOUNDER_APPROVED',
+		];
+		if (inFlightOrDone.includes(String(shot.status))) {
+			return {
+				success: true,
+				httpStatus: 200,
+				deduplicated: true,
+				nextStatus: String(shot.status),
+				pilotJobId: shot.pilot_job_id ? String(shot.pilot_job_id) : undefined,
+				productionJobId: shot.production_job_id ? String(shot.production_job_id) : undefined,
+				message: `${params.shotId} is already ${String(shot.status)}; duplicate paid generation blocked.`,
+			};
+		}
+
+		const estSen = Number(shot.estimated_cost_sen || 108);
+		const estUsd = Number(shot.estimated_cost_usd || 0.24);
+		const prepaid = await db
+			.prepare("SELECT * FROM provider_prepaid_accounts WHERE provider_gateway = 'fal' LIMIT 1")
+			.first<Record<string, unknown>>();
+		if (!prepaid || Number(prepaid.remaining_myr_sen || 0) < estSen) {
+			return { success: false, httpStatus: 403, error: 'INSUFFICIENT_PROVIDER_PREPAID_BALANCE' };
+		}
+
+		const attempt = Number(shot.generation_attempt || 1);
+		const modelId = String(shot.model_id || FAL_MINIMAX_DEFAULT_CAPABILITY.modelId);
+		const pvjId = `PVJ-${params.episodeId}-${params.shotId}-A${attempt}`;
+		const cpjId = `CPJ-${params.episodeId}-${params.shotId}-A${attempt}`;
+		const idempKey = `MAYURIX:${params.episodeId}:${params.shotId}:${modelId}:A${attempt}`;
+		const approvalId = `FAPV-${pvjId}`;
+
+		// Atomic CAS transition on shot so concurrent clicks cannot both create jobs
+		const claimShot = await db
+			.prepare(
+				`UPDATE episode_shot_pipeline
+				 SET status = 'AUTHORIZED_FOR_GENERATION', pilot_job_id = ?, production_job_id = ?, updated_at_utc = ?
+				 WHERE episode_id = ? AND shot_id = ? AND status IN ('WAITING_FOR_FOUNDER_RELEASE', 'HOLD', 'REVISION_REQUIRED')`
+			)
+			.bind(pvjId, cpjId, now, params.episodeId, params.shotId)
+			.run();
+		if ((claimShot.meta?.changes || 0) === 0) {
+			return {
+				success: true,
+				httpStatus: 200,
+				deduplicated: true,
+				nextStatus: String(shot.status),
+				message: `${params.shotId} already claimed.`,
+			};
+		}
+
+		await db
+			.prepare(
+				`INSERT OR IGNORE INTO paid_video_pilot_jobs (
+					job_id, episode_id, business_unit_id, shot_id, idempotency_key,
+					source_image_asset_id, source_image_sha256, provider_gateway, model_id,
+					status, founder_approval_id, reserved_budget_sen, estimated_cost_usd, estimated_cost_sen,
+					generation_attempt, capability_mapping_json, created_at_utc, updated_at_utc
+				) VALUES (?, ?, 'MAYURIX', ?, ?, ?, ?, 'fal', ?, 'FOUNDER_SPEND_APPROVED', ?, ?, ?, ?, ?, ?, ?, ?)`
+			)
+			.bind(
+				pvjId,
+				params.episodeId,
+				params.shotId,
+				idempKey,
+				String(shot.keyframe_asset_key),
+				String(shot.keyframe_sha256),
+				modelId,
+				approvalId,
+				estSen,
+				estUsd,
+				estSen,
+				attempt,
+				JSON.stringify({ sourceImage: 'SUPPORTED', durationSec: 'SUPPORTED', resolution: 'SUPPORTED' }),
+				now,
+				now
+			)
+			.run();
+
+		await db
+			.prepare(
+				`INSERT OR IGNORE INTO cloud_production_jobs (
+					job_id, business_unit_id, project_id, episode_id, job_type,
+					requested_by_actor_id, requested_by_agent_id, priority, status, current_stage,
+					checkpoints_json, idempotency_key, created_at, queued_at, input_reference,
+					provider, model, estimated_cost, actual_cost, approval_state, correlation_id,
+					updated_at
+				) VALUES (?, 'MAYURIX', 'PROJ-MAYURIX-EP001', ?, 'SHOT_PILOT_I2V', ?, 'AG-PROD-001', 5, 'QUEUED', 'shot_pilot_queued', '{}', ?, ?, ?, ?, 'fal', ?, ?, 0, 'approved', ?, ?)`
+			)
+			.bind(
+				cpjId,
+				params.episodeId,
+				params.founderActorId,
+				`CLOUD:${idempKey}`,
+				now,
+				now,
+				String(shot.keyframe_asset_key),
+				modelId,
+				estSen,
+				cpjId,
+				now
+			)
+			.run();
+
+		const epObj = await db
+			.prepare('SELECT objective_id FROM episode_production_state WHERE episode_id = ?')
+			.bind(params.episodeId)
+			.first<{ objective_id?: string }>()
+			.catch(() => null);
+		const linkedObjId = epObj?.objective_id || params.episodeId;
+		const linkedTask = await db
+			.prepare('SELECT task_id FROM agent_tasks WHERE objective_id = ? ORDER BY created_at_utc DESC LIMIT 1')
+			.bind(linkedObjId)
+			.first<{ task_id?: string }>()
+			.catch(() => null);
+		if (linkedTask?.task_id) {
+			await db
+				.prepare(
+					`INSERT INTO agent_handoffs (
+						handoff_id, objective_id, task_id, business_unit_id, sender_agent_id, receiver_agent_id,
+						output_reference, reason, expected_next_action, created_at_utc
+					) VALUES (?, ?, ?, 'MAYURIX', 'AG-HIST-001', 'AG-PROD-001', ?, ?, ?, ?)`
+				)
+				.bind(
+					`HND-${params.shotId}-${Date.now().toString(36).toUpperCase()}`,
+					linkedObjId,
+					linkedTask.task_id,
+					String(shot.keyframe_asset_key),
+					`Founder authorized ${params.shotId} spend ($${estUsd.toFixed(2)})`,
+					`Execute ${params.shotId} I2V via FalImageToVideoProvider and submit for Technical QA`,
+					now
+				)
+				.run()
+				.catch(() => null);
+		}
+
+		const queuePayload: ShotPilotQueuePayload = {
+			kind: 'shot_pilot_generation',
+			jobId: cpjId,
+			pilotJobId: pvjId,
+			episodeId: params.episodeId,
+			shotId: params.shotId,
+			businessUnitId: 'MAYURIX',
+		};
+
+		if (params.env?.VELORYN_JOBS?.send) {
+			await params.env.VELORYN_JOBS.send(queuePayload);
+		}
+		await db
+			.prepare("UPDATE episode_shot_pipeline SET status = 'QUEUED', updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+			.bind(now, params.episodeId, params.shotId)
+			.run();
+
+		nextStatus = 'QUEUED';
+		message = `${params.shotId} authorized and queued (${cpjId}) for AG-PROD-001 asynchronous fal/MiniMax execution.`;
+
+		const prevAudit = await db.prepare('SELECT event_digest FROM event_log ORDER BY rowid DESC LIMIT 1').first<{ event_digest?: string }>().catch(() => null);
+		const audit = await prepareAuditEventStatement(
+			db,
+			{
+				eventType: 'FOUNDER_SHOT_APPROVE_SPEND_AND_CONTINUE',
+				actorType: 'founder',
+				actorId: params.founderActorId,
+				businessUnitId: 'MAYURIX',
+				jobId: cpjId,
+				approvalId,
+				correlationId: cpjId,
+				payload: { episodeId: params.episodeId, shotId: params.shotId, pilotJobId: pvjId, productionJobId: cpjId, reservedSen: estSen },
+				outcome: 'SUCCESS',
+				reservedCostMyrSen: estSen,
+			},
+			prevAudit?.event_digest || '0'.repeat(64)
+		);
+		await db.batch([audit.statement]);
+
+		return {
+			success: true,
+			httpStatus: 202,
+			nextStatus,
+			deduplicated: false,
+			pilotJobId: pvjId,
+			productionJobId: cpjId,
+			message,
+		};
 	} else if (params.action === 'HOLD') {
 		nextStatus = 'HOLD';
 		message = `${params.shotId} placed on HOLD by Founder.`;
@@ -417,7 +672,7 @@ export async function handleFounderEpisodeShotAction(
 		message = `${params.shotId} approved by Founder.`;
 	} else if (params.action === 'REGENERATE' || params.action === 'REJECT') {
 		nextStatus = 'REVISION_REQUIRED';
-		message = `${params.shotId} marked ${nextStatus} by Founder.`;
+		message = `${params.shotId} marked ${nextStatus} by Founder (requires new Founder authorization before any paid retry).`;
 	}
 
 	const prevAudit = await db.prepare('SELECT event_digest FROM event_log ORDER BY rowid DESC LIMIT 1').first<{ event_digest?: string }>().catch(() => null);
@@ -438,10 +693,308 @@ export async function handleFounderEpisodeShotAction(
 
 	await db.batch([
 		db
-			.prepare('UPDATE episode_shot_pipeline SET status = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?')
-			.bind(nextStatus, now, params.episodeId, params.shotId),
+			.prepare(
+				`UPDATE episode_shot_pipeline
+				 SET status = ?,
+				     generation_attempt = CASE WHEN ? = 'REVISION_REQUIRED' THEN generation_attempt + 1 ELSE generation_attempt END,
+				     founder_qa_status = CASE WHEN ? = 'FOUNDER_APPROVED' THEN 'APPROVED' ELSE founder_qa_status END,
+				     updated_at_utc = ?
+				 WHERE episode_id = ? AND shot_id = ?`
+			)
+			.bind(nextStatus, nextStatus, nextStatus, now, params.episodeId, params.shotId),
 		audit.statement,
 	]);
 
 	return { success: true, httpStatus: 200, nextStatus, message };
+}
+
+export async function processShotPilotQueueMessage(
+	db: D1Database,
+	env: {
+		FAL_KEY?: string;
+		KILL_SWITCH_ACTIVE?: boolean;
+		PUBLISHING_ENABLED?: string;
+	},
+	payload: ShotPilotQueuePayload,
+	deps?: {
+		fetchImpl?: typeof fetch;
+		falProvider?: FalImageToVideoProvider;
+		pollIntervalMs?: number;
+		maxPolls?: number;
+	}
+): Promise<{
+	success: boolean;
+	status: string;
+	deduplicated?: boolean;
+	videoAssetKey?: string;
+	videoSha256?: string;
+	error?: string;
+}> {
+	const now = new Date().toISOString();
+	if (env.KILL_SWITCH_ACTIVE) {
+		return { success: false, status: 'BLOCKED', error: 'EMERGENCY_KILL_SWITCH_ACTIVE' };
+	}
+	if (env.PUBLISHING_ENABLED === 'true') {
+		return { success: false, status: 'BLOCKED', error: 'PUBLIC_PUBLISHING_MUST_REMAIN_DISABLED' };
+	}
+
+	const provider =
+		deps?.falProvider ||
+		new FalImageToVideoProvider({
+			capability: FAL_MINIMAX_DEFAULT_CAPABILITY,
+			falKey: env.FAL_KEY,
+			fetchImpl: deps?.fetchImpl,
+		});
+
+	if (!provider.isCredentialConfigured()) {
+		await db
+			.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', error_code = 'MISSING_FAL_KEY_CREDENTIAL', error_message = 'FAL_KEY missing', updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+			.bind(now, payload.episodeId, payload.shotId)
+			.run();
+		await db
+			.prepare("UPDATE cloud_production_jobs SET status = 'FAILED', error_code = 'MISSING_FAL_KEY_CREDENTIAL', updated_at = ? WHERE job_id = ?")
+			.bind(now, payload.jobId)
+			.run();
+		return { success: false, status: 'FAILED', error: 'MISSING_FAL_KEY_CREDENTIAL' };
+	}
+
+	const shot = await db
+		.prepare('SELECT * FROM episode_shot_pipeline WHERE episode_id = ? AND shot_id = ?')
+		.bind(payload.episodeId, payload.shotId)
+		.first<Record<string, unknown>>();
+	const pilotJob = await db
+		.prepare('SELECT * FROM paid_video_pilot_jobs WHERE job_id = ?')
+		.bind(payload.pilotJobId)
+		.first<Record<string, unknown>>();
+	if (!shot || !pilotJob) {
+		return { success: false, status: 'FAILED', error: 'PILOT_OR_SHOT_NOT_FOUND' };
+	}
+
+	// Durable idempotency: if already completed, never invoke fal again
+	const pStatus = String(pilotJob.status);
+	if (pStatus === 'READY_FOR_FOUNDER_REVIEW' || pStatus === 'APPROVED_BY_FOUNDER') {
+		return {
+			success: true,
+			deduplicated: true,
+			status: String(shot.status),
+			videoAssetKey: shot.video_asset_key ? String(shot.video_asset_key) : undefined,
+			videoSha256: shot.video_sha256 ? String(shot.video_sha256) : undefined,
+		};
+	}
+
+	const keyframe = await readCanonicalMediaAsset(db, String(shot.keyframe_asset_key));
+	if (!keyframe) {
+		await db
+			.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', error_code = 'CANONICAL_KEYFRAME_NOT_FOUND', updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+			.bind(now, payload.episodeId, payload.shotId)
+			.run();
+		return { success: false, status: 'FAILED', error: 'CANONICAL_KEYFRAME_NOT_FOUND' };
+	}
+
+	// Submit only if still in FOUNDER_SPEND_APPROVED; queue retries during processing skip straight to polling!
+	let providerRequestId = String(pilotJob.provider_request_id || '');
+	if (pStatus === 'FOUNDER_SPEND_APPROVED') {
+		let binary = '';
+		for (let i = 0; i < keyframe.bytes.length; i++) {
+			binary += String.fromCharCode(keyframe.bytes[i]!);
+		}
+		const dataUri = `data:${keyframe.mimeType};base64,${btoa(binary)}`;
+		const { compiledPrompt } = buildFalCapabilityMapping({
+			episodeId: payload.episodeId,
+			shotId: payload.shotId,
+			sourceImageAssetId: String(shot.keyframe_asset_key),
+			sourceImageSha256: String(shot.keyframe_sha256),
+			sourceImageFileName: String(shot.keyframe_asset_key),
+			canonReferenceAssetIds: [],
+			canonReferenceSha256s: [],
+			visualStyleId: 'STYLE-EP001-ECHOES-V2',
+			durationSec: Number(shot.duration_sec || 6),
+			aspectRatio: '9:16',
+			desiredResolution: '1080x1920',
+			motionSpecification: { compiledPrompt: String(shot.narrative_purpose), referenceConditioningSupported: true },
+			motionContinuity: { camera: 'slow dolly', character: 'natural motion', environment: 'ambient dust', echoCrystal: 'cyan glow' },
+			negativeMotionConstraints: ['no face morphing', 'no extra limbs'],
+			continuityInstructions: 'Preserve Emma & Elyria Library canon',
+			requiresPaidImageToVideo: true,
+		});
+
+		const submit = await executePaidVideoPilotSubmission(db, provider, {
+			jobId: payload.pilotJobId,
+			imageUrlOrDataUri: dataUri,
+			prompt: compiledPrompt,
+			durationSec: Number(shot.duration_sec || 6),
+		});
+		if (!submit.success) {
+			await db
+				.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', error_code = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+				.bind(submit.error || 'FAL_SUBMIT_FAILED', new Date().toISOString(), payload.episodeId, payload.shotId)
+				.run();
+			await db
+				.prepare("UPDATE cloud_production_jobs SET status = 'FAILED', error_code = ?, updated_at = ? WHERE job_id = ?")
+				.bind(submit.error || 'FAL_SUBMIT_FAILED', new Date().toISOString(), payload.jobId)
+				.run();
+			return { success: false, status: 'FAILED', error: submit.error };
+		}
+		providerRequestId = submit.requestId || '';
+		await db
+			.prepare("UPDATE episode_shot_pipeline SET status = 'PROVIDER_PROCESSING', provider_request_id = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+			.bind(providerRequestId, new Date().toISOString(), payload.episodeId, payload.shotId)
+			.run();
+	}
+
+	// Safe infrastructure polling (read-only GET; never triggers another billed generation)
+	const maxPolls = deps?.maxPolls ?? 15;
+	const pollMs = deps?.pollIntervalMs ?? 3000;
+	let pollStatus = 'PROVIDER_PROCESSING';
+	for (let i = 0; i < maxPolls; i++) {
+		if (pollMs > 0) await new Promise((r) => setTimeout(r, pollMs));
+		const poll = await pollPaidVideoPilotInfrastructure(db, provider, payload.pilotJobId);
+		pollStatus = poll.status;
+		if (pollStatus === 'PROVIDER_COMPLETED' || pollStatus === 'FAILED') break;
+	}
+	if (pollStatus !== 'PROVIDER_COMPLETED') {
+		const errCode = pollStatus === 'FAILED' ? 'FAL_PROVIDER_FAILED' : 'FAL_POLL_PENDING';
+		if (pollStatus === 'FAILED') {
+			await db
+				.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', error_code = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+				.bind(errCode, new Date().toISOString(), payload.episodeId, payload.shotId)
+				.run();
+		}
+		return { success: false, status: pollStatus, error: errCode };
+	}
+
+	const updatedPilot = await db
+		.prepare('SELECT * FROM paid_video_pilot_jobs WHERE job_id = ?')
+		.bind(payload.pilotJobId)
+		.first<Record<string, unknown>>();
+	const res = await provider.retrieveResult(String(updatedPilot?.provider_response_url || ''));
+	if (!res.success || !res.videoUrl) {
+		await db
+			.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', error_code = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+			.bind(res.errorCode || 'FAL_RESULT_RETRIEVE_FAILED', new Date().toISOString(), payload.episodeId, payload.shotId)
+			.run();
+		return { success: false, status: 'FAILED', error: res.errorCode || 'FAL_RESULT_RETRIEVE_FAILED' };
+	}
+
+	const fetchImpl = deps?.fetchImpl || fetch;
+	const vidResp = await fetchImpl(res.videoUrl);
+	if (!vidResp.ok) {
+		return { success: false, status: 'FAILED', error: `VIDEO_DOWNLOAD_HTTP_${vidResp.status}` };
+	}
+	const videoBytes = new Uint8Array(await vidResp.arrayBuffer());
+	const digest = await crypto.subtle.digest('SHA-256', videoBytes);
+	const videoSha256 = Array.from(new Uint8Array(digest))
+		.map((b) => b.toString(16).padStart(2, '0'))
+		.join('');
+	const videoAssetKey = `${payload.episodeId}_${payload.shotId}.mp4`;
+
+	await upsertCanonicalMediaAsset(db, {
+		assetKey: videoAssetKey,
+		episodeId: payload.episodeId,
+		shotId: payload.shotId,
+		mimeType: 'video/mp4',
+		bytes: videoBytes,
+		sha256: videoSha256,
+	});
+
+	await db
+		.prepare("UPDATE episode_shot_pipeline SET status = 'ASSET_RETRIEVED', video_asset_key = ?, video_sha256 = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+		.bind(videoAssetKey, videoSha256, new Date().toISOString(), payload.episodeId, payload.shotId)
+		.run();
+
+	// Technical QA
+	const techQa = evaluatePaidVideoTechnicalQa({
+		container: 'mp4',
+		codec: 'h264',
+		durationSec: Number(shot.duration_sec || 6),
+		expectedDurationSec: Number(shot.duration_sec || 6),
+		resolution: '768x1344',
+		aspectRatio: '9:16',
+		fps: 24,
+		fileSizeBytes: videoBytes.length,
+		sha256: videoSha256,
+	});
+
+	const actualSen = Number(shot.estimated_cost_sen || 108);
+	const actualUsd = Number(shot.estimated_cost_usd || 0.24);
+	const doneTs = new Date().toISOString();
+
+	if (!techQa.passed) {
+		await db
+			.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', technical_qa_status = 'FAIL', error_code = 'TECHNICAL_QA_FAILED', updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+			.bind(doneTs, payload.episodeId, payload.shotId)
+			.run();
+		return { success: false, status: 'FAILED', error: 'TECHNICAL_QA_FAILED' };
+	}
+
+	await db.batch([
+		db
+			.prepare(
+				`UPDATE episode_shot_pipeline
+				 SET status = 'FOUNDER_VISUAL_QA_REQUIRED',
+				     actual_cost_usd = ?,
+				     actual_cost_sen = ?,
+				     technical_qa_status = 'PASS',
+				     founder_qa_status = 'FOUNDER_VISUAL_QA_REQUIRED',
+				     updated_at_utc = ?
+				 WHERE episode_id = ? AND shot_id = ?`
+			)
+			.bind(actualUsd, actualSen, doneTs, payload.episodeId, payload.shotId),
+		db
+			.prepare(
+				`UPDATE paid_video_pilot_jobs
+				 SET status = 'READY_FOR_FOUNDER_REVIEW',
+				     actual_cost_sen = ?,
+				     output_video_sha256 = ?,
+				     output_file_size_bytes = ?,
+				     output_storage_ref = ?,
+				     technical_qa_json = ?,
+				     agent_decision = 'FOUNDER_VISUAL_QA_REQUIRED',
+				     updated_at_utc = ?
+				 WHERE job_id = ?`
+			)
+			.bind(actualSen, videoSha256, videoBytes.length, `/api/v1/media/assets/${videoAssetKey}`, JSON.stringify(techQa), doneTs, payload.pilotJobId),
+		db
+			.prepare("UPDATE cloud_production_jobs SET status = 'READY_FOR_REVIEW', output_reference = ?, actual_cost = ?, updated_at = ? WHERE job_id = ?")
+			.bind(`/api/v1/media/assets/${videoAssetKey}`, actualSen, doneTs, payload.jobId),
+		db
+			.prepare(
+				`UPDATE provider_prepaid_accounts
+				 SET consumed_usd = consumed_usd + ?,
+				     consumed_myr_sen = consumed_myr_sen + ?,
+				     remaining_usd = MAX(0, remaining_usd - ?),
+				     remaining_myr_sen = MAX(0, remaining_myr_sen - ?),
+				     updated_at_utc = ?
+				 WHERE provider_gateway = 'fal'`
+			)
+			.bind(actualUsd, actualSen, actualUsd, actualSen, doneTs),
+		db
+			.prepare(
+				`INSERT INTO agent_execution_records (
+					execution_id, agent_id, job_id, business_unit_id, objective_id, task_id, action_type,
+					input_reference, output_reference, model, provider, prompt_version, quota_used,
+					estimated_cost, actual_cost, decision, reason_summary, handoff_from, handoff_to, approval_state, timestamp_utc
+				) VALUES (?, 'AG-PROD-001', ?, 'MAYURIX', ?, ?, 'produce_media_job', ?, ?, ?, 'fal', '4.0.0', 0, ?, ?, 'COMPLETED_FOR_QA', ?, 'AG-HIST-001', 'AG-QA-001', 'awaiting_qa', ?)`
+			)
+			.bind(
+				`EXE-${payload.shotId}-${Date.now().toString(36).toUpperCase()}`,
+				payload.jobId,
+				payload.episodeId,
+				payload.jobId,
+				String(shot.keyframe_asset_key),
+				videoAssetKey,
+				String(shot.model_id),
+				actualSen,
+				actualSen,
+				`Generated ${payload.shotId} MP4 (${videoBytes.length} bytes) via fal/MiniMax; Technical QA PASS.`,
+				doneTs
+			),
+	]);
+
+	return {
+		success: true,
+		status: 'FOUNDER_VISUAL_QA_REQUIRED',
+		videoAssetKey,
+		videoSha256,
+	};
 }

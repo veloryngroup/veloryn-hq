@@ -172,7 +172,9 @@ import {
 import {
 	getFounderOperatingConsoleSnapshot,
 	handleFounderEpisodeShotAction,
+	processShotPilotQueueMessage,
 	readCanonicalMediaAsset,
+	type ShotPilotQueuePayload,
 } from "./founder_console.js";
 
 const finance = new FinanceManager();
@@ -2295,6 +2297,12 @@ export default {
 				shotId: String(nextShot.shot_id),
 				action: "APPROVE_SPEND_AND_CONTINUE",
 				founderActorId: auth.actorId,
+				env: {
+					FAL_KEY: env.FAL_KEY,
+					VELORYN_JOBS: env.VELORYN_JOBS as { send(msg: unknown): Promise<void> } | null,
+					KILL_SWITCH_ACTIVE: emergency.killSwitchActive || killSwitchActive,
+					PUBLISHING_ENABLED: env.PUBLISHING_ENABLED,
+				},
 			});
 			return new Response(
 				JSON.stringify({
@@ -2332,6 +2340,12 @@ export default {
 				shotId,
 				action: body.action,
 				founderActorId: auth.actorId,
+				env: {
+					FAL_KEY: env.FAL_KEY,
+					VELORYN_JOBS: env.VELORYN_JOBS as { send(msg: unknown): Promise<void> } | null,
+					KILL_SWITCH_ACTIVE: emergency.killSwitchActive || killSwitchActive,
+					PUBLISHING_ENABLED: env.PUBLISHING_ENABLED,
+				},
 			});
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}
@@ -3004,6 +3018,24 @@ export default {
 		for (const message of batch.messages) {
 			try {
 				const body = message.body as QueueMessagePayload & { kind?: string; businessUnitId?: "MAYURIX" | "SKANDORA" };
+
+				// MVP-4 R2: Asynchronous shot pilot generation via FalImageToVideoProvider
+				if (body && body.kind === "shot_pilot_generation") {
+					if (env.DB) {
+						const payload = body as unknown as ShotPilotQueuePayload;
+						await processShotPilotQueueMessage(
+							env.DB as D1Database,
+							{
+								FAL_KEY: env.FAL_KEY,
+								KILL_SWITCH_ACTIVE: killSwitchActive,
+								PUBLISHING_ENABLED: env.PUBLISHING_ENABLED,
+							},
+							payload,
+						);
+					}
+					message.ack();
+					continue;
+				}
 
 				// MVP-2C: Asynchronous cloud_production_job processing
 				if (body && body.kind === "cloud_production_job" && body.jobId && body.businessUnitId) {

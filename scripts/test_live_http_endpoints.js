@@ -91,6 +91,9 @@ import {
 import {
   upsertCanonicalMediaAsset,
   importMayurixEp001CanonicalState,
+  handleFounderEpisodeShotAction,
+  processShotPilotQueueMessage,
+  getFounderOperatingConsoleSnapshot,
 } from '../dist/apps/api/src/founder_console.js';
 import {
   buildMayurixCinematicShotPlan,
@@ -8942,6 +8945,187 @@ async function runTestSuite() {
     const holdBody = await holdRes.json();
     if (holdRes.status !== 200 || holdBody.nextStatus !== 'HOLD') {
       throw new Error(`Expected HOLD to succeed cleanly without calling fal: ${JSON.stringify(holdBody)}`);
+    }
+  });
+
+  await assertCase('T-MVP4-CONSOLE-R2-01: Async Portal -> Queue -> Mock Fal -> Canonical MP4 -> Technical QA -> Visual Review Inbox', async () => {
+    // Store SH-02 canonical keyframe so worker can read it without local path
+    const kfBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    await upsertCanonicalMediaAsset(d1Adapter, {
+      assetKey: 'MAYURIX-EP001_SH-02.jpg',
+      episodeId: 'MAYURIX-EP001',
+      shotId: 'SH-02',
+      mimeType: 'image/jpeg',
+      sha256: 'c95a7016913890725cd7edbfe1f9390b26884b9ff6fa484a7abd257f2a735541',
+      bytes: kfBytes,
+    });
+
+    const queuedMessages = [];
+    const authRes = await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: 'MAYURIX-EP001',
+      shotId: 'SH-02',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: {
+        FAL_KEY: 'mock-fal-key-for-r2-test',
+        VELORYN_JOBS: { send: async (msg) => { queuedMessages.push(msg); } },
+        KILL_SWITCH_ACTIVE: false,
+        PUBLISHING_ENABLED: 'false',
+      },
+    });
+    if (!authRes.success || authRes.nextStatus !== 'QUEUED' || queuedMessages.length !== 1) {
+      throw new Error(`Expected QUEUED + 1 enqueued message: ${JSON.stringify({ authRes, queuedMessages })}`);
+    }
+
+    // Duplicate click must NOT enqueue or create another paid generation
+    const dupRes = await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: 'MAYURIX-EP001',
+      shotId: 'SH-02',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: 'mock-fal-key-for-r2-test', VELORYN_JOBS: { send: async (msg) => { queuedMessages.push(msg); } } },
+    });
+    if (!dupRes.deduplicated || queuedMessages.length !== 1) {
+      throw new Error(`Expected duplicate click deduplication: ${JSON.stringify({ dupRes, queuedMessages })}`);
+    }
+
+    // Mock fal API (queue submit, status poll, result JSON, and MP4 download)
+    let postCalls = 0;
+    const mockMp4Bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('queue.fal.run') && init?.method === 'POST') {
+        postCalls++;
+        return new Response(JSON.stringify({
+          request_id: 'REQ-MOCK-SH02-1',
+          status_url: 'https://queue.fal.run/mock/status/1',
+          response_url: 'https://queue.fal.run/mock/result/1',
+        }), { status: 200 });
+      }
+      if (String(url).includes('/mock/status/')) {
+        return new Response(JSON.stringify({ status: 'COMPLETED' }), { status: 200 });
+      }
+      if (String(url).includes('/mock/result/')) {
+        return new Response(JSON.stringify({ video: { url: 'https://cdn.fal.mock/sh02.mp4' } }), { status: 200 });
+      }
+      if (String(url).includes('cdn.fal.mock/sh02.mp4')) {
+        return new Response(mockMp4Bytes, { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const workerRes = await processShotPilotQueueMessage(
+      d1Adapter,
+      { FAL_KEY: 'mock-fal-key-for-r2-test', KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      queuedMessages[0],
+      { fetchImpl: mockFetch, pollIntervalMs: 0, maxPolls: 2 }
+    );
+    if (!workerRes.success || workerRes.status !== 'FOUNDER_VISUAL_QA_REQUIRED' || postCalls !== 1) {
+      throw new Error(`Expected worker to reach FOUNDER_VISUAL_QA_REQUIRED with postCalls=1: ${JSON.stringify({ workerRes, postCalls })}`);
+    }
+
+    // Duplicate queue delivery must NOT submit another paid generation
+    const dupWorkerRes = await processShotPilotQueueMessage(
+      d1Adapter,
+      { FAL_KEY: 'mock-fal-key-for-r2-test', KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      queuedMessages[0],
+      { fetchImpl: mockFetch, pollIntervalMs: 0, maxPolls: 2 }
+    );
+    if (!dupWorkerRes.deduplicated || postCalls !== 1) {
+      throw new Error(`Expected queue redelivery deduplication: ${JSON.stringify({ dupWorkerRes, postCalls })}`);
+    }
+
+    // Verify Portal snapshot shows SH-02 in Visual Review Inbox, updated finance ($0.48 consumed), & publishing disabled
+    const snap = await getFounderOperatingConsoleSnapshot(d1Adapter, { FAL_KEY: 'mock-fal-key-for-r2-test', PUBLISHING_ENABLED: 'false' });
+    const visualItem = (snap.approvalInbox || []).find((i) => i.approvalType === 'SHOT_VISUAL_REVIEW' && i.shotId === 'SH-02');
+    if (!visualItem || snap.publishingEnabled !== false || snap.finance.actualConsumedMyrSen !== 216) {
+      throw new Error(`Expected SH-02 Visual Review in inbox & RM2.16 consumed: ${JSON.stringify({ visualItem, finance: snap.finance })}`);
+    }
+  });
+
+  await assertCase('T-MVP4-CONSOLE-R2-02: Fail-closed checks (missing FAL_KEY, kill switch, publishing enabled, insufficient budget, no auto retry)', async () => {
+    await importMayurixEp001CanonicalState(d1Adapter, {
+      episodeId: 'MAYURIX-EP001-GUARD',
+      title: 'Guard Test',
+      objectiveId: 'OBJ-GUARD',
+      founderObjective: 'Guard test',
+      story: {},
+      script: [],
+      canonSummary: {},
+      shots: [{
+        shotId: 'SH-02',
+        status: 'WAITING_FOR_FOUNDER_RELEASE',
+        narrativePurpose: 'Test',
+        keyframeAssetKey: 'MAYURIX-EP001_SH-02.jpg',
+        keyframeSha256: 'c95a7016913890725cd7edbfe1f9390b26884b9ff6fa484a7abd257f2a735541',
+        resolution: '768P',
+        durationSec: 6,
+        estimatedCostUsd: 0.24,
+        estimatedCostSen: 108,
+        actualCostUsd: 0,
+        actualCostSen: 0,
+        technicalQaStatus: 'PENDING',
+        founderQaStatus: 'PENDING',
+      }],
+    });
+
+    const ksBlock = await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: 'MAYURIX-EP001-GUARD',
+      shotId: 'SH-02',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: 'k', KILL_SWITCH_ACTIVE: true },
+    });
+    const pubBlock = await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: 'MAYURIX-EP001-GUARD',
+      shotId: 'SH-02',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: 'k', PUBLISHING_ENABLED: 'true' },
+    });
+    const keyBlock = await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: 'MAYURIX-EP001-GUARD',
+      shotId: 'SH-02',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: '' },
+    });
+
+    // Insufficient prepaid budget
+    await d1Adapter.prepare("UPDATE provider_prepaid_accounts SET remaining_myr_sen = 50 WHERE provider_gateway = 'fal'").run();
+    const lowBal = await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: 'MAYURIX-EP001-GUARD',
+      shotId: 'SH-02',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: 'k' },
+    });
+
+    // Restore balance, authorize, and prove provider 500 failure does NOT auto-retry
+    await d1Adapter.prepare("UPDATE provider_prepaid_accounts SET remaining_myr_sen = 4392 WHERE provider_gateway = 'fal'").run();
+    const okAuth = await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: 'MAYURIX-EP001-GUARD',
+      shotId: 'SH-02',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: 'k' },
+    });
+    let failPosts = 0;
+    const failWorker = await processShotPilotQueueMessage(
+      d1Adapter,
+      { FAL_KEY: 'k', KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      { kind: 'shot_pilot_generation', jobId: okAuth.productionJobId, pilotJobId: okAuth.pilotJobId, episodeId: 'MAYURIX-EP001-GUARD', shotId: 'SH-02', businessUnitId: 'MAYURIX' },
+      { fetchImpl: async () => { failPosts++; return new Response('err', { status: 500 }); }, pollIntervalMs: 0, maxPolls: 1 }
+    );
+
+    if (
+      ksBlock.httpStatus !== 503 ||
+      pubBlock.httpStatus !== 403 ||
+      keyBlock.httpStatus !== 500 ||
+      lowBal.error !== 'INSUFFICIENT_PROVIDER_PREPAID_BALANCE' ||
+      failWorker.status !== 'FAILED' ||
+      failPosts !== 1
+    ) {
+      throw new Error(`Guardrail failed: ${JSON.stringify({ ksBlock, pubBlock, keyBlock, lowBal, failWorker, failPosts })}`);
     }
   });
 
