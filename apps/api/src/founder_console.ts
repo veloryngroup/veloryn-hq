@@ -23,6 +23,7 @@ import {
 	getOperatingPolicy,
 	humanizeStatus,
 	recordSystemIncident,
+	requestEpisodeAssembly,
 	writeDiagnosticLog,
 } from './autonomous_operations.js';
 
@@ -612,6 +613,7 @@ export interface ShotPilotQueuePayload {
 	shotId: string;
 	businessUnitId: 'MAYURIX';
 	providerRequestId?: string;
+	autonomousMode?: boolean;
 }
 
 export async function handleFounderEpisodeShotAction(
@@ -1043,8 +1045,97 @@ export async function processShotPilotQueueMessage(
 				friendlySummary: `${payload.episodeId} ${payload.shotId} video generation failed to submit`,
 				errorCode: submit.error || 'FAL_SUBMIT_FAILED',
 				errorMessage: submit.errorMessage || submit.error || 'Submission failed',
+				retryCount: Number(shot.generation_attempt || 1) - 1,
 				correlationId: payload.jobId,
+				status: Number(shot.generation_attempt || 1) >= 2 ? 'ESCALATED' : 'OPEN',
 			});
+			if (
+				payload.autonomousMode &&
+				env.VELORYN_JOBS?.send &&
+				submit.error !== 'MISSING_FAL_KEY_CREDENTIAL' &&
+				!String(submit.error || '').includes('DUPLICATE')
+			) {
+				const policy = await getOperatingPolicy(db, 'MAYURIX');
+				const curAttempt = Number(shot.generation_attempt || 1);
+				if (curAttempt <= policy.maxAutomaticRetries) {
+					const nextAttempt = curAttempt + 1;
+					const nextPvj = `PVJ-${payload.episodeId}-${payload.shotId}-A${nextAttempt}`;
+					const nextCpj = `CPJ-${payload.episodeId}-${payload.shotId}-A${nextAttempt}`;
+					const nextIdemp = `MAYURIX:${payload.episodeId}:${payload.shotId}:${String(shot.model_id)}:A${nextAttempt}`;
+					const retryTs = new Date().toISOString();
+					await db
+						.prepare(
+							`UPDATE episode_shot_pipeline
+							 SET status = 'QUEUED', generation_attempt = ?, pilot_job_id = ?, production_job_id = ?, updated_at_utc = ?
+							 WHERE episode_id = ? AND shot_id = ?`
+						)
+						.bind(nextAttempt, nextPvj, nextCpj, retryTs, payload.episodeId, payload.shotId)
+						.run();
+					await db
+						.prepare(
+							`INSERT OR IGNORE INTO paid_video_pilot_jobs (
+								job_id, episode_id, business_unit_id, shot_id, idempotency_key,
+								source_image_asset_id, source_image_sha256, provider_gateway, model_id,
+								status, founder_approval_id, reserved_budget_sen, estimated_cost_usd, estimated_cost_sen,
+								generation_attempt, capability_mapping_json, created_at_utc, updated_at_utc
+							) VALUES (?, ?, 'MAYURIX', ?, ?, ?, ?, ?, ?, 'FOUNDER_SPEND_APPROVED', 'POLICY-MAYURIX', ?, ?, ?, ?, '{}', ?, ?)`
+						)
+						.bind(
+							nextPvj,
+							payload.episodeId,
+							payload.shotId,
+							nextIdemp,
+							String(shot.keyframe_asset_key),
+							String(shot.keyframe_sha256),
+							String(shot.provider_gateway),
+							String(shot.model_id),
+							Number(shot.estimated_cost_sen || 108),
+							Number(shot.estimated_cost_usd || 0.24),
+							Number(shot.estimated_cost_sen || 108),
+							nextAttempt,
+							retryTs,
+							retryTs
+						)
+						.run();
+					await db
+						.prepare(
+							`INSERT OR IGNORE INTO cloud_production_jobs (
+								job_id, business_unit_id, project_id, episode_id, job_type,
+								requested_by_actor_id, requested_by_agent_id, priority, status, current_stage,
+								checkpoints_json, idempotency_key, created_at, queued_at, input_reference,
+								provider, model, estimated_cost, actual_cost, approval_state, correlation_id, updated_at
+							) VALUES (?, 'MAYURIX', ?, ?, 'SHOT_PILOT_I2V', 'AG-COO-001', 'AG-PROD-001', 5, 'QUEUED', 'shot_pilot_queued', '{}', ?, ?, ?, ?, ?, ?, ?, 0, 'approved', ?, ?)`
+						)
+						.bind(
+							nextCpj,
+							`PROJ-${payload.episodeId}`,
+							payload.episodeId,
+							`CLOUD:${nextIdemp}`,
+							retryTs,
+							retryTs,
+							String(shot.keyframe_asset_key),
+							String(shot.provider_gateway),
+							String(shot.model_id),
+							Number(shot.estimated_cost_sen || 108),
+							nextCpj,
+							retryTs
+						)
+						.run();
+					await env.VELORYN_JOBS.send(
+						{
+							kind: 'shot_pilot_generation',
+							jobId: nextCpj,
+							pilotJobId: nextPvj,
+							episodeId: payload.episodeId,
+							shotId: payload.shotId,
+							businessUnitId: 'MAYURIX',
+							autonomousMode: true,
+						},
+						{ delaySeconds: 10 }
+					);
+					return { success: false, status: 'RETRY_QUEUED', error: submit.error };
+				}
+			}
 			return { success: false, status: 'FAILED', error: submit.error };
 		}
 		providerRequestId = submit.requestId || '';
@@ -1191,36 +1282,52 @@ export async function processShotPilotQueueMessage(
 		return { success: false, status: 'FAILED', error: 'TECHNICAL_QA_FAILED' };
 	}
 
+	const isAutonomous = Boolean(payload.autonomousMode);
+	const shotNextStatus = isAutonomous ? 'FOUNDER_APPROVED' : 'FOUNDER_VISUAL_QA_REQUIRED';
+	const shotFounderQa = isAutonomous ? 'POLICY_AUTO_APPROVED' : 'FOUNDER_VISUAL_QA_REQUIRED';
+	const pilotNextStatus = isAutonomous ? 'APPROVED_BY_FOUNDER' : 'READY_FOR_FOUNDER_REVIEW';
+	const cloudNextStatus = isAutonomous ? 'COMPLETED' : 'READY_FOR_REVIEW';
+
 	await db.batch([
 		db
 			.prepare(
 				`UPDATE episode_shot_pipeline
-				 SET status = 'FOUNDER_VISUAL_QA_REQUIRED',
+				 SET status = ?,
 				     actual_cost_usd = ?,
 				     actual_cost_sen = ?,
 				     technical_qa_status = 'PASS',
-				     founder_qa_status = 'FOUNDER_VISUAL_QA_REQUIRED',
+				     founder_qa_status = ?,
 				     updated_at_utc = ?
 				 WHERE episode_id = ? AND shot_id = ?`
 			)
-			.bind(actualUsd, actualSen, doneTs, payload.episodeId, payload.shotId),
+			.bind(shotNextStatus, actualUsd, actualSen, shotFounderQa, doneTs, payload.episodeId, payload.shotId),
 		db
 			.prepare(
 				`UPDATE paid_video_pilot_jobs
-				 SET status = 'READY_FOR_FOUNDER_REVIEW',
+				 SET status = ?,
 				     actual_cost_sen = ?,
 				     output_video_sha256 = ?,
 				     output_file_size_bytes = ?,
 				     output_storage_ref = ?,
 				     technical_qa_json = ?,
-				     agent_decision = 'FOUNDER_VISUAL_QA_REQUIRED',
+				     agent_decision = ?,
 				     updated_at_utc = ?
 				 WHERE job_id = ?`
 			)
-			.bind(actualSen, videoSha256, videoBytes.length, `/api/v1/media/assets/${videoAssetKey}`, JSON.stringify(techQa), doneTs, payload.pilotJobId),
+			.bind(
+				pilotNextStatus,
+				actualSen,
+				videoSha256,
+				videoBytes.length,
+				`/api/v1/media/assets/${videoAssetKey}`,
+				JSON.stringify(techQa),
+				isAutonomous ? 'AUTONOMOUS_POLICY_INTERNAL_QA_PASS' : 'FOUNDER_VISUAL_QA_REQUIRED',
+				doneTs,
+				payload.pilotJobId
+			),
 		db
-			.prepare("UPDATE cloud_production_jobs SET status = 'READY_FOR_REVIEW', output_reference = ?, actual_cost = ?, updated_at = ? WHERE job_id = ?")
-			.bind(`/api/v1/media/assets/${videoAssetKey}`, actualSen, doneTs, payload.jobId),
+			.prepare('UPDATE cloud_production_jobs SET status = ?, output_reference = ?, actual_cost = ?, updated_at = ? WHERE job_id = ?')
+			.bind(cloudNextStatus, `/api/v1/media/assets/${videoAssetKey}`, actualSen, doneTs, payload.jobId),
 		db
 			.prepare(
 				`UPDATE provider_prepaid_accounts
@@ -1255,9 +1362,29 @@ export async function processShotPilotQueueMessage(
 			),
 	]);
 
+	// Event-driven continuation: if autonomous mode and all shots in episode passed QA, auto-dispatch EPISODE_ASSEMBLE
+	if (isAutonomous) {
+		const epShots = await db
+			.prepare('SELECT status, video_asset_key, video_sha256, technical_qa_status FROM episode_shot_pipeline WHERE episode_id = ?')
+			.bind(payload.episodeId)
+			.all<Record<string, unknown>>();
+		const allRows = epShots.results || [];
+		const allReady =
+			allRows.length > 0 &&
+			allRows.every((r) => Boolean(r.video_asset_key) && Boolean(r.video_sha256) && String(r.technical_qa_status) === 'PASS');
+		if (allReady) {
+			await requestEpisodeAssembly(db, {
+				episodeId: payload.episodeId,
+				requestedByActorId: 'AG-PROD-001',
+				queue: env.VELORYN_JOBS,
+				killSwitchActive: env.KILL_SWITCH_ACTIVE,
+			}).catch(() => null);
+		}
+	}
+
 	return {
 		success: true,
-		status: 'FOUNDER_VISUAL_QA_REQUIRED',
+		status: shotNextStatus,
 		providerRequestId,
 		videoAssetKey,
 		videoSha256,

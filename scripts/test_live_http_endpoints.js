@@ -9659,6 +9659,238 @@ async function runTestSuite() {
     }
   });
 
+  await assertCase('T-FINAL-R3-01: Full Autonomous Loop Trace (CRON -> AI Workforce -> 4 Queued Shots -> Mock Fal -> Internal QA -> Auto Assembly -> Final QA -> Founder Episode Review -> Next Cycle)', async () => {
+    await d1Adapter.prepare("UPDATE mayurix_content_backlog SET status = 'DISTRIBUTION_READY'").run();
+    await upsertOperatingPolicy(d1Adapter, {
+      businessUnitId: 'MAYURIX',
+      autonomousEnabled: true,
+      maxSpendPerEpisodeSen: 500,
+      maxSpendPerDaySen: 2000,
+      maxSpendPerWeekSen: 4500,
+      maxSpendPerMonthSen: 10000,
+      maxConcurrentEpisodes: 1,
+      preferredProvider: 'fal',
+      preferredModel: 'minimax/h3-max-turbo/image-to-video',
+      maxAutomaticRetries: 2,
+      targetEpisodeDurationSec: 24,
+      targetPublishingFrequency: '2_per_week',
+      minQaThreshold: 0.85,
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+
+    const mockAi = {
+      run: async (_model, input) => {
+        const txt = JSON.stringify(input || {});
+        if (txt.includes('objective_summary') || txt.includes('AG-COO-001')) {
+          return {
+            response: JSON.stringify({
+              objective_summary: 'Autonomous E2E Mayurix episode generation',
+              tasks: [
+                { sequence: 1, task_type: 'research_trend_discovery', assigned_agent_id: 'AG-STRAT-001', dependencies: [], expected_output: 'Trend direction', qa_required: false },
+                { sequence: 2, task_type: 'creative_concept_and_script', assigned_agent_id: 'AG-CREAT-001', dependencies: [1], expected_output: 'Episode concept & script', qa_required: true },
+                { sequence: 3, task_type: 'qa_continuity_review', assigned_agent_id: 'AG-QA-001', dependencies: [2], expected_output: 'QA pass', qa_required: false },
+              ],
+            }),
+          };
+        }
+        if (txt.includes('AG-QA-001') || txt.includes('decision')) {
+          return { response: JSON.stringify({ decision: 'PASS', findings: ['Verified'], requested_changes: [], escalation_required: false }) };
+        }
+        return { response: JSON.stringify({ episodeTitle: 'Autonomous Horizon', genre: 'Sci-Fi', summary: 'AI-created E2E autonomous episode.', deliverable: 'Script & shot plan' }) };
+      },
+    };
+
+    const queueMessages = [];
+    const queueBinding = { send: async (m) => { queueMessages.push(m); } };
+
+    // 1. Start ONLY with CRON autonomous loop tick
+    const tick = await runMayurixAutonomousLoopTick(d1Adapter, {
+      triggerSource: 'CRON',
+      ai: mockAi,
+      queue: queueBinding,
+      falKey: 'mock-fal-key',
+    });
+    if (tick.status !== 'ACTIVE_ADVANCED' || !tick.advancedEpisodeId || (tick.dispatchedShotJobs || []).length !== 4) {
+      throw new Error(`Expected 4 dispatched shot jobs from CRON loop: ${JSON.stringify(tick)}`);
+    }
+    const epId = tick.advancedEpisodeId;
+
+    // 2. Process the 4 queued shot_pilot_generation messages with mocked fal (zero per-shot Founder approval)
+    let mockPostCount = 0;
+    const mockMp4 = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    const mockFalFetch = async (url, init) => {
+      if (String(url).includes('queue.fal.run') && init?.method === 'POST') {
+        mockPostCount++;
+        return new Response(JSON.stringify({
+          request_id: `REQ-E2E-${mockPostCount}`,
+          status_url: `https://queue.fal.run/e2e/status/${mockPostCount}`,
+          response_url: `https://queue.fal.run/e2e/result/${mockPostCount}`,
+        }), { status: 200 });
+      }
+      if (String(url).includes('/e2e/status/')) {
+        return new Response(JSON.stringify({ status: 'COMPLETED' }), { status: 200 });
+      }
+      if (String(url).includes('/e2e/result/')) {
+        return new Response(JSON.stringify({ video: { url: 'https://cdn.fal.mock/e2e_shot.mp4' } }), { status: 200 });
+      }
+      if (String(url).includes('cdn.fal.mock/e2e_shot.mp4')) {
+        return new Response(mockMp4, { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const shotMsgs = queueMessages.filter((m) => m.kind === 'shot_pilot_generation');
+    for (const msg of shotMsgs) {
+      const sRes = await processShotPilotQueueMessage(
+        d1Adapter,
+        { FAL_KEY: 'mock-fal-key', VELORYN_JOBS: queueBinding, KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+        msg,
+        { fetchImpl: mockFalFetch, pollIntervalMs: 0, maxPolls: 1 }
+      );
+      if (!sRes.success || sRes.status !== 'FOUNDER_APPROVED') {
+        throw new Error(`Expected autonomous shot internal QA auto-approval: ${JSON.stringify(sRes)}`);
+      }
+    }
+
+    // 3. Verify EPISODE_ASSEMBLE was automatically dispatched onto the queue on the 4th shot completion
+    const assembleMsg = queueMessages.find((m) => m.kind === 'cloud_production_job' && m.jobType === 'EPISODE_ASSEMBLE' && m.episodeId === epId);
+    if (!assembleMsg || (assembleMsg.shotAssetKeys || []).length !== 4) {
+      throw new Error(`Expected automatic EPISODE_ASSEMBLE dispatch after 4 shots: ${JSON.stringify(queueMessages)}`);
+    }
+
+    // 4. Complete assembly (simulating runner upload + callback) -> Final QA -> EPISODE_READY_FOR_FOUNDER_REVIEW
+    const finalKey = `${epId}_FINAL.mp4`;
+    const finalSha = 'b'.repeat(64);
+    await upsertCanonicalMediaAsset(d1Adapter, {
+      assetKey: finalKey,
+      episodeId: epId,
+      shotId: 'FINAL',
+      mimeType: 'video/mp4',
+      sha256: finalSha,
+      bytes: mockMp4,
+    });
+    const asmDone = await completeEpisodeAssemblyInD1(d1Adapter, {
+      episodeId: epId,
+      finalAssetKey: finalKey,
+      finalSha256: finalSha,
+      durationSec: 24.0,
+      byteLength: mockMp4.length,
+      audioPresent: true,
+      resolution: '1080x1920',
+      ffprobeVerified: true,
+    });
+    if (!asmDone.success || asmDone.qa?.status !== 'PASS') {
+      throw new Error(`Expected Final QA PASS for ${epId}: ${JSON.stringify(asmDone)}`);
+    }
+
+    // 5. Episode appears in Founder Approval Center as EPISODE_FINAL_REVIEW; Founder approves -> distribution package + next cycle
+    const snapBefore = await getFounderOperatingConsoleSnapshot(d1Adapter, { FAL_KEY: 'mock-fal-key' });
+    const epApproval = (snapBefore.approvalInbox || []).find((i) => i.approvalType === 'EPISODE_FINAL_REVIEW' && i.episodeId === epId);
+    if (!epApproval) {
+      throw new Error(`Expected ${epId} in Founder Approval Center: ${JSON.stringify(snapBefore.approvalInbox)}`);
+    }
+    const founderApprove = await submitEpisodeFounderDecision(d1Adapter, {
+      episodeId: epId,
+      decision: 'APPROVE_EPISODE',
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (!founderApprove.success || founderApprove.decision !== 'APPROVED' || !founderApprove.distributionPackageId) {
+      throw new Error(`Expected Founder episode approval + distribution package: ${JSON.stringify(founderApprove)}`);
+    }
+  });
+
+  await assertCase('T-FINAL-R3-02: Negative Path — Provider failure triggers incident, bounded retry, no duplicate spend, and escalation at retry ceiling', async () => {
+    const epId = 'MAYURIX-EP-FAIL-R3';
+    await upsertOperatingPolicy(d1Adapter, {
+      businessUnitId: 'MAYURIX',
+      autonomousEnabled: true,
+      maxSpendPerEpisodeSen: 500,
+      maxSpendPerDaySen: 2000,
+      maxSpendPerWeekSen: 4500,
+      maxSpendPerMonthSen: 10000,
+      maxConcurrentEpisodes: 1,
+      preferredProvider: 'fal',
+      preferredModel: 'minimax/h3-max-turbo/image-to-video',
+      maxAutomaticRetries: 1,
+      targetEpisodeDurationSec: 24,
+      targetPublishingFrequency: '2_per_week',
+      minQaThreshold: 0.85,
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+
+    await upsertCanonicalMediaAsset(d1Adapter, {
+      assetKey: 'MAYURIX-EP001_SH-01.jpg',
+      episodeId: epId,
+      shotId: 'SH-01',
+      mimeType: 'image/jpeg',
+      sha256: '1bcd965d9c941b64d9fccf80608c7d8b0492b39ed4ecb57e4b0cf0b7faef169b',
+      bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0]),
+    });
+
+    await importMayurixEp001CanonicalState(d1Adapter, {
+      episodeId: epId,
+      title: 'Failure Recovery Test',
+      objectiveId: 'OBJ-FAIL-R3',
+      founderObjective: 'Verify bounded retry and escalation',
+      story: { premise: 'Test' },
+      script: { scenes: 1 },
+      canonSummary: { character: 'Emma' },
+      shots: [
+        {
+          shotId: 'SH-01',
+          status: 'WAITING_FOR_FOUNDER_RELEASE',
+          narrativePurpose: 'Beat 1',
+          keyframeAssetKey: 'MAYURIX-EP001_SH-01.jpg',
+          keyframeSha256: '1bcd965d9c941b64d9fccf80608c7d8b0492b39ed4ecb57e4b0cf0b7faef169b',
+          resolution: '768P',
+          durationSec: 6,
+          estimatedCostUsd: 0.24,
+          estimatedCostSen: 108,
+          actualCostUsd: 0,
+          actualCostSen: 0,
+          technicalQaStatus: 'PENDING',
+          founderQaStatus: 'PENDING',
+        },
+      ],
+    });
+
+    const retryQ = [];
+    const qBind = { send: async (m) => { retryQ.push(m); } };
+    await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: epId,
+      shotId: 'SH-01',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: 'k', VELORYN_JOBS: qBind },
+    });
+    const firstMsg = { ...retryQ[0], autonomousMode: true };
+
+    const r1 = await processShotPilotQueueMessage(
+      d1Adapter,
+      { FAL_KEY: 'k', VELORYN_JOBS: qBind, KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      firstMsg,
+      { fetchImpl: async () => { throw new Error('Authorization: Key secret_abc network timeout'); }, pollIntervalMs: 0, maxPolls: 1 }
+    );
+    if (r1.status !== 'RETRY_QUEUED' || retryQ.length !== 2) {
+      throw new Error(`Expected RETRY_QUEUED on attempt 1 within maxAutomaticRetries=1: ${JSON.stringify({ r1, retryQ })}`);
+    }
+
+    const r2 = await processShotPilotQueueMessage(
+      d1Adapter,
+      { FAL_KEY: 'k', VELORYN_JOBS: qBind, KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      retryQ[1],
+      { fetchImpl: async () => { throw new Error('Authorization: Key secret_abc network timeout'); }, pollIntervalMs: 0, maxPolls: 1 }
+    );
+    if (r2.status !== 'FAILED' || retryQ.length !== 2) {
+      throw new Error(`Expected FAILED and no further retry at ceiling: ${JSON.stringify({ r2, retryQ })}`);
+    }
+    const diag = await getDiagnosticsSnapshot(d1Adapter, { FAL_KEY: 'k', VELORYN_JOBS: qBind, AI: {}, KILL_SWITCH_ACTIVE: false }, { episodeId: epId });
+    const diagStr = JSON.stringify(diag);
+    if (!diag.incidents.some((i) => i.status === 'ESCALATED') || diagStr.includes('secret_abc')) {
+      throw new Error(`Expected sanitized ESCALATED incident in System Health: ${diagStr}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);
