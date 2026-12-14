@@ -3,6 +3,9 @@ main = "apps/api/src/index.ts"
 compatibility_date = "2024-04-03"
 compatibility_flags = ["nodejs_compat"]
 
+[observability]
+enabled = true
+
 [vars]
 STAGE = "G3"
 ENVIRONMENT = "staging"

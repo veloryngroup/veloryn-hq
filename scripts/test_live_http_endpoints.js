@@ -9246,6 +9246,136 @@ async function runTestSuite() {
     }
   });
 
+  await assertCase('T-MVP4-CONSOLE-04: Submit exception fail-closed, empty status_url guard, and sequential shot gating', async () => {
+    const epId = 'MAYURIX-EP001-SEQ';
+    await upsertCanonicalMediaAsset(d1Adapter, {
+      assetKey: 'MAYURIX-EP001_SH-02.jpg',
+      episodeId: epId,
+      shotId: 'SH-02',
+      assetType: 'KEYFRAME',
+      mimeType: 'image/jpeg',
+      sha256: 'c95a7016913890725cd7edbfe1f9390b26884b9ff6fa484a7abd257f2a735541',
+      bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0]),
+    });
+    await importMayurixEp001CanonicalState(d1Adapter, {
+      episodeId: epId,
+      title: 'Sequential Gate Episode',
+      objectiveId: 'OBJ-SEQ-01',
+      founderObjective: 'Verify fail-closed submit and sequential shot gate',
+      story: { premise: 'Test premise' },
+      script: { scenes: 3 },
+      canonSummary: { character: 'Emma' },
+      shots: [
+        {
+          shotId: 'SH-01',
+          status: 'FOUNDER_APPROVED',
+          narrativePurpose: 'Opening',
+          keyframeAssetKey: 'MAYURIX-EP001_SH-01.jpg',
+          keyframeSha256: '1bcd965d9c941b64d9fccf80608c7d8b0492b39ed4ecb57e4b0cf0b7faef169b',
+          videoAssetKey: 'MAYURIX-EP001_SH-01.mp4',
+          videoSha256: '8304602e1175817e528aca7a195f0ba0152de00816295248a08a0c1e1d53097e',
+          providerRequestId: 'REQ-SEQ-01',
+          resolution: '768x1344',
+          durationSec: 6.58,
+          estimatedCostUsd: 0.24,
+          estimatedCostSen: 108,
+          actualCostUsd: 0.24,
+          actualCostSen: 108,
+          technicalQaStatus: 'PASS',
+          founderQaStatus: 'APPROVED',
+        },
+        {
+          shotId: 'SH-02',
+          status: 'WAITING_FOR_FOUNDER_RELEASE',
+          narrativePurpose: 'Discovery / Character Beat',
+          keyframeAssetKey: 'MAYURIX-EP001_SH-02.jpg',
+          keyframeSha256: 'c95a7016913890725cd7edbfe1f9390b26884b9ff6fa484a7abd257f2a735541',
+          resolution: '768P',
+          durationSec: 6,
+          estimatedCostUsd: 0.24,
+          estimatedCostSen: 108,
+          actualCostUsd: 0,
+          actualCostSen: 0,
+          technicalQaStatus: 'PENDING',
+          founderQaStatus: 'PENDING',
+        },
+        {
+          shotId: 'SH-03',
+          status: 'WAITING_FOR_FOUNDER_RELEASE',
+          narrativePurpose: 'Climax',
+          keyframeAssetKey: 'MAYURIX-EP001_SH-03.jpg',
+          keyframeSha256: '82b200cc5f253d312bf15e45ad9843152f714e0b2c7154e821028f79150890b4',
+          resolution: '768P',
+          durationSec: 6,
+          estimatedCostUsd: 0.24,
+          estimatedCostSen: 108,
+          actualCostUsd: 0,
+          actualCostSen: 0,
+          technicalQaStatus: 'PENDING',
+          founderQaStatus: 'PENDING',
+        },
+      ],
+    });
+
+    // 1. Authorize SH-02 -> QUEUED; verify SH-03 is NOT offered in approvalInbox while SH-02 is QUEUED
+    const q = [];
+    const authRes = await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: epId,
+      shotId: 'SH-02',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: 'k', VELORYN_JOBS: { send: async (m) => { q.push(m); } } },
+    });
+    if (!authRes.success || q.length !== 1) throw new Error(`Expected SH-02 queued: ${JSON.stringify(authRes)}`);
+
+    const snapQueued = await getFounderOperatingConsoleSnapshot(d1Adapter, { FAL_KEY: 'k' });
+    const sh03OfferedWhileQueued = (snapQueued.approvalInbox || []).find((i) => i.episodeId === epId && i.shotId === 'SH-03');
+    if (sh03OfferedWhileQueued) {
+      throw new Error(`SH-03 must NOT be offered while SH-02 is QUEUED: ${JSON.stringify(sh03OfferedWhileQueued)}`);
+    }
+
+    // 2. Simulate network exception inside submitQueueRequest -> must fail closed cleanly (no uncaught throw)
+    let submitCalls = 0;
+    const throwingFetch = async () => {
+      submitCalls++;
+      throw new Error('simulated network reset');
+    };
+    const failRes = await processShotPilotQueueMessage(
+      d1Adapter,
+      { FAL_KEY: 'k', VELORYN_JOBS: null, KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      q[0],
+      { fetchImpl: throwingFetch, pollIntervalMs: 0, maxPolls: 1 }
+    );
+    const shotFailed = await d1Adapter.prepare('SELECT status, error_code FROM episode_shot_pipeline WHERE episode_id = ? AND shot_id = ?').bind(epId, 'SH-02').first();
+    const pvjFailed = await d1Adapter.prepare('SELECT status, error_code FROM paid_video_pilot_jobs WHERE job_id = ?').bind(authRes.pilotJobId).first();
+    const cpjFailed = await d1Adapter.prepare('SELECT status, error_code FROM cloud_production_jobs WHERE job_id = ?').bind(authRes.productionJobId).first();
+    if (failRes.success || failRes.error !== 'FAL_SUBMIT_EXCEPTION' || shotFailed?.status !== 'FAILED' || pvjFailed?.status !== 'FAILED' || cpjFailed?.status !== 'FAILED') {
+      throw new Error(`Expected all 3 tables FAILED with FAL_SUBMIT_EXCEPTION: ${JSON.stringify({ failRes, shotFailed, pvjFailed, cpjFailed })}`);
+    }
+
+    // 3. Simulate legacy SUBMITTED row with NULL provider_status_url -> pollPaidVideoPilotInfrastructure must fail closed without calling fetch('')
+    await d1Adapter.prepare("UPDATE paid_video_pilot_jobs SET status = 'SUBMITTED', provider_status_url = NULL WHERE job_id = ?").bind(authRes.pilotJobId).run();
+    let pollFetchCalled = false;
+    const guardRes = await processShotPilotQueueMessage(
+      d1Adapter,
+      { FAL_KEY: 'k', VELORYN_JOBS: null, KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      q[0],
+      { fetchImpl: async () => { pollFetchCalled = true; return new Response('{}'); }, pollIntervalMs: 0, maxPolls: 1 }
+    );
+    const pvjGuard = await d1Adapter.prepare('SELECT status, error_code FROM paid_video_pilot_jobs WHERE job_id = ?').bind(authRes.pilotJobId).first();
+    if (pollFetchCalled || guardRes.success || pvjGuard?.status !== 'FAILED' || pvjGuard?.error_code !== 'SUBMIT_INCOMPLETE_NO_PROVIDER_REQUEST_ID' || submitCalls !== 1) {
+      throw new Error(`Expected empty status_url guard to fail closed without fetch or re-POST: ${JSON.stringify({ pollFetchCalled, guardRes, pvjGuard, submitCalls })}`);
+    }
+
+    // 4. Only after SH-02 reaches FOUNDER_APPROVED does SH-03 appear in approvalInbox
+    await d1Adapter.prepare("UPDATE episode_shot_pipeline SET status = 'FOUNDER_APPROVED' WHERE episode_id = ? AND shot_id = ?").bind(epId, 'SH-02').run();
+    const snapApproved = await getFounderOperatingConsoleSnapshot(d1Adapter, { FAL_KEY: 'k' });
+    const sh03OfferedAfterApproval = (snapApproved.approvalInbox || []).find((i) => i.episodeId === epId && i.shotId === 'SH-03');
+    if (!sh03OfferedAfterApproval || sh03OfferedAfterApproval.approvalType !== 'SHOT_PRODUCTION_AUTHORIZATION') {
+      throw new Error(`Expected SH-03 offered after SH-02 FOUNDER_APPROVED: ${JSON.stringify(snapApproved.approvalInbox)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);

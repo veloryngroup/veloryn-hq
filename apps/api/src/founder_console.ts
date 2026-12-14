@@ -375,7 +375,11 @@ export async function getFounderOperatingConsoleSnapshot(
 	const epShots = activeEpisode
 		? shots.filter((s) => String(s.episode_id) === String(activeEpisode.episode_id))
 		: [];
-	const nextWaitingShot = epShots.find((s) => String(s.status) === 'WAITING_FOR_FOUNDER_RELEASE') || null;
+	const firstNonApprovedShot = epShots.find((s) => String(s.status) !== 'FOUNDER_APPROVED') || null;
+	const nextWaitingShot =
+		firstNonApprovedShot && String(firstNonApprovedShot.status) === 'WAITING_FOR_FOUNDER_RELEASE'
+			? firstNonApprovedShot
+			: null;
 	const falAccount = prepaidAccounts.find((p) => String(p.provider_gateway) === 'fal') || null;
 
 	const committedMyrSen = prepaidAccounts.reduce((acc, p) => acc + Number(p.committed_myr_sen || 0), 0);
@@ -430,7 +434,11 @@ export async function getFounderOperatingConsoleSnapshot(
 				(nextWaitingShot ? 1 : 0) +
 				escalations.filter((e) => String(e.status) === 'FOUNDER_DECISION_REQUIRED').length,
 			blockers: [
-				...(nextWaitingShot ? [`${String(nextWaitingShot.shot_id)} waiting for Founder spend & release`] : []),
+				...(nextWaitingShot
+					? [`${String(nextWaitingShot.shot_id)} waiting for Founder spend & release`]
+					: firstNonApprovedShot
+						? [`${String(firstNonApprovedShot.shot_id)} is ${String(firstNonApprovedShot.status)} (must reach FOUNDER_APPROVED before next shot)`]
+						: []),
 				'SKANDORA_REAL_PRODUCT_INPUT_REQUIRED (awaiting Founder Shopee/Lazada product URL & affiliate link)',
 				'VOICE_CAPABILITY_REVIEW_REQUIRED',
 			],
@@ -1025,9 +1033,14 @@ export async function processShotPilotQueueMessage(
 	if (pollStatus !== 'PROVIDER_COMPLETED') {
 		const errCode = pollStatus === 'FAILED' ? 'FAL_PROVIDER_FAILED' : 'FAL_POLL_PENDING';
 		if (pollStatus === 'FAILED') {
+			const failTs = new Date().toISOString();
 			await db
 				.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', error_code = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
-				.bind(errCode, new Date().toISOString(), payload.episodeId, payload.shotId)
+				.bind(errCode, failTs, payload.episodeId, payload.shotId)
+				.run();
+			await db
+				.prepare("UPDATE cloud_production_jobs SET status = 'FAILED', error_code = ?, updated_at = ? WHERE job_id = ?")
+				.bind(errCode, failTs, payload.jobId)
 				.run();
 		}
 		return { success: false, status: pollStatus, error: errCode };

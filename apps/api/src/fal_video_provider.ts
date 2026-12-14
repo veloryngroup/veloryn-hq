@@ -215,34 +215,42 @@ export class FalImageToVideoProvider implements ImageToVideoProvider {
 			};
 		}
 		const endpoint = `https://queue.fal.run/${this.modelId}`;
-		const res = await this.fetchImpl(endpoint, {
-			method: 'POST',
-			headers: {
-				Authorization: `Key ${this.falKey}`,
-				'Content-Type': 'application/json',
-			},
-			body: JSON.stringify({
-				prompt: params.prompt,
-				image_url: params.imageUrlOrDataUri,
-				duration: String(params.durationSec),
-				resolution: (params.resolution || '768p').toUpperCase(),
-				prompt_optimizer: true,
-			}),
-		});
-		if (!res.ok) {
+		try {
+			const res = await this.fetchImpl(endpoint, {
+				method: 'POST',
+				headers: {
+					Authorization: `Key ${this.falKey}`,
+					'Content-Type': 'application/json',
+				},
+				body: JSON.stringify({
+					prompt: params.prompt,
+					image_url: params.imageUrlOrDataUri,
+					duration: String(params.durationSec),
+					resolution: (params.resolution || '768p').toUpperCase(),
+					prompt_optimizer: true,
+				}),
+			});
+			if (!res.ok) {
+				return {
+					success: false,
+					errorCode: `FAL_SUBMIT_HTTP_${res.status}`,
+					errorMessage: `fal queue submission failed with HTTP ${res.status}`,
+				};
+			}
+			const json = (await res.json()) as Record<string, unknown>;
+			return {
+				success: true,
+				requestId: String(json.request_id || ''),
+				statusUrl: String(json.status_url || ''),
+				responseUrl: String(json.response_url || ''),
+			};
+		} catch (err) {
 			return {
 				success: false,
-				errorCode: `FAL_SUBMIT_HTTP_${res.status}`,
-				errorMessage: `fal queue submission failed with HTTP ${res.status}`,
+				errorCode: 'FAL_SUBMIT_EXCEPTION',
+				errorMessage: err instanceof Error ? err.message : String(err),
 			};
 		}
-		const json = (await res.json()) as Record<string, unknown>;
-		return {
-			success: true,
-			requestId: String(json.request_id || ''),
-			statusUrl: String(json.status_url || ''),
-			responseUrl: String(json.response_url || ''),
-		};
 	}
 
 	/**
@@ -254,6 +262,9 @@ export class FalImageToVideoProvider implements ImageToVideoProvider {
 	}> {
 		if (!this.falKey) {
 			return { status: 'FAILED', errorCode: 'MISSING_FAL_KEY_CREDENTIAL' };
+		}
+		if (!statusUrl || !statusUrl.trim()) {
+			return { status: 'FAILED', errorCode: 'MISSING_PROVIDER_STATUS_URL' };
 		}
 		const res = await this.fetchImpl(statusUrl, {
 			method: 'GET',
@@ -622,7 +633,18 @@ export async function pollPaidVideoPilotInfrastructure(
 	if (current !== 'PROVIDER_PROCESSING' && current !== 'SUBMITTED') {
 		return { status: current };
 	}
-	const poll = await provider.pollQueueStatus(String(job.provider_status_url || ''));
+	const statusUrl = String(job.provider_status_url || '').trim();
+	if (!statusUrl) {
+		const now = new Date().toISOString();
+		await db
+			.prepare(
+				"UPDATE paid_video_pilot_jobs SET status = 'FAILED', error_code = 'SUBMIT_INCOMPLETE_NO_PROVIDER_REQUEST_ID', error_message = 'Submission did not persist provider_status_url; manual confirmation required before retry.', updated_at_utc = ? WHERE job_id = ?"
+			)
+			.bind(now, jobId)
+			.run();
+		return { status: 'FAILED', error: 'SUBMIT_INCOMPLETE_NO_PROVIDER_REQUEST_ID' };
+	}
+	const poll = await provider.pollQueueStatus(statusUrl);
 	const now = new Date().toISOString();
 	if (poll.status === 'COMPLETED') {
 		await db.prepare("UPDATE paid_video_pilot_jobs SET status = 'PROVIDER_COMPLETED', updated_at_utc = ? WHERE job_id = ?").bind(now, jobId).run();
