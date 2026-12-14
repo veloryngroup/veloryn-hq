@@ -7,6 +7,7 @@
  */
 
 import http from 'node:http';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9486,12 +9487,17 @@ async function runTestSuite() {
       throw new Error(`Expected EPISODE_ASSEMBLE queue dispatch: ${JSON.stringify({ reqAsm, dispatchedMsgs })}`);
     }
 
-    // 3. Execute real FFmpeg + procedural suspense audio + real ffprobe using existing SH-01.mp4
-    const sh01Path = path.resolve(process.cwd(), '..', 'scratch', 'mvp4_fal_pilot', 'MAYURIX-EP001_SH-01.mp4');
-    if (!fs.existsSync(sh01Path)) {
-      throw new Error(`Expected real SH-01.mp4 at ${sh01Path}`);
-    }
+    // 3. Execute real FFmpeg + procedural suspense audio + real ffprobe using existing SH-01.mp4 (or CI FFmpeg fixture)
     const asmWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'veloryn-r2-asm-'));
+    let sh01Path = path.resolve(process.cwd(), '..', 'scratch', 'mvp4_fal_pilot', 'MAYURIX-EP001_SH-01.mp4');
+    if (!fs.existsSync(sh01Path)) {
+      sh01Path = path.join(asmWorkDir, 'ci_fixture_sh01.mp4');
+      execFileSync(
+        'ffmpeg',
+        ['-y', '-f', 'lavfi', '-i', 'color=c=0x102a43:s=768x1344:d=6:r=24', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', sh01Path],
+        { stdio: 'pipe' }
+      );
+    }
     let assembled;
     try {
       const finalOut = path.join(asmWorkDir, 'MAYURIX-EP001_FINAL.mp4');
