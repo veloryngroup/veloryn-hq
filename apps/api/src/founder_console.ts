@@ -7,7 +7,6 @@
  */
 
 import { type D1Database, prepareAuditEventStatement } from './db.js';
-import { HARD_CAPITAL_CEILING_SEN } from './cinematic_engine.js';
 import {
 	FAL_MINIMAX_DEFAULT_CAPABILITY,
 	FalImageToVideoProvider,
@@ -17,6 +16,15 @@ import {
 	pollPaidVideoPilotInfrastructure,
 } from './fal_video_provider.js';
 import { AGENT_REGISTRY } from './agent_workforce_runtime.js';
+import {
+	getCanonicalEpisodeProjection,
+	getCanonicalFinanceProjection,
+	getDiagnosticsSnapshot,
+	getOperatingPolicy,
+	humanizeStatus,
+	recordSystemIncident,
+	writeDiagnosticLog,
+} from './autonomous_operations.js';
 
 export interface CanonicalEpisodeImportPayload {
 	episodeId: string;
@@ -343,49 +351,62 @@ export async function getFounderOperatingConsoleSnapshot(
 	const [
 		epRows,
 		shotRows,
-		prepaidRows,
 		objRows,
 		taskRows,
 		handoffRows,
 		execRows,
 		escRows,
 		auditRows,
+		backlogRows,
+		finalAssetRows,
+		finance,
+		operatingPolicy,
+		diagnostics,
 	] = await Promise.all([
 		db.prepare('SELECT * FROM episode_production_state ORDER BY updated_at_utc DESC LIMIT 10').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM episode_shot_pipeline ORDER BY episode_id ASC, shot_id ASC').all<Record<string, unknown>>().catch(() => ({ results: [] })),
-		db.prepare('SELECT * FROM provider_prepaid_accounts ORDER BY updated_at_utc DESC').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM company_objectives ORDER BY created_at_utc DESC LIMIT 20').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM agent_tasks ORDER BY created_at_utc DESC LIMIT 40').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM agent_handoffs ORDER BY created_at_utc DESC LIMIT 30').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM agent_execution_records ORDER BY timestamp_utc DESC LIMIT 40').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM founder_escalations ORDER BY created_at_utc DESC LIMIT 20').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT event_type, actor_id, business_unit_id, outcome, timestamp_utc FROM audit_events ORDER BY id DESC LIMIT 15').all<Record<string, unknown>>().catch(() => ({ results: [] })),
+		db.prepare('SELECT * FROM mayurix_content_backlog ORDER BY priority ASC, created_at_utc ASC').all<Record<string, unknown>>().catch(() => ({ results: [] })),
+		db.prepare('SELECT * FROM episode_final_assets ORDER BY updated_at_utc DESC').all<Record<string, unknown>>().catch(() => ({ results: [] })),
+		getCanonicalFinanceProjection(db),
+		getOperatingPolicy(db, 'MAYURIX'),
+		getDiagnosticsSnapshot(db, { FAL_KEY: env.FAL_KEY, KILL_SWITCH_ACTIVE: env.KILL_SWITCH_ACTIVE }),
 	]);
 
 	const episodes = epRows.results || [];
 	const shots = shotRows.results || [];
-	const prepaidAccounts = prepaidRows.results || [];
+	const prepaidAccounts = finance.prepaidAccounts;
 	const objectives = objRows.results || [];
 	const tasks = taskRows.results || [];
 	const handoffs = handoffRows.results || [];
 	const executions = execRows.results || [];
 	const escalations = escRows.results || [];
+	const backlog = backlogRows.results || [];
+	const finalAssets = finalAssetRows.results || [];
 
 	const activeEpisode = episodes[0] || null;
 	const epShots = activeEpisode
 		? shots.filter((s) => String(s.episode_id) === String(activeEpisode.episode_id))
 		: [];
+	const epProjection = activeEpisode
+		? await getCanonicalEpisodeProjection(db, String(activeEpisode.episode_id))
+		: null;
+	const activeFinalAsset = activeEpisode
+		? finalAssets.find((f) => String(f.episode_id) === String(activeEpisode.episode_id)) || null
+		: null;
 	const firstNonApprovedShot = epShots.find((s) => String(s.status) !== 'FOUNDER_APPROVED') || null;
 	const nextWaitingShot =
-		firstNonApprovedShot && String(firstNonApprovedShot.status) === 'WAITING_FOR_FOUNDER_RELEASE'
+		!operatingPolicy.autonomousEnabled &&
+		firstNonApprovedShot &&
+		String(firstNonApprovedShot.status) === 'WAITING_FOR_FOUNDER_RELEASE'
 			? firstNonApprovedShot
 			: null;
 	const falAccount = prepaidAccounts.find((p) => String(p.provider_gateway) === 'fal') || null;
-
-	const committedMyrSen = prepaidAccounts.reduce((acc, p) => acc + Number(p.committed_myr_sen || 0), 0);
-	const consumedMyrSen = prepaidAccounts.reduce((acc, p) => acc + Number(p.consumed_myr_sen || 0), 0);
-	const remainingProviderMyrSen = prepaidAccounts.reduce((acc, p) => acc + Number(p.remaining_myr_sen || 0), 0);
-	const unallocatedCapitalSen = Math.max(0, HARD_CAPITAL_CEILING_SEN - committedMyrSen);
 
 	// Agent workforce live activity summary
 	const workforceActivity = Object.values(AGENT_REGISTRY).map((ag) => {
@@ -409,65 +430,89 @@ export async function getFounderOperatingConsoleSnapshot(
 	const remainingUsd = falAccount ? Number(falAccount.remaining_usd || 0) : 0;
 	const estCost6sUsd = FAL_MINIMAX_DEFAULT_CAPABILITY.pricingUsdByDuration[6] || 0.24;
 	const estimatedRemainingClips = estCost6sUsd > 0 ? Math.floor(remainingUsd / estCost6sUsd) : 0;
-
-	const activeReservationsRow = await db
-		.prepare(
-			"SELECT COALESCE(SUM(reserved_budget_sen), 0) AS total FROM paid_video_pilot_jobs WHERE status IN ('FOUNDER_SPEND_APPROVED','SUBMITTED','PROVIDER_PROCESSING','ASSET_RETRIEVED','TECHNICAL_QA')"
-		)
-		.first<{ total?: number }>()
-		.catch(() => null);
-	const activeReservationsSen = Number(activeReservationsRow?.total || 0);
 	const visualReviewShots = epShots.filter((s) => String(s.status) === 'FOUNDER_VISUAL_QA_REQUIRED');
+	const readyEpisodes = finalAssets.filter((f) => String(f.founder_decision) === 'EPISODE_READY_FOR_FOUNDER_REVIEW');
 
 	return {
 		roadmapStage: 'MVP-4 CONTROLLED ACCEPTANCE',
+		productStage: 'VELORYN AUTONOMOUS OPERATING SYSTEM',
 		mvpOperational: false,
 		publishingEnabled: env.PUBLISHING_ENABLED === 'true',
 		killSwitchActive: Boolean(env.KILL_SWITCH_ACTIVE),
 		g6Status: 'FROZEN',
+		operatingPolicy,
+		backlog,
+		finalAssets,
+		diagnosticsSummary: {
+			overallHealth: diagnostics.overallHealth,
+			openIncidentCount: diagnostics.openIncidentCount,
+		},
 		companyPulse: {
-			whatVelorynIsDoing: activeEpisode
-				? `Producing ${String(activeEpisode.episode_id)} ("${String(activeEpisode.title)}") — SH-01 approved; SH-02 awaiting Founder release.`
-				: 'Idle — submit a Founder Objective to dispatch Veloryn AI Workforce.',
+			companyStatus: env.KILL_SWITCH_ACTIVE
+				? 'Paused'
+				: diagnostics.openIncidentCount > 0 || readyEpisodes.length > 0
+					? 'Attention Required'
+					: 'Healthy',
+			whatVelorynIsDoing: activeEpisode && epProjection
+				? `${String(activeEpisode.episode_id)} ("${String(activeEpisode.title)}") — ${epProjection.humanStage}`
+				: 'Idle — submit a Founder Objective or enable Mayurix Autonomous Production.',
 			requiresAttentionCount:
+				readyEpisodes.length +
 				visualReviewShots.length +
 				(nextWaitingShot ? 1 : 0) +
 				escalations.filter((e) => String(e.status) === 'FOUNDER_DECISION_REQUIRED').length,
 			blockers: [
 				...(nextWaitingShot
-					? [`${String(nextWaitingShot.shot_id)} waiting for Founder spend & release`]
+					? [`${String(nextWaitingShot.shot_id)}: ${humanizeStatus(String(nextWaitingShot.status))}`]
 					: firstNonApprovedShot
-						? [`${String(firstNonApprovedShot.shot_id)} is ${String(firstNonApprovedShot.status)} (must reach FOUNDER_APPROVED before next shot)`]
+						? [`${String(firstNonApprovedShot.shot_id)}: ${humanizeStatus(String(firstNonApprovedShot.status))}`]
 						: []),
-				'SKANDORA_REAL_PRODUCT_INPUT_REQUIRED (awaiting Founder Shopee/Lazada product URL & affiliate link)',
-				'VOICE_CAPABILITY_REVIEW_REQUIRED',
+				...(activeEpisode && epProjection?.allShotsApproved && !activeFinalAsset
+					? ['All scenes approved — ready for audio, editing, and Final QA']
+					: []),
+				'Skandora needs a product to get started',
 			],
-			nextAction: nextWaitingShot
-				? `Review and authorize ${String(nextWaitingShot.shot_id)} ($${Number(nextWaitingShot.estimated_cost_usd).toFixed(2)} / RM${(Number(nextWaitingShot.estimated_cost_sen) / 100).toFixed(2)}) or press Continue Production.`
-				: 'Submit objective or review completed media.',
+			nextAction:
+				readyEpisodes.length > 0
+					? `Review completed episode ${String(readyEpisodes[0]!.episode_id)} in Approvals.`
+					: epProjection
+						? epProjection.nextActionSummary
+						: 'Enable Mayurix Autonomous Production in Settings or review Approvals.',
 		},
 		businessUnits: {
 			mayurix: {
 				activeEpisodeId: activeEpisode ? String(activeEpisode.episode_id) : null,
 				title: activeEpisode ? String(activeEpisode.title) : null,
 				objective: activeEpisode ? String(activeEpisode.founder_objective) : null,
-				currentStage: activeEpisode ? String(activeEpisode.current_stage) : 'IDLE',
-				progressPct: activeEpisode ? Number(activeEpisode.progress_pct || 0) : 0,
+				currentStage: epProjection ? epProjection.canonicalStage : activeEpisode ? String(activeEpisode.current_stage) : 'IDLE',
+				humanStage: epProjection ? epProjection.humanStage : 'Idle',
+				progressPct: activeEpisode
+					? epProjection?.founderDecision === 'APPROVED'
+						? 100
+						: epProjection?.hasFinalAsset
+							? 92
+							: epProjection?.allShotsApproved
+								? 80
+								: Number(activeEpisode.progress_pct || 0)
+					: 0,
 				responsibleAgent: activeEpisode ? String(activeEpisode.responsible_agent_id) : 'AG-COO-001',
 				lastCompletedActivity: activeEpisode ? String(activeEpisode.last_completed_activity) : null,
-				nextActivity: activeEpisode ? String(activeEpisode.next_activity) : null,
+				nextActivity: epProjection ? epProjection.nextActionSummary : activeEpisode ? String(activeEpisode.next_activity) : null,
 				blockers: activeEpisode ? JSON.parse(String(activeEpisode.blockers_json || '[]')) : [],
 				provider: activeEpisode ? String(activeEpisode.provider_gateway) : 'fal',
 				model: activeEpisode ? String(activeEpisode.model_id) : FAL_MINIMAX_DEFAULT_CAPABILITY.modelId,
 				productionCostUsd: falAccount ? Number(falAccount.consumed_usd || 0) : 0,
-				productionCostMyrSen: consumedMyrSen,
+				productionCostMyrSen: finance.actualConsumedMyrSen,
 				distributionReadiness: activeEpisode ? String(activeEpisode.distribution_readiness) : 'NOT_STARTED',
-				latestMediaUrl: epShots.find((s) => s.video_asset_key)?.video_asset_key
-					? `/api/v1/media/assets/${String(epShots.find((s) => s.video_asset_key)?.video_asset_key)}`
-					: null,
+				latestMediaUrl: activeFinalAsset
+					? `/api/v1/media/assets/${String(activeFinalAsset.final_asset_key)}`
+					: epShots.find((s) => s.video_asset_key)?.video_asset_key
+						? `/api/v1/media/assets/${String(epShots.find((s) => s.video_asset_key)?.video_asset_key)}`
+						: null,
 			},
 			skandora: {
 				status: 'SKANDORA_REAL_PRODUCT_INPUT_REQUIRED',
+				humanStatus: humanizeStatus('SKANDORA_REAL_PRODUCT_INPUT_REQUIRED'),
 				founderInputRequired:
 					'Provide one real Shopee Malaysia or Lazada Malaysia product URL, visible price/seller snapshot, and your generated affiliate link/SubID. Veloryn will not fabricate product data.',
 			},
@@ -476,16 +521,34 @@ export async function getFounderOperatingConsoleSnapshot(
 			? {
 					episodeId: String(activeEpisode.episode_id),
 					title: String(activeEpisode.title),
+					canonicalStage: epProjection?.canonicalStage || String(activeEpisode.current_stage),
+					humanStage: epProjection?.humanStage || humanizeStatus(String(activeEpisode.current_stage)),
+					finalAsset: activeFinalAsset,
 					workflowStages: JSON.parse(String(activeEpisode.workflow_stages_json || '[]')),
 					story: activeEpisode.story_json ? JSON.parse(String(activeEpisode.story_json)) : null,
 					script: activeEpisode.script_json ? JSON.parse(String(activeEpisode.script_json)) : null,
 					canonSummary: activeEpisode.canon_summary_json ? JSON.parse(String(activeEpisode.canon_summary_json)) : null,
 					voiceState: String(activeEpisode.voice_state),
 					assemblyState: String(activeEpisode.assembly_state),
-					shots: epShots,
+					shots: epShots.map((s) => ({ ...s, humanStatus: humanizeStatus(String(s.status)) })),
 			  }
 			: null,
 		approvalInbox: [
+			...readyEpisodes.map((ep) => ({
+				approvalType: 'EPISODE_FINAL_REVIEW',
+				episodeId: String(ep.episode_id),
+				shotId: 'FINAL',
+				agentRecommendation: 'Episode assembly and Final Quality Review passed. Ready for Founder episode decision.',
+				provider: 'fal / MiniMax H3 Max Turbo + FFmpeg',
+				videoAssetKey: String(ep.final_asset_key),
+				videoSha256: String(ep.final_sha256),
+				durationSec: Number(ep.duration_sec),
+				technicalQaStatus: String(ep.technical_qa_status),
+				finalQaScore: Number(ep.final_qa_score),
+				estimatedCostUsd: Number(ep.total_cost_usd),
+				estimatedCostMyrSen: Number(ep.total_cost_sen),
+				actions: ['APPROVE_EPISODE', 'REQUEST_REVISION', 'REJECT_EPISODE'],
+			})),
 			...visualReviewShots.map((vr) => ({
 				approvalType: 'SHOT_VISUAL_REVIEW',
 				episodeId: String(vr.episode_id),
@@ -516,15 +579,7 @@ export async function getFounderOperatingConsoleSnapshot(
 				  ]
 				: []),
 		],
-		finance: {
-			companyCapitalCeilingSen: HARD_CAPITAL_CEILING_SEN,
-			committedPrepaidMyrSen: committedMyrSen,
-			actualConsumedMyrSen: consumedMyrSen,
-			remainingProviderMyrSen: remainingProviderMyrSen,
-			activeReservationsSen,
-			unallocatedCompanyCapitalSen: unallocatedCapitalSen,
-			prepaidAccounts,
-		},
+		finance,
 		providerStatus: {
 			fal: {
 				gateway: 'fal',
@@ -976,6 +1031,20 @@ export async function processShotPilotQueueMessage(
 				.prepare("UPDATE cloud_production_jobs SET status = 'FAILED', error_code = ?, updated_at = ? WHERE job_id = ?")
 				.bind(submit.error || 'FAL_SUBMIT_FAILED', new Date().toISOString(), payload.jobId)
 				.run();
+			await recordSystemIncident(db, {
+				severity: 'ERROR',
+				businessUnitId: 'MAYURIX',
+				episodeId: payload.episodeId,
+				jobId: payload.jobId,
+				agentId: 'AG-PROD-001',
+				queueName: 'veloryn-staging-jobs',
+				provider: 'fal',
+				canonicalState: 'FAILED',
+				friendlySummary: `${payload.episodeId} ${payload.shotId} video generation failed to submit`,
+				errorCode: submit.error || 'FAL_SUBMIT_FAILED',
+				errorMessage: submit.errorMessage || submit.error || 'Submission failed',
+				correlationId: payload.jobId,
+			});
 			return { success: false, status: 'FAILED', error: submit.error };
 		}
 		providerRequestId = submit.requestId || '';
@@ -983,6 +1052,18 @@ export async function processShotPilotQueueMessage(
 			.prepare("UPDATE episode_shot_pipeline SET status = 'PROVIDER_PROCESSING', provider_request_id = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
 			.bind(providerRequestId, new Date().toISOString(), payload.episodeId, payload.shotId)
 			.run();
+		await writeDiagnosticLog(db, {
+			severity: 'INFO',
+			businessUnitId: 'MAYURIX',
+			episodeId: payload.episodeId,
+			agentId: 'AG-PROD-001',
+			jobId: payload.jobId,
+			provider: 'fal',
+			queueName: 'veloryn-staging-jobs',
+			correlationId: payload.jobId,
+			eventName: 'FAL_REQUEST_SUBMITTED',
+			message: `Submitted ${payload.episodeId}/${payload.shotId} to fal (requestId=${providerRequestId})`,
+		});
 	}
 
 	// Safe infrastructure polling (read-only GET; never triggers another billed generation)

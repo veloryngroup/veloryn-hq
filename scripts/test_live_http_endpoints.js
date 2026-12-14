@@ -97,6 +97,16 @@ import {
   recoverStaleShotPilotJobs,
 } from '../dist/apps/api/src/founder_console.js';
 import {
+  getCanonicalFinanceProjection,
+  getCanonicalEpisodeProjection,
+  upsertOperatingPolicy,
+  completeEpisodeAssemblyInD1,
+  submitEpisodeFounderDecision,
+  runMayurixAutonomousLoopTick,
+  recordSystemIncident,
+  getDiagnosticsSnapshot,
+} from '../dist/apps/api/src/autonomous_operations.js';
+import {
   buildMayurixCinematicShotPlan,
   buildMayurixVisualPrompt,
 } from '../dist/apps/api/src/shot_planner.js';
@@ -9391,6 +9401,149 @@ async function runTestSuite() {
       }
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  await assertCase('T-FINAL-01: Canonical Finance Projection consistency across all shots', async () => {
+    await d1Adapter.prepare("UPDATE episode_shot_pipeline SET actual_cost_sen = 108, actual_cost_usd = 0.24 WHERE episode_id = 'MAYURIX-EP001-CONSOLE'").run();
+    const fin = await getCanonicalFinanceProjection(d1Adapter);
+    if (fin.companyCapitalCeilingSen !== 20000 || fin.committedPrepaidMyrSen !== 4500 || fin.unallocatedCompanyCapitalSen !== 15500) {
+      throw new Error(`Unexpected ceiling/committed finance values: ${JSON.stringify(fin)}`);
+    }
+    if (fin.actualConsumedMyrSen + fin.remainingProviderMyrSen !== fin.committedPrepaidMyrSen) {
+      throw new Error(`Finance invariant broken (consumed + remaining !== committed): ${JSON.stringify(fin)}`);
+    }
+  });
+
+  await assertCase('T-FINAL-02: Canonical Episode State Projection eliminates stale SH-02 messages after SH-01..SH-04 approval', async () => {
+    const epId = 'MAYURIX-EP001-COMPLETE';
+    await importMayurixEp001CanonicalState(d1Adapter, {
+      episodeId: epId,
+      title: 'Echoes of Eternity Final',
+      objectiveId: 'OBJ-FINAL-01',
+      founderObjective: 'Complete EP001 through Veloryn runtime',
+      story: { premise: 'Echoes' },
+      script: { scenes: 4 },
+      canonSummary: { character: 'Emma' },
+      shots: ['SH-01', 'SH-02', 'SH-03', 'SH-04'].map((sid, idx) => ({
+        shotId: sid,
+        status: 'FOUNDER_APPROVED',
+        narrativePurpose: `Beat ${idx + 1}`,
+        keyframeAssetKey: `MAYURIX-EP001_${sid}.jpg`,
+        keyframeSha256: '1bcd965d9c941b64d9fccf80608c7d8b0492b39ed4ecb57e4b0cf0b7faef169b',
+        videoAssetKey: `MAYURIX-EP001_${sid}.mp4`,
+        videoSha256: '8304602e1175817e528aca7a195f0ba0152de00816295248a08a0c1e1d53097e',
+        providerRequestId: `REQ-FIN-${sid}`,
+        resolution: '768x1344',
+        durationSec: 6,
+        estimatedCostUsd: 0.24,
+        estimatedCostSen: 108,
+        actualCostUsd: 0.24,
+        actualCostSen: 108,
+        technicalQaStatus: 'PASS',
+        founderQaStatus: 'APPROVED',
+      })),
+    });
+
+    const proj = await getCanonicalEpisodeProjection(d1Adapter, epId);
+    if (!proj.allShotsApproved || proj.canonicalStage !== 'READY_FOR_AUDIO_AND_EDITING') {
+      throw new Error(`Expected READY_FOR_AUDIO_AND_EDITING when all shots approved: ${JSON.stringify(proj)}`);
+    }
+    const snap = await getFounderOperatingConsoleSnapshot(d1Adapter, { FAL_KEY: 'k' });
+    if (String(snap.companyPulse.whatVelorynIsDoing).includes('SH-02 awaiting Founder release')) {
+      throw new Error(`Stale SH-02 message must NOT appear when all shots are approved: ${snap.companyPulse.whatVelorynIsDoing}`);
+    }
+  });
+
+  await assertCase('T-FINAL-03: EP001 assembly, Final QA, Founder Episode Approval, Distribution Prep & Revision flow', async () => {
+    const epId = 'MAYURIX-EP001-COMPLETE';
+    const asm = await completeEpisodeAssemblyInD1(d1Adapter, {
+      episodeId: epId,
+      finalAssetKey: 'MAYURIX-EP001_FINAL.mp4',
+      finalSha256: 'a'.repeat(64),
+      durationSec: 24.2,
+      byteLength: 18400000,
+      audioPresent: true,
+      resolution: '1080x1920',
+    });
+    if (!asm.success || asm.qa?.status !== 'PASS') {
+      throw new Error(`Expected EP001 assembly + Final QA PASS: ${JSON.stringify(asm)}`);
+    }
+    const rev = await submitEpisodeFounderDecision(d1Adapter, {
+      episodeId: epId,
+      decision: 'REQUEST_REVISION',
+      notes: 'Boost ambient audio by 2dB',
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (!rev.success || rev.decision !== 'REVISION_REQUIRED') {
+      throw new Error(`Expected REVISION_REQUIRED routing: ${JSON.stringify(rev)}`);
+    }
+    const app = await submitEpisodeFounderDecision(d1Adapter, {
+      episodeId: epId,
+      decision: 'APPROVE_EPISODE',
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (!app.success || app.decision !== 'APPROVED' || !app.distributionPackageId) {
+      throw new Error(`Expected APPROVED + distributionPackageId: ${JSON.stringify(app)}`);
+    }
+  });
+
+  await assertCase('T-FINAL-04: Operating Policy, Mayurix Autonomous Loop, Concurrency Cap, Kill Switch & Funding Escalation', async () => {
+    const pausedTick = await runMayurixAutonomousLoopTick(d1Adapter, { triggerSource: 'TEST' });
+    if (pausedTick.status !== 'PAUSED_BY_POLICY') {
+      throw new Error(`Expected PAUSED_BY_POLICY when autonomous=false: ${JSON.stringify(pausedTick)}`);
+    }
+    const polRes = await upsertOperatingPolicy(d1Adapter, {
+      businessUnitId: 'MAYURIX',
+      autonomousEnabled: true,
+      maxSpendPerEpisodeSen: 500,
+      maxSpendPerDaySen: 1500,
+      maxSpendPerWeekSen: 4500,
+      maxSpendPerMonthSen: 10000,
+      maxConcurrentEpisodes: 1,
+      preferredProvider: 'fal',
+      preferredModel: 'minimax/h3-max-turbo/image-to-video',
+      maxAutomaticRetries: 2,
+      targetEpisodeDurationSec: 24,
+      targetPublishingFrequency: '2_per_week',
+      minQaThreshold: 0.85,
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (!polRes.success || !polRes.policy?.autonomousEnabled) {
+      throw new Error(`Expected policy saved: ${JSON.stringify(polRes)}`);
+    }
+    const haltTick = await runMayurixAutonomousLoopTick(d1Adapter, { triggerSource: 'TEST', killSwitchActive: true });
+    if (haltTick.status !== 'HALTED_KILL_SWITCH') {
+      throw new Error(`Expected HALTED_KILL_SWITCH: ${JSON.stringify(haltTick)}`);
+    }
+    const activeTick = await runMayurixAutonomousLoopTick(d1Adapter, { triggerSource: 'TEST' });
+    if (activeTick.status !== 'ACTIVE_ADVANCED' || !activeTick.advancedEpisodeId) {
+      throw new Error(`Expected ACTIVE_ADVANCED on backlog: ${JSON.stringify(activeTick)}`);
+    }
+    const capTick = await runMayurixAutonomousLoopTick(d1Adapter, { triggerSource: 'TEST' });
+    if (capTick.status !== 'AT_CONCURRENCY_CAP') {
+      throw new Error(`Expected AT_CONCURRENCY_CAP with 1 active episode: ${JSON.stringify(capTick)}`);
+    }
+  });
+
+  await assertCase('T-FINAL-05: Diagnostics & Sanitized Incidents never leak secrets', async () => {
+    await recordSystemIncident(d1Adapter, {
+      severity: 'ERROR',
+      businessUnitId: 'MAYURIX',
+      episodeId: 'MAYURIX-EP001',
+      jobId: 'CPJ-TEST-SEC',
+      agentId: 'AG-PROD-001',
+      queueName: 'veloryn-staging-jobs',
+      provider: 'fal',
+      friendlySummary: 'Simulated provider auth check',
+      errorCode: 'TEST_ERR',
+      errorMessage: 'Authorization: Key fal_secret_12345 failed with Bearer tok_abc123',
+      correlationId: 'CORR-TEST-1',
+    });
+    const diag = await getDiagnosticsSnapshot(d1Adapter, { FAL_KEY: 'k', VELORYN_JOBS: {}, AI: {}, KILL_SWITCH_ACTIVE: false }, { episodeId: 'MAYURIX-EP001' });
+    const serialized = JSON.stringify(diag);
+    if (serialized.includes('fal_secret_12345') || serialized.includes('tok_abc123') || !serialized.includes('[REDACTED]')) {
+      throw new Error(`Expected secret sanitization in diagnostics: ${serialized}`);
     }
   });
 

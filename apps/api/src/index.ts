@@ -180,6 +180,16 @@ import {
 	type CanonicalEpisodeImportPayload,
 	type ShotPilotQueuePayload,
 } from "./founder_console.js";
+import {
+	completeEpisodeAssemblyInD1,
+	getCanonicalFinanceProjection,
+	getDiagnosticsSnapshot,
+	getOperatingPolicy,
+	recordSystemIncident,
+	runMayurixAutonomousLoopTick,
+	submitEpisodeFounderDecision,
+	upsertOperatingPolicy,
+} from "./autonomous_operations.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -2420,6 +2430,151 @@ export default {
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}
 
+		// Final Productization: Operating Policy, Episode Assembly & Decision, Autonomous Loop, Diagnostics
+		if (path === "/api/v1/founder/operating-policy" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const policy = await getOperatingPolicy(env.DB as D1Database, "MAYURIX");
+			return new Response(JSON.stringify({ success: true, policy }), { status: 200, headers });
+		}
+
+		if (path === "/api/v1/founder/operating-policy" && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!body) return new Response(JSON.stringify({ error: "INVALID_BODY" }), { status: 400, headers });
+			const res = await upsertOperatingPolicy(env.DB as D1Database, {
+				businessUnitId: body.businessUnitId === "SKANDORA" ? "SKANDORA" : "MAYURIX",
+				autonomousEnabled: Boolean(body.autonomousEnabled),
+				maxSpendPerEpisodeSen: Number(body.maxSpendPerEpisodeSen || 500),
+				maxSpendPerDaySen: Number(body.maxSpendPerDaySen || 1500),
+				maxSpendPerWeekSen: Number(body.maxSpendPerWeekSen || 4500),
+				maxSpendPerMonthSen: Number(body.maxSpendPerMonthSen || 10000),
+				maxConcurrentEpisodes: Number(body.maxConcurrentEpisodes || 1),
+				preferredProvider: String(body.preferredProvider || "fal"),
+				preferredModel: String(body.preferredModel || "minimax/h3-max-turbo/image-to-video"),
+				maxAutomaticRetries: Number(body.maxAutomaticRetries ?? 2),
+				targetEpisodeDurationSec: Number(body.targetEpisodeDurationSec || 24),
+				targetPublishingFrequency: String(body.targetPublishingFrequency || "2_per_week"),
+				minQaThreshold: Number(body.minQaThreshold || 0.85),
+				founderActorId: auth.actorId,
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path.startsWith("/api/v1/founder/episodes/") && path.endsWith("/assemble") && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const episodeId = path.split("/")[5] || "";
+			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!episodeId || !body?.finalAssetKey || !body?.finalSha256) {
+				return new Response(JSON.stringify({ error: "INVALID_ASSEMBLY_PAYLOAD" }), { status: 400, headers });
+			}
+			const res = await completeEpisodeAssemblyInD1(env.DB as D1Database, {
+				episodeId,
+				finalAssetKey: String(body.finalAssetKey),
+				finalSha256: String(body.finalSha256),
+				durationSec: Number(body.durationSec || 24),
+				byteLength: Number(body.byteLength || 0),
+				audioPresent: body.audioPresent !== false,
+				resolution: body.resolution ? String(body.resolution) : "1080x1920",
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path.startsWith("/api/v1/founder/episodes/") && path.endsWith("/decision") && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const episodeId = path.split("/")[5] || "";
+			const body = (await request.json().catch(() => null)) as { decision?: string; notes?: string } | null;
+			const decision =
+				body?.decision === "APPROVE_EPISODE" || body?.decision === "REQUEST_REVISION" || body?.decision === "REJECT_EPISODE"
+					? body.decision
+					: null;
+			if (!episodeId || !decision) {
+				return new Response(JSON.stringify({ error: "INVALID_EPISODE_DECISION" }), { status: 400, headers });
+			}
+			const res = await submitEpisodeFounderDecision(env.DB as D1Database, {
+				episodeId,
+				decision,
+				notes: body?.notes,
+				founderActorId: auth.actorId,
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path === "/api/v1/founder/mayurix/loop-tick" && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const emergency = await getEmergencyControlsFromD1(env.DB as D1Database);
+			const res = await runMayurixAutonomousLoopTick(env.DB as D1Database, {
+				triggerSource: "FOUNDER_TRIGGER",
+				killSwitchActive: emergency.killSwitchActive || killSwitchActive,
+			});
+			return new Response(JSON.stringify({ success: true, ...res }), { status: 200, headers });
+		}
+
+		if (path === "/api/v1/founder/diagnostics" && method === "GET") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const emergency = await getEmergencyControlsFromD1(env.DB as D1Database);
+			const diag = await getDiagnosticsSnapshot(
+				env.DB as D1Database,
+				{
+					FAL_KEY: env.FAL_KEY,
+					VELORYN_JOBS: env.VELORYN_JOBS,
+					AI: env.AI,
+					KILL_SWITCH_ACTIVE: emergency.killSwitchActive || killSwitchActive,
+				},
+				{
+					severity: url.searchParams.get("severity") || undefined,
+					businessUnitId: url.searchParams.get("businessUnitId") || undefined,
+					episodeId: url.searchParams.get("episodeId") || undefined,
+					agentId: url.searchParams.get("agentId") || undefined,
+					jobId: url.searchParams.get("jobId") || undefined,
+					provider: url.searchParams.get("provider") || undefined,
+					queueName: url.searchParams.get("queueName") || undefined,
+					correlationId: url.searchParams.get("correlationId") || undefined,
+				}
+			);
+			const financeCanonical = await getCanonicalFinanceProjection(env.DB as D1Database);
+			return new Response(JSON.stringify({ success: true, ...diag, financeCanonical }), { status: 200, headers });
+		}
+
 		// Stage G4.4: Founder Hash-Bound Approval, Integrity Check & G4 Queue Dispatch
 		if (
 			path.startsWith("/api/v1/g4/content-items/") &&
@@ -3304,6 +3459,16 @@ export default {
 					`[QUEUE_ERROR] Processing failed for message ${message.id}:`,
 					err,
 				);
+				if (env.DB) {
+					await recordSystemIncident(env.DB as D1Database, {
+						severity: "ERROR",
+						queueName: "veloryn-staging-jobs",
+						friendlySummary: "Background production queue message failed and was scheduled for retry",
+						errorCode: "QUEUE_PROCESSING_ERROR",
+						errorMessage: err instanceof Error ? err.message : String(err),
+						correlationId: message.id,
+					});
+				}
 				message.retry();
 			}
 		}
@@ -3363,6 +3528,10 @@ export default {
 						`[CRON_RENDER_RECOVERY] Retryable: ${renderRecovery.retryableCount}, Terminal Failed: ${renderRecovery.failedCount}`,
 					);
 				}
+				await runMayurixAutonomousLoopTick(env.DB as D1Database, {
+					triggerSource: "CRON",
+					killSwitchActive: emergency.killSwitchActive,
+				});
 			} catch (err) {
 				console.warn("[CRON_DB_WARN]", err);
 			}
