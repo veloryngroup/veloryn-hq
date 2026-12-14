@@ -172,9 +172,12 @@ import {
 import {
 	getFounderOperatingConsoleSnapshot,
 	handleFounderEpisodeShotAction,
+	importMayurixEp001WithHistory,
 	processShotPilotQueueMessage,
 	readCanonicalMediaAsset,
 	recoverStaleShotPilotJobs,
+	upsertCanonicalMediaAssetChunk,
+	type CanonicalEpisodeImportPayload,
 	type ShotPilotQueuePayload,
 } from "./founder_console.js";
 
@@ -2264,6 +2267,72 @@ export default {
 				PUBLISHING_ENABLED: env.PUBLISHING_ENABLED,
 			});
 			return new Response(JSON.stringify(snap), { status: 200, headers });
+		}
+
+		if (path === "/api/v1/founder/episodes/import-ep001" && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as CanonicalEpisodeImportPayload | null;
+			if (!body?.episodeId || !Array.isArray(body.shots)) {
+				return new Response(JSON.stringify({ error: "INVALID_IMPORT_PAYLOAD" }), { status: 400, headers });
+			}
+			await importMayurixEp001WithHistory(env.DB as D1Database, body);
+			return new Response(JSON.stringify({ success: true, episodeId: body.episodeId }), { status: 200, headers });
+		}
+
+		if (path === "/api/v1/founder/media/assets/chunk" && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as {
+				assetKey?: string;
+				episodeId?: string;
+				shotId?: string;
+				mimeType?: string;
+				byteLength?: number;
+				sha256?: string;
+				chunkCount?: number;
+				chunkIndex?: number;
+				dataBase64?: string;
+			} | null;
+			if (
+				!body?.assetKey ||
+				!body.episodeId ||
+				!body.shotId ||
+				!body.mimeType ||
+				typeof body.byteLength !== "number" ||
+				!body.sha256 ||
+				typeof body.chunkCount !== "number" ||
+				typeof body.chunkIndex !== "number" ||
+				!body.dataBase64
+			) {
+				return new Response(JSON.stringify({ error: "INVALID_MEDIA_CHUNK_PAYLOAD" }), { status: 400, headers });
+			}
+			await upsertCanonicalMediaAssetChunk(env.DB as D1Database, {
+				assetKey: body.assetKey,
+				episodeId: body.episodeId,
+				shotId: body.shotId,
+				mimeType: body.mimeType,
+				byteLength: body.byteLength,
+				sha256: body.sha256,
+				chunkCount: body.chunkCount,
+				chunkIndex: body.chunkIndex,
+				dataBase64: body.dataBase64,
+			});
+			return new Response(JSON.stringify({ success: true, assetKey: body.assetKey, chunkIndex: body.chunkIndex }), { status: 200, headers });
 		}
 
 		const epContinueMatch = /^\/api\/v1\/founder\/episodes\/([^/]+)\/continue$/.exec(path);

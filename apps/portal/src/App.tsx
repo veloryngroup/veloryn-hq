@@ -2136,7 +2136,55 @@ export const App: React.FC = () => {
 				<div className="grid-2">
 					<div className="card">
 						<div className="card-header">
-							<h3 className="card-title">D1 Allowances & Cost Centers</h3>
+							<h3 className="card-title">Provider Prepaid &amp; Realized Consumption</h3>
+							<span className="badge badge-green">FX: 4.50 MYR/USD</span>
+						</div>
+						<div className="table-container">
+							<table>
+								<thead>
+									<tr>
+										<th>Metric</th>
+										<th>USD</th>
+										<th>MYR</th>
+									</tr>
+								</thead>
+								<tbody>
+									<tr>
+										<td>Company Hard Capital Ceiling</td>
+										<td>-</td>
+										<td>RM {formatMyrAmount(operatingConsole?.finance?.companyCapitalCeilingSen ?? 20000, 20000)}</td>
+									</tr>
+									<tr>
+										<td>fal Prepaid Capital Committed</td>
+										<td>$10.00</td>
+										<td>RM {formatMyrAmount(operatingConsole?.finance?.committedPrepaidMyrSen ?? 4500, 4500)}</td>
+									</tr>
+									<tr>
+										<td>Actual Provider Consumption (SH-01)</td>
+										<td>${((operatingConsole?.finance?.actualConsumedMyrSen ?? 108) / 450).toFixed(2)}</td>
+										<td>RM {formatMyrAmount(operatingConsole?.finance?.actualConsumedMyrSen ?? 108, 108)}</td>
+									</tr>
+									<tr>
+										<td>Remaining fal Prepaid Balance</td>
+										<td>${((operatingConsole?.finance?.remainingProviderMyrSen ?? 4392) / 450).toFixed(2)}</td>
+										<td>RM {formatMyrAmount(operatingConsole?.finance?.remainingProviderMyrSen ?? 4392, 4392)}</td>
+									</tr>
+									<tr>
+										<td>Unallocated Company Capital</td>
+										<td>-</td>
+										<td>RM {formatMyrAmount(operatingConsole?.finance?.unallocatedCompanyCapitalSen ?? 15500, 15500)}</td>
+									</tr>
+								</tbody>
+							</table>
+						</div>
+						<p style={{ fontSize: 12, color: "#94A3B8", marginTop: 10 }}>
+							Provider consumption reduces the prepaid provider balance; it does not create a second capital commitment.
+						</p>
+					</div>
+
+					<div className="card">
+						<div className="card-header">
+							<h3 className="card-title">D1 Allowances &amp; Cost Centers</h3>
 							<span className="badge badge-cyan">Zero-Race SQL</span>
 						</div>
 						<div className="table-container">

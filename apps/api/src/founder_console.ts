@@ -85,6 +85,130 @@ export async function upsertCanonicalMediaAsset(
 	}
 }
 
+export async function upsertCanonicalMediaAssetChunk(
+	db: D1Database,
+	params: {
+		assetKey: string;
+		episodeId: string;
+		shotId: string;
+		mimeType: string;
+		byteLength: number;
+		sha256: string;
+		chunkCount: number;
+		chunkIndex: number;
+		dataBase64: string;
+	}
+): Promise<void> {
+	const now = new Date().toISOString();
+	if (params.chunkIndex === 0) {
+		await db.prepare('DELETE FROM canonical_media_chunks WHERE asset_key = ?').bind(params.assetKey).run();
+		await db
+			.prepare(
+				`INSERT OR REPLACE INTO canonical_media_assets (
+					asset_key, episode_id, shot_id, mime_type, byte_length, sha256, chunk_count, created_at_utc
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+			)
+			.bind(
+				params.assetKey,
+				params.episodeId,
+				params.shotId,
+				params.mimeType,
+				params.byteLength,
+				params.sha256,
+				params.chunkCount,
+				now
+			)
+			.run();
+	}
+	await db
+		.prepare('INSERT OR REPLACE INTO canonical_media_chunks (asset_key, chunk_index, data_base64) VALUES (?, ?, ?)')
+		.bind(params.assetKey, params.chunkIndex, params.dataBase64)
+		.run();
+}
+
+export async function importMayurixEp001WithHistory(
+	db: D1Database,
+	payload: CanonicalEpisodeImportPayload & {
+		tasks?: Array<{
+			taskId: string;
+			assignedAgentId: string;
+			taskType: string;
+			instruction: string;
+			status: string;
+			handoffTarget: string;
+		}>;
+		handoffs?: Array<{
+			handoffId: string;
+			taskId: string;
+			senderAgentId: string;
+			receiverAgentId: string;
+			outputReference: string;
+			reason: string;
+			expectedNextAction: string;
+		}>;
+	}
+): Promise<void> {
+	await importMayurixEp001CanonicalState(db, payload);
+	const now = new Date().toISOString();
+	await db
+		.prepare(
+			`INSERT OR IGNORE INTO company_objectives (
+				objective_id, business_unit_id, founder_instruction, priority, constraints_json, budget_sen,
+				status, lead_agent_id, requires_founder_approval, created_by_actor_id, planning_mode,
+				reasoning_summary, created_at_utc, updated_at_utc
+			) VALUES (?, 'MAYURIX', ?, 5, '["IMPORTED_ACCEPTANCE_HISTORY","RM0_KEYFRAMES","PUBLIC_PUBLISHING_DISABLED"]', 108, 'IN_PROGRESS', 'AG-COO-001', 1, 'veloryngroup@gmail.com', 'AI_GENERATED', 'Imported canonical MVP-4 MAYURIX-EP001 acceptance history.', ?, ?)`
+		)
+		.bind(payload.objectiveId, payload.founderObjective, now, now)
+		.run();
+
+	for (const t of payload.tasks || []) {
+		await db
+			.prepare(
+				`INSERT OR IGNORE INTO agent_tasks (
+					task_id, objective_id, business_unit_id, assigned_agent_id, task_type, instruction,
+					dependencies_json, status, created_at_utc, completed_at_utc, handoff_target,
+					requires_qa, requires_founder, updated_at_utc
+				) VALUES (?, ?, 'MAYURIX', ?, ?, ?, '[]', ?, ?, ?, ?, 1, ?, ?)`
+			)
+			.bind(
+				t.taskId,
+				payload.objectiveId,
+				t.assignedAgentId,
+				t.taskType,
+				`[IMPORTED_ACCEPTANCE_HISTORY] ${t.instruction}`,
+				t.status,
+				now,
+				now,
+				t.handoffTarget,
+				t.handoffTarget === 'founder' ? 1 : 0,
+				now
+			)
+			.run();
+	}
+
+	for (const h of payload.handoffs || []) {
+		await db
+			.prepare(
+				`INSERT OR IGNORE INTO agent_handoffs (
+					handoff_id, objective_id, task_id, business_unit_id, sender_agent_id, receiver_agent_id,
+					output_reference, reason, expected_next_action, created_at_utc
+				) VALUES (?, ?, ?, 'MAYURIX', ?, ?, ?, ?, ?, ?)`
+			)
+			.bind(
+				h.handoffId,
+				payload.objectiveId,
+				h.taskId,
+				h.senderAgentId,
+				h.receiverAgentId,
+				h.outputReference,
+				`[IMPORTED_ACCEPTANCE_HISTORY] ${h.reason}`,
+				h.expectedNextAction,
+				now
+			)
+			.run();
+	}
+}
+
 export async function readCanonicalMediaAsset(
 	db: D1Database,
 	assetKey: string
