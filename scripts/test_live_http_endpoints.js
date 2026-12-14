@@ -9579,9 +9579,17 @@ async function runTestSuite() {
       throw new Error(`Expected HALTED_KILL_SWITCH: ${JSON.stringify(haltTick)}`);
     }
 
-    // Mock Workers AI binding that returns structured COO plan + Creative episode concept (no hardcoded EP002 in app source)
+    let t4FluxCount = 0;
     const mockAutonomousAi = {
-      run: async (_model, input) => {
+      run: async (model, input) => {
+        if (String(model).includes('flux')) {
+          t4FluxCount++;
+          const p = path.join(os.tmpdir(), `veloryn_t4_${Date.now()}_${t4FluxCount}.png`);
+          renderProceduralCardPng({ brandTemplate: 'mayurix_vertical_v1', headline: `T4 Frame ${t4FluxCount}`, subtext: 'Autonomous', outputPath: p });
+          const b64 = fs.readFileSync(p).toString('base64');
+          fs.rmSync(p, { force: true });
+          return { image: b64 };
+        }
         const promptText = JSON.stringify(input || {});
         if (promptText.includes('objective_summary') || promptText.includes('AG-COO-001')) {
           return {
@@ -9678,8 +9686,17 @@ async function runTestSuite() {
       founderActorId: 'veloryngroup@gmail.com',
     });
 
+    let r3FluxCount = 0;
     const mockAi = {
-      run: async (_model, input) => {
+      run: async (model, input) => {
+        if (String(model).includes('flux')) {
+          r3FluxCount++;
+          const p = path.join(os.tmpdir(), `veloryn_r3_${Date.now()}_${r3FluxCount}.png`);
+          renderProceduralCardPng({ brandTemplate: 'mayurix_vertical_v1', headline: `Autonomous Horizon ${r3FluxCount}`, subtext: 'R4 Real PNG Keyframe', outputPath: p });
+          const b64 = fs.readFileSync(p).toString('base64');
+          fs.rmSync(p, { force: true });
+          return { image: b64 };
+        }
         const txt = JSON.stringify(input || {});
         if (txt.includes('objective_summary') || txt.includes('AG-COO-001')) {
           return {
@@ -9702,18 +9719,41 @@ async function runTestSuite() {
 
     const queueMessages = [];
     const queueBinding = { send: async (m) => { queueMessages.push(m); } };
+    const beforePaidCountRow = await d1Adapter.prepare('SELECT COUNT(*) AS c FROM paid_video_pilot_jobs').first();
+    const initialPaidCount = Number(beforePaidCountRow?.c || 0);
+    let paidCountAtKeyframeGen = -1;
+    let paidCountAtKeyframeQa = -1;
 
-    // 1. Start ONLY with CRON autonomous loop tick
+    // 1. Start ONLY with CRON autonomous loop tick; verify 0 paid jobs exist BEFORE keyframe + QA pass
     const tick = await runMayurixAutonomousLoopTick(d1Adapter, {
       triggerSource: 'CRON',
       ai: mockAi,
       queue: queueBinding,
       falKey: 'mock-fal-key',
+      onStageReached: async (stage) => {
+        const row = await d1Adapter.prepare('SELECT COUNT(*) AS c FROM paid_video_pilot_jobs').first();
+        const delta = Number(row?.c || 0) - initialPaidCount;
+        if (stage === 'KEYFRAME_GENERATION') paidCountAtKeyframeGen = delta;
+        if (stage === 'KEYFRAME_QA') paidCountAtKeyframeQa = delta;
+      },
     });
-    if (tick.status !== 'ACTIVE_ADVANCED' || !tick.advancedEpisodeId || (tick.dispatchedShotJobs || []).length !== 4) {
-      throw new Error(`Expected 4 dispatched shot jobs from CRON loop: ${JSON.stringify(tick)}`);
+    const afterPaidCountRow = await d1Adapter.prepare('SELECT COUNT(*) AS c FROM paid_video_pilot_jobs').first();
+    const finalPaidDelta = Number(afterPaidCountRow?.c || 0) - initialPaidCount;
+    if (
+      tick.status !== 'ACTIVE_ADVANCED' ||
+      !tick.advancedEpisodeId ||
+      (tick.dispatchedShotJobs || []).length !== 4 ||
+      paidCountAtKeyframeGen !== 0 ||
+      paidCountAtKeyframeQa !== 0 ||
+      finalPaidDelta !== 4
+    ) {
+      throw new Error(`Expected 0 paid jobs before keyframe+QA and 4 after: ${JSON.stringify({ tick, paidCountAtKeyframeGen, paidCountAtKeyframeQa, finalPaidDelta })}`);
     }
     const epId = tick.advancedEpisodeId;
+    const kfProvCount = await d1Adapter.prepare("SELECT COUNT(*) AS c FROM episode_production_keyframes WHERE episode_id = ? AND qa_status = 'PASS'").bind(epId).first();
+    if (Number(kfProvCount?.c || 0) !== 4) {
+      throw new Error(`Expected 4 real keyframe provenance rows with QA PASS: ${JSON.stringify(kfProvCount)}`);
+    }
 
     // 2. Process the 4 queued shot_pilot_generation messages with mocked fal (zero per-shot Founder approval)
     let mockPostCount = 0;
@@ -9818,14 +9858,33 @@ async function runTestSuite() {
       founderActorId: 'veloryngroup@gmail.com',
     });
 
+    const r3FailPngPath = path.join(os.tmpdir(), `veloryn_r3_fail_${Date.now()}.png`);
+    renderProceduralCardPng({ brandTemplate: 'mayurix_vertical_v1', headline: 'Fail Test', subtext: 'Valid PNG', outputPath: r3FailPngPath });
+    const r3FailBytes = new Uint8Array(fs.readFileSync(r3FailPngPath));
+    fs.rmSync(r3FailPngPath, { force: true });
+    const r3FailDigest = await crypto.subtle.digest('SHA-256', r3FailBytes);
+    const r3FailSha = Array.from(new Uint8Array(r3FailDigest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+
     await upsertCanonicalMediaAsset(d1Adapter, {
-      assetKey: 'MAYURIX-EP001_SH-01.jpg',
+      assetKey: `${epId}_SH-01.png`,
       episodeId: epId,
       shotId: 'SH-01',
-      mimeType: 'image/jpeg',
-      sha256: '1bcd965d9c941b64d9fccf80608c7d8b0492b39ed4ecb57e4b0cf0b7faef169b',
-      bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0]),
+      mimeType: 'image/png',
+      sha256: r3FailSha,
+      bytes: r3FailBytes,
     });
+    await d1Adapter
+      .prepare(
+        `INSERT OR REPLACE INTO episode_production_keyframes (
+          image_asset_id, episode_id, business_unit_id, shot_id, file_name, provider, model,
+          generation_timestamp, prompt, negative_constraints, width, height, neurons_used,
+          reference_asset_ids_json, reference_sha256_values_json, multi_reference_limitation_note,
+          output_sha256, generation_attempt, qa_status, qa_notes
+        ) VALUES (?, ?, 'MAYURIX', 'SH-01', ?, 'cloudflare_workers_ai', '@cf/black-forest-labs/flux-2-klein-4b',
+          ?, 'test', 'none', 768, 1344, 0, '[]', '[]', 'test', ?, 1, 'PASS', 'test')`
+      )
+      .bind(`${epId}-SH-01-KF`, epId, `${epId}_SH-01.png`, new Date().toISOString(), r3FailSha)
+      .run();
 
     await importMayurixEp001CanonicalState(d1Adapter, {
       episodeId: epId,
@@ -9840,8 +9899,8 @@ async function runTestSuite() {
           shotId: 'SH-01',
           status: 'WAITING_FOR_FOUNDER_RELEASE',
           narrativePurpose: 'Beat 1',
-          keyframeAssetKey: 'MAYURIX-EP001_SH-01.jpg',
-          keyframeSha256: '1bcd965d9c941b64d9fccf80608c7d8b0492b39ed4ecb57e4b0cf0b7faef169b',
+          keyframeAssetKey: `${epId}_SH-01.png`,
+          keyframeSha256: r3FailSha,
           resolution: '768P',
           durationSec: 6,
           estimatedCostUsd: 0.24,
@@ -9888,6 +9947,66 @@ async function runTestSuite() {
     const diagStr = JSON.stringify(diag);
     if (!diag.incidents.some((i) => i.status === 'ESCALATED') || diagStr.includes('secret_abc')) {
       throw new Error(`Expected sanitized ESCALATED incident in System Health: ${diagStr}`);
+    }
+  });
+
+  await assertCase('T-FINAL-R4-01: Anti-Fabrication Guard blocks synthetic 12-byte JPEG headers and blocks paid jobs when keyframe generation fails', async () => {
+    const guardEpId = 'MAYURIX-EP-GUARD-R4';
+    const synthBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+    const synthDigest = await crypto.subtle.digest('SHA-256', synthBytes);
+    const synthSha = Array.from(new Uint8Array(synthDigest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+
+    await upsertCanonicalMediaAsset(d1Adapter, {
+      assetKey: `${guardEpId}_SH-01.jpg`,
+      episodeId: guardEpId,
+      shotId: 'SH-01',
+      mimeType: 'image/jpeg',
+      sha256: synthSha,
+      bytes: synthBytes,
+    });
+    await importMayurixEp001CanonicalState(d1Adapter, {
+      episodeId: guardEpId,
+      title: 'Anti Fabrication Guard Test',
+      objectiveId: 'OBJ-GUARD-R4',
+      founderObjective: 'Reject 12-byte JPEG headers',
+      story: { premise: 'Guard' },
+      script: { scenes: 1 },
+      canonSummary: { character: 'Emma' },
+      shots: [
+        {
+          shotId: 'SH-01',
+          status: 'WAITING_FOR_FOUNDER_RELEASE',
+          narrativePurpose: 'Beat 1',
+          keyframeAssetKey: `${guardEpId}_SH-01.jpg`,
+          keyframeSha256: synthSha,
+          resolution: '768P',
+          durationSec: 6,
+          estimatedCostUsd: 0.24,
+          estimatedCostSen: 108,
+          actualCostUsd: 0,
+          actualCostSen: 0,
+          technicalQaStatus: 'PENDING',
+          founderQaStatus: 'PENDING',
+        },
+      ],
+    });
+    const gq = [];
+    await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: guardEpId,
+      shotId: 'SH-01',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: 'k', VELORYN_JOBS: { send: async (m) => { gq.push(m); } } },
+    });
+    let falCalled = false;
+    const guardRes = await processShotPilotQueueMessage(
+      d1Adapter,
+      { FAL_KEY: 'k', VELORYN_JOBS: null, KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      { ...gq[0], autonomousMode: true },
+      { fetchImpl: async () => { falCalled = true; return new Response('{}'); }, pollIntervalMs: 0, maxPolls: 1 }
+    );
+    if (falCalled || guardRes.success || guardRes.error !== 'INVALID_OR_PLACEHOLDER_KEYFRAME_ASSET') {
+      throw new Error(`Expected anti-fabrication guard to block 12-byte header before fal POST: ${JSON.stringify({ falCalled, guardRes })}`);
     }
   });
 

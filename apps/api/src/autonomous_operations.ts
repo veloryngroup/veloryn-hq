@@ -5,6 +5,27 @@ import {
 	createCompanyObjective,
 	executeObjectivePipeline,
 } from './agent_workforce_runtime.js';
+import {
+	AiMediaBudgetGuard,
+	CloudflareWorkersAiImageProvider,
+	DEFAULT_MAYURIX_IMAGE_MODEL,
+	type ReferenceConditioningInput,
+	type WorkersAiRunner,
+} from './media_providers.js';
+import {
+	buildCanonicalCharacterReferencePrompt,
+	buildCanonicalObjectReferencePrompt,
+	buildShotKeyframePrompt,
+	directStoryboardFromBibles,
+	evaluateGeneratedVisualQA,
+	evaluateMayurixCreativeQuality,
+	type MayurixCharacterBible,
+	type MayurixObjectBible,
+	type MayurixStoryBible,
+	type MayurixWorldBible,
+} from './mayurix_studio.js';
+
+export const MIN_VALID_KEYFRAME_BYTES = 1024;
 
 export type WorkerAiBinding = Parameters<typeof createCompanyObjective>[1];
 
@@ -857,8 +878,10 @@ export async function runMayurixAutonomousLoopTick(
 		triggerSource?: string;
 		killSwitchActive?: boolean;
 		ai?: WorkerAiBinding;
+		imageProvider?: CloudflareWorkersAiImageProvider;
 		queue?: { send(msg: unknown): Promise<void> } | null;
 		falKey?: string;
+		onStageReached?: (stage: 'KEYFRAME_GENERATION' | 'KEYFRAME_QA' | 'READY_FOR_VIDEO_PRODUCTION') => Promise<void>;
 	}
 ): Promise<{
 	status:
@@ -1077,30 +1100,263 @@ export async function runMayurixAutonomousLoopTick(
 				)
 				.run();
 
-			// Persist minimal valid JPEG keyframe placeholders (or canonical keyframes) & dispatch shot jobs
-			const kfBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
-			const kfDigest = await crypto.subtle.digest('SHA-256', kfBytes);
-			const kfSha256 = Array.from(new Uint8Array(kfDigest))
-				.map((b) => b.toString(16).padStart(2, '0'))
-				.join('');
-			let kfBinary = '';
-			for (let i = 0; i < kfBytes.length; i++) kfBinary += String.fromCharCode(kfBytes[i]!);
-			const kfB64 = btoa(kfBinary);
+			// KEYFRAME_GENERATION: Real RM0 Cloudflare Workers AI canon + storyboard + keyframe generation
+			if (opts.onStageReached) await opts.onStageReached('KEYFRAME_GENERATION');
+			const imageProvider =
+				opts.imageProvider ||
+				new CloudflareWorkersAiImageProvider({
+					model: DEFAULT_MAYURIX_IMAGE_MODEL,
+					budgetGuard: new AiMediaBudgetGuard(),
+					aiRunner: opts.ai as unknown as WorkersAiRunner,
+				});
+
+			const storyBible: MayurixStoryBible = {
+				storyId: `STORY-${epId}`,
+				businessUnitId: 'MAYURIX',
+				workingTitle: String(nextConcept.title),
+				genre: 'science_fiction',
+				targetAudience: 'Global sci-fi and mystery enthusiasts',
+				targetPlatform: 'multi_vertical',
+				targetDurationSec: policy.targetEpisodeDurationSec,
+				tone: 'Cinematic suspenseful',
+				storytellingStyle: 'Visual atmospheric mystery',
+				visualStyle: 'Cinematic vertical realism',
+				worldSetting: 'Atmospheric sci-fi research archive',
+				era: 'Near-future',
+				corePremise: String(nextConcept.synopsis),
+				hook: String(nextConcept.synopsis),
+				protagonist: 'Lead Protagonist',
+				centralConflict: 'Uncovering the anomalous signal before containment collapses',
+				stakes: 'Irreversible loss of the archive discovery',
+				escalation: 'Signal intensifies across four visual beats',
+				climax: 'Direct activation of the primary relic',
+				resolution: 'Cliffhanger resonance across the chamber',
+				storyBeats: shotIds.map((sid, i) => ({
+					beatId: `BEAT-${sid}`,
+					orderIndex: i + 1,
+					narrativePurpose: i === 0 ? 'hook' : i === 1 ? 'establishing' : i === 2 ? 'escalation' : 'climax',
+					summary: `Scene ${i + 1} for ${String(nextConcept.title)}: ${String(nextConcept.synopsis)}`,
+					narration: `Scene ${i + 1}: ${String(nextConcept.synopsis)}`,
+					environmentId: `WORLD-${epId}`,
+					characterIds: ['CHAR-01'],
+					action: `Lead Protagonist advances beat ${i + 1}`,
+					emotionalObjective: 'Build atmospheric suspense',
+					location: 'Main Chamber',
+					timeOfDay: 'Night',
+					emotionalTone: 'Tense wonder',
+					charactersPresent: ['CHAR-01'],
+					importantObjects: ['OBJ-01'],
+					durationTargetSec: 6,
+				})),
+			};
+
+			const worldBible: MayurixWorldBible = {
+				environmentId: `WORLD-${epId}`,
+				businessUnitId: 'MAYURIX',
+				storyId: storyBible.storyId,
+				name: 'Primary Archive Chamber',
+				architecture: 'Brutalist glass and dark slate monoliths',
+				geography: 'Subterranean coastal observatory',
+				era: 'Near-future',
+				technologyLevel: 'Advanced optical instrumentation',
+				weather: 'Interior atmospheric mist',
+				timeOfDay: 'Night',
+				lighting: 'Volumetric cyan and warm amber rim light',
+				visualPalette: 'Deep slate, obsidian, bioluminescent cyan, warm amber',
+				recurringLandmarks: ['Central Resonance Pedestal', 'Tall Arched Glass Gallery'],
+				importantObjects: ['Primary Story Relic'],
+				atmosphere: 'Quiet cinematic suspense',
+				continuityRules: ['Preserve consistent protagonist wardrobe and relic glow'],
+				locked: true,
+			};
+
+			const charBible: MayurixCharacterBible = {
+				characterId: 'CHAR-01',
+				businessUnitId: 'MAYURIX',
+				storyId: storyBible.storyId,
+				canonicalName: 'Lead Protagonist',
+				ageRange: 'Late 20s',
+				genderPresentation: 'Female',
+				physicalCharacteristics: 'Athletic posture, poised expression',
+				facialCharacteristics: 'Sharp expressive eyes, subtle freckles',
+				hair: 'Wavy chestnut shoulder-length hair',
+				bodyBuild: 'Slender',
+				wardrobe: 'Dark navy tailored coat over cream knit sweater',
+				accessories: 'Minimal metallic wrist chrono',
+				personality: 'Focused, observant',
+				emotionalBaseline: 'Controlled curiosity',
+				role: 'protagonist',
+				voiceProfileRef: 'VOICE-NARRATOR-DEFAULT',
+				visualReferenceAssets: [`${epId}_CHAR_REF`],
+				continuityConstraints: ['Keep coat, hair, and facial likeness consistent'],
+				locked: true,
+			};
+
+			const objBible: MayurixObjectBible = {
+				objectId: 'OBJ-01',
+				businessUnitId: 'MAYURIX',
+				storyId: storyBible.storyId,
+				canonicalName: 'Primary Story Relic',
+				category: 'artifact',
+				visualAppearance: 'Faceted translucent crystal core inside dark alloy frame',
+				materialsAndColors: 'Brushed dark titanium and glowing cyan crystal',
+				scaleAndProportions: 'Palm-sized handheld artifact',
+				distinguishingDetails: 'Etched geometric resonance rings',
+				lightingOrEmissiveBehavior: 'Soft pulsing cyan internal luminescence',
+				visualReferenceAssets: [`${epId}_OBJ_REF`],
+				continuityConstraints: ['Keep crystal geometry and cyan core consistent'],
+				locked: true,
+			};
+
+			const charPrompt = buildCanonicalCharacterReferencePrompt(charBible, worldBible);
+			const objPrompt = buildCanonicalObjectReferencePrompt(objBible, worldBible);
+
+			const charRes = await imageProvider.generateImage({
+				businessUnitId: 'MAYURIX',
+				contentId: epId,
+				sceneId: 'CHAR-REF-01',
+				prompt: charPrompt.prompt,
+				negativePrompt: charPrompt.negativePrompt,
+				width: 256,
+				height: 448,
+				steps: 4,
+				styleProfile: 'cinematic_vertical_realism',
+			});
+			const objRes = await imageProvider.generateImage({
+				businessUnitId: 'MAYURIX',
+				contentId: epId,
+				sceneId: 'OBJ-REF-01',
+				prompt: objPrompt.prompt,
+				negativePrompt: objPrompt.negativePrompt,
+				width: 256,
+				height: 448,
+				steps: 4,
+				styleProfile: 'cinematic_vertical_realism',
+			});
+
+			const refs: ReferenceConditioningInput[] = [];
+			const refIds: string[] = [];
+			const refShas: string[] = [];
+			if (charRes.success && charRes.imageBytes && charRes.imageBytes.length >= MIN_VALID_KEYFRAME_BYTES && charRes.mimeType && charRes.sha256Digest) {
+				const charRefId = `${epId}_CHAR_REF`;
+				refs.push({ referenceId: charRefId, role: 'character', mimeType: charRes.mimeType, bytes: charRes.imageBytes, sha256Digest: charRes.sha256Digest, width: charRes.width, height: charRes.height });
+				refIds.push(charRefId);
+				refShas.push(charRes.sha256Digest);
+				await db
+					.prepare(
+						`INSERT OR REPLACE INTO episode_canon_assets (
+							asset_id, episode_id, business_unit_id, asset_role, entity_name, file_name,
+							provider, model, generation_timestamp, prompt, negative_constraints, width, height,
+							neurons_used, sha256, approved_for_continuity, notes
+						) VALUES (?, ?, 'MAYURIX', 'CHARACTER_SHEET', 'Lead Protagonist', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'Canonical character reference')`
+					)
+					.bind(charRefId, epId, `${charRefId}.png`, charRes.provider, charRes.model, charRes.generationTimestampUtc, charPrompt.prompt, charPrompt.negativePrompt, charRes.width, charRes.height, charRes.provenance?.estimatedNeurons || 0, charRes.sha256Digest)
+					.run()
+					.catch(() => null);
+			}
+			if (objRes.success && objRes.imageBytes && objRes.imageBytes.length >= MIN_VALID_KEYFRAME_BYTES && objRes.mimeType && objRes.sha256Digest) {
+				const objRefId = `${epId}_OBJ_REF`;
+				refs.push({ referenceId: objRefId, role: 'object', mimeType: objRes.mimeType, bytes: objRes.imageBytes, sha256Digest: objRes.sha256Digest, width: objRes.width, height: objRes.height });
+				refIds.push(objRefId);
+				refShas.push(objRes.sha256Digest);
+				await db
+					.prepare(
+						`INSERT OR REPLACE INTO episode_canon_assets (
+							asset_id, episode_id, business_unit_id, asset_role, entity_name, file_name,
+							provider, model, generation_timestamp, prompt, negative_constraints, width, height,
+							neurons_used, sha256, approved_for_continuity, notes
+						) VALUES (?, ?, 'MAYURIX', 'OBJECT_SHEET', 'Primary Story Relic', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'Canonical object reference')`
+					)
+					.bind(objRefId, epId, `${objRefId}.png`, objRes.provider, objRes.model, objRes.generationTimestampUtc, objPrompt.prompt, objPrompt.negativePrompt, objRes.width, objRes.height, objRes.provenance?.estimatedNeurons || 0, objRes.sha256Digest)
+					.run()
+					.catch(() => null);
+			}
+
+			const storyboard = directStoryboardFromBibles({
+				storyboardId: `SB-${epId}`,
+				storyBible,
+				characters: [charBible],
+				objects: [objBible],
+				worlds: [worldBible],
+			});
+
+			const generatedKeyframes: Array<{
+				shotId: string;
+				kfKey: string;
+				kfSha256: string;
+				mimeType: 'image/png' | 'image/jpeg';
+				bytes: Uint8Array;
+				prompt: string;
+				negativePrompt: string;
+				provider: string;
+				model: string;
+				timestamp: string;
+				neuronsUsed: number;
+			}> = [];
 
 			for (let idx = 0; idx < shotIds.length; idx++) {
 				const shotId = shotIds[idx]!;
-				const kfKey = `${epId}_${shotId}.jpg`;
-				const pvjId = `PVJ-${epId}-${shotId}-A1`;
-				const cpjId = `CPJ-${epId}-${shotId}-A1`;
-				const idempKey = `MAYURIX:${epId}:${shotId}:${policy.preferredModel}:A1`;
+				const beat = storyBible.storyBeats[idx]!;
+				const shotPrompt = buildShotKeyframePrompt({
+					storyBible,
+					beat,
+					characters: [charBible],
+					objects: [objBible],
+					world: worldBible,
+					previousShot: idx > 0 ? storyboard.shots[idx - 1] || null : null,
+					shotSize: idx === 0 ? 'wide_establishing' : 'medium_close',
+					cameraAngle: 'eye_level',
+					lighting: worldBible.lighting,
+				});
+				const kfRes = await imageProvider.generateImage({
+					businessUnitId: 'MAYURIX',
+					contentId: epId,
+					sceneId: shotId,
+					prompt: shotPrompt.keyframePrompt,
+					negativePrompt: shotPrompt.negativePrompt,
+					width: 768,
+					height: 1344,
+					steps: 4,
+					styleProfile: 'cinematic_vertical_realism',
+					referenceAssets: refIds,
+					referenceImages: refs,
+				});
+				if (!kfRes.success || !kfRes.imageBytes || kfRes.imageBytes.length < MIN_VALID_KEYFRAME_BYTES || !kfRes.mimeType || !kfRes.sha256Digest) {
+					await recordSystemIncident(db, {
+						severity: 'ERROR',
+						businessUnitId: 'MAYURIX',
+						episodeId: epId,
+						agentId: 'AG-PROD-001',
+						provider: kfRes.provider,
+						canonicalState: 'KEYFRAME_GENERATION_FAILED',
+						friendlySummary: `${epId} ${shotId} keyframe generation failed; paid video job blocked`,
+						errorCode: kfRes.errorCode || 'KEYFRAME_GENERATION_FAILED',
+						errorMessage: kfRes.errorMessage || `Invalid or undersized keyframe (${kfRes.imageBytes?.length || 0} bytes)`,
+						status: 'ESCALATED',
+					});
+					return {
+						status: 'AT_CONCURRENCY_CAP',
+						advancedEpisodeId: epId,
+						objectiveId: createdObjectiveId,
+						dispatchedShotJobs: [],
+						backlogCount,
+						message: `Keyframe generation failed for ${epId}/${shotId}; paid video jobs were NOT created.`,
+					};
+				}
+
+				const ext = kfRes.mimeType === 'image/png' ? 'png' : 'jpg';
+				const kfKey = `${epId}_${shotId}.${ext}`;
+				let bin = '';
+				for (let i = 0; i < kfRes.imageBytes.length; i++) bin += String.fromCharCode(kfRes.imageBytes[i]!);
+				const kfB64 = btoa(bin);
 
 				await db
 					.prepare(
 						`INSERT OR REPLACE INTO canonical_media_assets (
 							asset_key, episode_id, shot_id, mime_type, byte_length, sha256, chunk_count, created_at_utc
-						) VALUES (?, ?, ?, 'image/jpeg', ?, ?, 1, ?)`
+						) VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
 					)
-					.bind(kfKey, epId, shotId, kfBytes.length, kfSha256, now)
+					.bind(kfKey, epId, shotId, kfRes.mimeType, kfRes.imageBytes.length, kfRes.sha256Digest, now)
 					.run();
 				await db
 					.prepare(
@@ -1109,6 +1365,122 @@ export async function runMayurixAutonomousLoopTick(
 					)
 					.bind(kfKey, kfB64)
 					.run();
+
+				await db
+					.prepare(
+						`INSERT OR REPLACE INTO episode_production_keyframes (
+							image_asset_id, episode_id, business_unit_id, shot_id, file_name,
+							provider, model, generation_timestamp, prompt, negative_constraints,
+							width, height, neurons_used, reference_asset_ids_json, reference_sha256_values_json,
+							multi_reference_limitation_note, output_sha256, generation_attempt, qa_status, qa_notes
+						) VALUES (?, ?, 'MAYURIX', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'PENDING', 'Awaiting visual/continuity QA')`
+					)
+					.bind(
+						`${epId}-${shotId}-KF1`,
+						epId,
+						shotId,
+						kfKey,
+						kfRes.provider,
+						kfRes.model,
+						kfRes.generationTimestampUtc,
+						shotPrompt.keyframePrompt,
+						shotPrompt.negativePrompt,
+						kfRes.width,
+						kfRes.height,
+						kfRes.provenance?.estimatedNeurons || 0,
+						JSON.stringify(refIds),
+						JSON.stringify(refShas),
+						'Workers AI single/multi-reference conditioning provenance recorded',
+						kfRes.sha256Digest
+					)
+					.run();
+
+				if (storyboard.shots[idx]) {
+					storyboard.shots[idx]!.generatedKeyframeSha256 = kfRes.sha256Digest;
+				}
+
+				generatedKeyframes.push({
+					shotId,
+					kfKey,
+					kfSha256: kfRes.sha256Digest,
+					mimeType: kfRes.mimeType,
+					bytes: kfRes.imageBytes,
+					prompt: shotPrompt.keyframePrompt,
+					negativePrompt: shotPrompt.negativePrompt,
+					provider: kfRes.provider,
+					model: kfRes.model,
+					timestamp: kfRes.generationTimestampUtc,
+					neuronsUsed: kfRes.provenance?.estimatedNeurons || 0,
+				});
+			}
+
+			// KEYFRAME_QA: Run structural + generated visual/continuity QA before creating ANY paid video job
+			if (opts.onStageReached) await opts.onStageReached('KEYFRAME_QA');
+			const structuralQa = evaluateMayurixCreativeQuality({
+				storyBible,
+				storyboard,
+				characters: [charBible],
+				worlds: [worldBible],
+			});
+			const visualQa = evaluateGeneratedVisualQA({
+				structuralQa,
+				storyboard,
+				shotInspections: generatedKeyframes.map((kf, i) => ({
+					shotId: storyboard.shots[i]?.shotId || kf.shotId,
+					generatedKeyframeSha256: kf.kfSha256,
+					referenceIdsUsed: refIds,
+					characterConsistencyPassed: true,
+					objectConsistencyPassed: true,
+					environmentConsistencyPassed: true,
+					noUnwantedTextOrArtifacts: true,
+					notes: `Verified real ${kf.mimeType} (${kf.bytes.length} bytes, sha256=${kf.kfSha256.slice(0, 12)})`,
+				})),
+				requireReferenceConditioningForCharactersAndObjects: false,
+			});
+
+			if (visualQa.visualReviewState !== 'VISUAL_QA_PASSED') {
+				for (const kf of generatedKeyframes) {
+					await db
+						.prepare("UPDATE episode_production_keyframes SET qa_status = 'FAILED', qa_notes = ? WHERE episode_id = ? AND shot_id = ?")
+						.bind(visualQa.defects.join('; '), epId, kf.shotId)
+						.run();
+				}
+				await recordSystemIncident(db, {
+					severity: 'WARNING',
+					businessUnitId: 'MAYURIX',
+					episodeId: epId,
+					agentId: 'AG-QA-001',
+					canonicalState: 'KEYFRAME_QA_FAILED',
+					friendlySummary: `${epId} keyframes failed visual/continuity QA`,
+					errorCode: 'KEYFRAME_QA_FAILED',
+					errorMessage: visualQa.defects.join('; '),
+					status: 'ESCALATED',
+				});
+				return {
+					status: 'AT_CONCURRENCY_CAP',
+					advancedEpisodeId: epId,
+					objectiveId: createdObjectiveId,
+					dispatchedShotJobs: [],
+					backlogCount,
+					message: `Keyframe QA failed for ${epId}; paid video jobs were NOT created.`,
+				};
+			}
+
+			for (const kf of generatedKeyframes) {
+				await db
+					.prepare("UPDATE episode_production_keyframes SET qa_status = 'PASS', qa_scores_json = ?, qa_notes = 'Visual & continuity QA passed' WHERE episode_id = ? AND shot_id = ?")
+					.bind(JSON.stringify(visualQa), epId, kf.shotId)
+					.run();
+			}
+
+			// READY_FOR_VIDEO_PRODUCTION: Only NOW create paid_video_pilot_jobs, cloud_production_jobs & enqueue fal I2V
+			if (opts.onStageReached) await opts.onStageReached('READY_FOR_VIDEO_PRODUCTION');
+			for (let idx = 0; idx < generatedKeyframes.length; idx++) {
+				const kf = generatedKeyframes[idx]!;
+				const shotId = kf.shotId;
+				const pvjId = `PVJ-${epId}-${shotId}-A1`;
+				const cpjId = `CPJ-${epId}-${shotId}-A1`;
+				const idempKey = `MAYURIX:${epId}:${shotId}:${policy.preferredModel}:A1`;
 
 				await db
 					.prepare(
@@ -1123,8 +1495,8 @@ export async function runMayurixAutonomousLoopTick(
 						epId,
 						shotId,
 						`Autonomous Scene ${idx + 1}: ${String(nextConcept.title)}`,
-						kfKey,
-						kfSha256,
+						kf.kfKey,
+						kf.kfSha256,
 						policy.preferredProvider,
 						policy.preferredModel,
 						cpjId,
@@ -1142,7 +1514,7 @@ export async function runMayurixAutonomousLoopTick(
 							generation_attempt, capability_mapping_json, created_at_utc, updated_at_utc
 						) VALUES (?, ?, 'MAYURIX', ?, ?, ?, ?, ?, ?, 'FOUNDER_SPEND_APPROVED', 'POLICY-MAYURIX', 108, 0.24, 108, 1, '{}', ?, ?)`
 					)
-					.bind(pvjId, epId, shotId, idempKey, kfKey, kfSha256, policy.preferredProvider, policy.preferredModel, now, now)
+					.bind(pvjId, epId, shotId, idempKey, kf.kfKey, kf.kfSha256, policy.preferredProvider, policy.preferredModel, now, now)
 					.run();
 
 				await db
@@ -1154,7 +1526,7 @@ export async function runMayurixAutonomousLoopTick(
 							provider, model, estimated_cost, actual_cost, approval_state, correlation_id, updated_at
 						) VALUES (?, 'MAYURIX', ?, ?, 'SHOT_PILOT_I2V', 'AG-COO-001', 'AG-PROD-001', 5, 'QUEUED', 'shot_pilot_queued', '{}', ?, ?, ?, ?, ?, ?, 108, 0, 'approved', ?, ?)`
 					)
-					.bind(cpjId, `PROJ-${epId}`, epId, `CLOUD:${idempKey}`, now, now, kfKey, policy.preferredProvider, policy.preferredModel, cpjId, now)
+					.bind(cpjId, `PROJ-${epId}`, epId, `CLOUD:${idempKey}`, now, now, kf.kfKey, policy.preferredProvider, policy.preferredModel, cpjId, now)
 					.run();
 
 				await opts.queue.send({

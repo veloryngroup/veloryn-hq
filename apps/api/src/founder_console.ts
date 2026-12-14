@@ -22,6 +22,7 @@ import {
 	getDiagnosticsSnapshot,
 	getOperatingPolicy,
 	humanizeStatus,
+	MIN_VALID_KEYFRAME_BYTES,
 	recordSystemIncident,
 	requestEpisodeAssembly,
 	writeDiagnosticLog,
@@ -985,6 +986,69 @@ export async function processShotPilotQueueMessage(
 			.bind(now, payload.episodeId, payload.shotId)
 			.run();
 		return { success: false, status: 'FAILED', error: 'CANONICAL_KEYFRAME_NOT_FOUND' };
+	}
+
+	// Anti-fabrication guard: reject synthetic/placeholder headers, corrupted bytes, SHA mismatch, or missing keyframe QA
+	const isJpegHeader = keyframe.bytes.length >= 3 && keyframe.bytes[0] === 0xff && keyframe.bytes[1] === 0xd8 && keyframe.bytes[2] === 0xff;
+	const isPngHeader =
+		keyframe.bytes.length >= 8 &&
+		keyframe.bytes[0] === 0x89 &&
+		keyframe.bytes[1] === 0x50 &&
+		keyframe.bytes[2] === 0x4e &&
+		keyframe.bytes[3] === 0x47;
+	const actualKfDigest = await crypto.subtle.digest('SHA-256', new Uint8Array(keyframe.bytes));
+	const actualKfSha = Array.from(new Uint8Array(actualKfDigest))
+		.map((b) => b.toString(16).padStart(2, '0'))
+		.join('');
+	const kfMeta = await db
+		.prepare('SELECT episode_id, shot_id, sha256 FROM canonical_media_assets WHERE asset_key = ?')
+		.bind(String(shot.keyframe_asset_key))
+		.first<{ episode_id?: string; shot_id?: string; sha256?: string }>()
+		.catch(() => null);
+
+	if (
+		(!isJpegHeader && !isPngHeader) ||
+		(payload.autonomousMode &&
+			(actualKfSha !== String(shot.keyframe_sha256) ||
+				keyframe.bytes.length < MIN_VALID_KEYFRAME_BYTES ||
+				(kfMeta && (kfMeta.episode_id !== payload.episodeId || kfMeta.shot_id !== payload.shotId || kfMeta.sha256 !== actualKfSha)))) ||
+		(!payload.autonomousMode &&
+			kfMeta &&
+			(kfMeta.shot_id !== payload.shotId || kfMeta.sha256 !== String(shot.keyframe_sha256)))
+	) {
+		const errMsg = `Rejected source keyframe ${String(shot.keyframe_asset_key)} (${keyframe.bytes.length} bytes, sha=${actualKfSha.slice(0, 12)})`;
+		await db
+			.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', error_code = 'INVALID_OR_PLACEHOLDER_KEYFRAME_ASSET', error_message = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+			.bind(errMsg, now, payload.episodeId, payload.shotId)
+			.run();
+		await recordSystemIncident(db, {
+			severity: 'ERROR',
+			businessUnitId: 'MAYURIX',
+			episodeId: payload.episodeId,
+			jobId: payload.jobId,
+			agentId: 'AG-QA-001',
+			canonicalState: 'FAILED',
+			friendlySummary: `${payload.episodeId} ${payload.shotId} blocked by anti-fabrication keyframe guard`,
+			errorCode: 'INVALID_OR_PLACEHOLDER_KEYFRAME_ASSET',
+			errorMessage: errMsg,
+			status: 'ESCALATED',
+		});
+		return { success: false, status: 'FAILED', error: 'INVALID_OR_PLACEHOLDER_KEYFRAME_ASSET' };
+	}
+
+	if (payload.autonomousMode) {
+		const kfProv = await db
+			.prepare("SELECT qa_status, output_sha256, provider, model FROM episode_production_keyframes WHERE episode_id = ? AND shot_id = ? AND qa_status = 'PASS'")
+			.bind(payload.episodeId, payload.shotId)
+			.first<{ qa_status?: string; output_sha256?: string; provider?: string; model?: string }>()
+			.catch(() => null);
+		if (!kfProv || kfProv.output_sha256 !== actualKfSha || !kfProv.provider || !kfProv.model) {
+			await db
+				.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', error_code = 'KEYFRAME_PROVENANCE_OR_QA_MISSING', updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+				.bind(now, payload.episodeId, payload.shotId)
+				.run();
+			return { success: false, status: 'FAILED', error: 'KEYFRAME_PROVENANCE_OR_QA_MISSING' };
+		}
 	}
 
 	// Submit only if kind === 'shot_pilot_generation' AND still in FOUNDER_SPEND_APPROVED;
