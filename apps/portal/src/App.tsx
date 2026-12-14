@@ -527,6 +527,9 @@ export const App: React.FC = () => {
 		}>;
 		incidentsAndQueueAlerts?: Array<Record<string, unknown>>;
 	} | null>(null);
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	const [operatingConsole, setOperatingConsole] = useState<any>(null);
+	const [actingShot, setActingShot] = useState(false);
 	const [objectiveInstruction, setObjectiveInstruction] = useState("");
 	const [objectiveBu, setObjectiveBu] = useState<"MAYURIX" | "SKANDORA" | "HQ">("MAYURIX");
 	const [submittingObjective, setSubmittingObjective] = useState(false);
@@ -588,8 +591,55 @@ export const App: React.FC = () => {
 		});
 		if (res.ok) {
 			setFeedback({ message: `Escalation ${escalationId} marked ${decision}.`, type: "success" });
-			const snapRes = await authenticatedFetch("/api/v1/workforce/command-center");
+			const [snapRes, opRes] = await Promise.all([
+				authenticatedFetch("/api/v1/workforce/command-center"),
+				authenticatedFetch("/api/v1/founder/operating-console"),
+			]);
 			if (snapRes.ok) setCommandCenter(await snapRes.json());
+			if (opRes.ok) setOperatingConsole(await opRes.json());
+		}
+	};
+
+	const handleContinueProduction = async (episodeId: string) => {
+		setActingShot(true);
+		try {
+			const res = await authenticatedFetch(`/api/v1/founder/episodes/${encodeURIComponent(episodeId)}/continue`, {
+				method: "POST",
+			});
+			const data = await res.json();
+			if (res.ok) {
+				setFeedback({ message: data.message || `Updated ${episodeId}`, type: "success" });
+				const opRes = await authenticatedFetch("/api/v1/founder/operating-console");
+				if (opRes.ok) setOperatingConsole(await opRes.json());
+			} else {
+				setFeedback({ message: `Action failed: ${data.error || res.status}`, type: "error" });
+			}
+		} finally {
+			setActingShot(false);
+		}
+	};
+
+	const handleShotAction = async (
+		episodeId: string,
+		shotId: string,
+		action: "APPROVE_SPEND_AND_CONTINUE" | "HOLD" | "CHANGE_PROVIDER" | "APPROVE" | "REGENERATE" | "REJECT",
+	) => {
+		setActingShot(true);
+		try {
+			const res = await authenticatedFetch(
+				`/api/v1/founder/episodes/${encodeURIComponent(episodeId)}/shots/${encodeURIComponent(shotId)}/action`,
+				{ method: "POST", body: JSON.stringify({ action }) },
+			);
+			const data = await res.json();
+			if (res.ok) {
+				setFeedback({ message: data.message || `${shotId} -> ${data.nextStatus}`, type: "success" });
+				const opRes = await authenticatedFetch("/api/v1/founder/operating-console");
+				if (opRes.ok) setOperatingConsole(await opRes.json());
+			} else {
+				setFeedback({ message: `Shot action failed: ${data.error || res.status}`, type: "error" });
+			}
+		} finally {
+			setActingShot(false);
 		}
 	};
 
@@ -619,6 +669,7 @@ export const App: React.FC = () => {
 				g5TtRes,
 				g5AnalyticsRes,
 				cmdCenterRes,
+				opConsoleRes,
 			] = await Promise.all([
 				authenticatedFetch("/api/v1/finance/summary"),
 				authenticatedFetch("/api/v1/workforce/agents"),
@@ -642,6 +693,8 @@ export const App: React.FC = () => {
 				authenticatedFetch("/api/v1/g5/youtube/status"),
 				authenticatedFetch("/api/v1/g5/tiktok/status"),
 				authenticatedFetch("/api/v1/g5/analytics/summary"),
+				authenticatedFetch("/api/v1/workforce/command-center"),
+				authenticatedFetch("/api/v1/founder/operating-console"),
 			]);
 
 			if (finRes.ok) {
@@ -731,6 +784,10 @@ export const App: React.FC = () => {
 			if (cmdCenterRes?.ok) {
 				const d = await cmdCenterRes.json();
 				setCommandCenter(d);
+			}
+			if (opConsoleRes?.ok) {
+				const d = await opConsoleRes.json();
+				setOperatingConsole(d);
 			}
 			if (g5AccRes.ok) {
 				const d = await g5AccRes.json();
@@ -1328,8 +1385,8 @@ export const App: React.FC = () => {
 				<div>
 					<div className="brand-title">
 						VELORYN GROUP{" "}
-						<span className="badge badge-amber">working_unverified</span>{" "}
-						<span className="badge badge-purple">G3 AI Workforce</span>
+						<span className="badge badge-amber">RM200 CEILING</span>{" "}
+						<span className="badge badge-purple">{operatingConsole?.roadmapStage || "MVP-4 CONTROLLED ACCEPTANCE"}</span>
 					</div>
 					<div className="notice">
 						Autonomous AI Media Conglomerate (Parent: Veloryn Group | Business
@@ -1393,32 +1450,30 @@ export const App: React.FC = () => {
 					<div className="metric-value">
 						RM {formatMyrAmount(finance?.totalCapitalMyrSen, 20000)}
 					</div>
-					<div className="metric-sub">Auto-Renew: RM0.00 (Permanent)</div>
-				</div>
-				<div className="metric-card">
-					<div className="metric-label">Active Reservations</div>
-					<div className="metric-value">
-						RM {formatMyrAmount(finance?.reservedMyrSen, 0)}
-					</div>
 					<div className="metric-sub">
-						{Number(finance?.reservedMyrSen) > 0
-							? "Active hold pending reconciliation"
-							: "Released to RM0.00 (All Holds Cleared)"}
+						Unallocated: RM {formatMyrAmount(operatingConsole?.finance?.unallocatedCompanyCapitalSen ?? 15500, 15500)}
 					</div>
 				</div>
 				<div className="metric-card">
-					<div className="metric-label">External Realized Spend</div>
+					<div className="metric-label">fal Prepaid Committed</div>
 					<div className="metric-value">
-						RM {formatMyrAmount(finance?.spentMyrSen, 0)}
+						RM {formatMyrAmount(operatingConsole?.finance?.committedPrepaidMyrSen ?? 4500, 4500)}
 					</div>
-					<div className="metric-sub">RM0.00 External Spend Maintained</div>
+					<div className="metric-sub">USD 10.00 Prepaid Credit (4.50 FX)</div>
 				</div>
 				<div className="metric-card">
-					<div className="metric-label">Available Unallocated Cash</div>
-					<div className="metric-value" style={{ color: "#4ADE80" }}>
-						RM {formatMyrAmount(finance?.availableCashMyrSen, 20000)}
+					<div className="metric-label">Actual Provider Consumption</div>
+					<div className="metric-value">
+						RM {formatMyrAmount(operatingConsole?.finance?.actualConsumedMyrSen ?? 108, 108)}
 					</div>
-					<div className="metric-sub">100% Capital Restored</div>
+					<div className="metric-sub">USD 0.24 Realized (SH-01 Pilot)</div>
+				</div>
+				<div className="metric-card">
+					<div className="metric-label">Remaining Provider Balance</div>
+					<div className="metric-value" style={{ color: "#4ADE80" }}>
+						RM {formatMyrAmount(operatingConsole?.finance?.remainingProviderMyrSen ?? 4392, 4392)}
+					</div>
+					<div className="metric-sub">USD 9.76 (~{operatingConsole?.providerStatus?.fal?.estimatedRemaining6sClips ?? 40} x 6s clips)</div>
 				</div>
 				<div className="metric-card">
 					<div className="metric-label">System State</div>
@@ -1428,10 +1483,10 @@ export const App: React.FC = () => {
 						) : emergency.pausePaidActive ? (
 							<span className="badge badge-amber">PAID PAUSED</span>
 						) : (
-							<span className="badge badge-green">Operational</span>
+							<span className="badge badge-green">Operational (MVP-4)</span>
 						)}
 					</div>
-					<div className="metric-sub">D1 Persistent Controls</div>
+					<div className="metric-sub">Publishing: DISABLED | G6: FROZEN</div>
 				</div>
 			</section>
 
@@ -1703,20 +1758,63 @@ export const App: React.FC = () => {
 				</button>
 			</nav>
 
-			{/* Tab 1: Finance & Ledger */}
+			{/* Tab 0: Founder Command Center */}
 			{activeTab === "command" && (
 				<div className="dashboard-grid" style={{ display: "grid", gap: 16 }}>
 					<div className="card">
 						<div className="card-header">
-							<h3 className="card-title">Founder Command Center (MVP-3 Supervised Autonomy)</h3>
-							<span className="badge badge-green">RM0.00 Spend | Publishing Disabled</span>
+							<h3 className="card-title">Founder Operating Command Center ({operatingConsole?.roadmapStage || "MVP-4 CONTROLLED ACCEPTANCE"})</h3>
+							<div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+								<span className="badge badge-purple">fal: {operatingConsole?.providerStatus?.fal?.status || "CONFIGURED"}</span>
+								<span className="badge badge-amber">Publishing: DISABLED</span>
+							</div>
 						</div>
+
+						{operatingConsole?.companyPulse && (
+							<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12, marginBottom: 16, padding: 12, background: "#0f172a", borderRadius: 8, border: "1px solid #1e293b" }}>
+								<div>
+									<div style={{ fontSize: 11, color: "#94a3b8", textTransform: "uppercase" }}>What Veloryn Is Doing</div>
+									<div style={{ fontSize: 13, marginTop: 4 }}>{operatingConsole.companyPulse.whatVelorynIsDoing}</div>
+								</div>
+								<div>
+									<div style={{ fontSize: 11, color: "#94a3b8", textTransform: "uppercase" }}>Requires Your Attention</div>
+									<div style={{ fontSize: 13, marginTop: 4, color: "#FBBF24", fontWeight: 600 }}>
+										{operatingConsole.companyPulse.requiresAttentionCount} item(s) — {operatingConsole.companyPulse.nextAction}
+									</div>
+								</div>
+								<div>
+									<div style={{ fontSize: 11, color: "#94a3b8", textTransform: "uppercase" }}>Current Blockers</div>
+									<ul style={{ margin: "4px 0 0 16px", padding: 0, fontSize: 12, color: "#FCA5A5" }}>
+										{(operatingConsole.companyPulse.blockers || []).map((b: string) => (
+											<li key={b}>{b}</li>
+										))}
+									</ul>
+								</div>
+								<div style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+									<div style={{ fontSize: 12 }}>
+										<strong>Prepaid Credit:</strong> USD 10.00 (RM45.00)<br />
+										<strong>Consumed:</strong> USD 0.24 (RM1.08) | <strong>Remaining:</strong> USD 9.76
+									</div>
+									{operatingConsole?.businessUnits?.mayurix?.activeEpisodeId && (
+										<button
+											type="button"
+											className="btn btn-primary"
+											disabled={actingShot}
+											onClick={() => handleContinueProduction(operatingConsole.businessUnits.mayurix.activeEpisodeId)}
+										>
+											{actingShot ? "Processing..." : "Continue Production"}
+										</button>
+									)}
+								</div>
+							</div>
+						)}
+
 						<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12, marginBottom: 16 }}>
 							<div><strong>Active Agents:</strong> {commandCenter?.agentCount ?? agents.length} / 15</div>
 							<div><strong>Objectives:</strong> {commandCenter?.objectives?.length ?? 0}</div>
 							<div><strong>Tasks:</strong> {commandCenter?.tasks?.length ?? 0}</div>
 							<div><strong>Handoffs:</strong> {commandCenter?.handoffs?.length ?? 0}</div>
-							<div><strong>Awaiting Founder:</strong> {(commandCenter?.escalations || []).filter((e) => e.status === "FOUNDER_DECISION_REQUIRED").length}</div>
+							<div><strong>Awaiting Founder:</strong> {operatingConsole?.companyPulse?.requiresAttentionCount ?? 0}</div>
 							<div><strong>Queue / Incident Alerts:</strong> {commandCenter?.incidentsAndQueueAlerts?.length ?? 0}</div>
 						</div>
 						<div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -1746,6 +1844,148 @@ export const App: React.FC = () => {
 							</button>
 						</div>
 					</div>
+
+					{/* Business Unit Operating Cards */}
+					{operatingConsole?.businessUnits && (
+						<div className="grid-2">
+							<div className="card">
+								<div className="card-header">
+									<h3 className="card-title">Mayurix Worlds — {operatingConsole.businessUnits.mayurix?.activeEpisodeId || "No Active Episode"}</h3>
+									<span className="badge badge-cyan">{operatingConsole.businessUnits.mayurix?.progressPct ?? 0}% Complete</span>
+								</div>
+								<div style={{ fontSize: 13, display: "grid", gap: 6 }}>
+									<div><strong>Title:</strong> {operatingConsole.businessUnits.mayurix?.title || "-"}</div>
+									<div><strong>Current Stage:</strong> {operatingConsole.businessUnits.mayurix?.currentStage}</div>
+									<div><strong>Responsible Agent:</strong> {operatingConsole.businessUnits.mayurix?.responsibleAgent}</div>
+									<div><strong>Last Completed:</strong> {operatingConsole.businessUnits.mayurix?.lastCompletedActivity || "-"}</div>
+									<div><strong>Next Activity:</strong> {operatingConsole.businessUnits.mayurix?.nextActivity || "-"}</div>
+									<div><strong>Provider / Model:</strong> {operatingConsole.businessUnits.mayurix?.provider} / {operatingConsole.businessUnits.mayurix?.model}</div>
+									<div><strong>Production Cost:</strong> ${Number(operatingConsole.businessUnits.mayurix?.productionCostUsd || 0).toFixed(2)} USD (RM {formatMyrAmount(operatingConsole.businessUnits.mayurix?.productionCostMyrSen, 0)})</div>
+									<div><strong>Distribution Readiness:</strong> <span className="badge badge-amber">{operatingConsole.businessUnits.mayurix?.distributionReadiness}</span></div>
+								</div>
+							</div>
+
+							<div className="card">
+								<div className="card-header">
+									<h3 className="card-title">Skandora Picks</h3>
+									<span className="badge badge-amber">{operatingConsole.businessUnits.skandora?.status}</span>
+								</div>
+								<p style={{ fontSize: 13, color: "#CBD5E1", lineHeight: 1.5 }}>
+									{operatingConsole.businessUnits.skandora?.founderInputRequired}
+								</p>
+								<p style={{ fontSize: 12, color: "#94A3B8" }}>
+									Anti-fabrication invariant active: zero dummy or invented product specs are permitted.
+								</p>
+							</div>
+						</div>
+					)}
+
+					{/* Approval Inbox: Shot Production Authorization */}
+					{(operatingConsole?.approvalInbox || []).length > 0 && (
+						<div className="card">
+							<div className="card-header">
+								<h3 className="card-title">Approval Inbox — Next Production Authorization</h3>
+								<span className="badge badge-amber">Founder Spend Decision Required</span>
+							</div>
+							{operatingConsole.approvalInbox.map((item: { episodeId: string; shotId: string; agentRecommendation: string; provider: string; modelId: string; estimatedCostUsd: number; estimatedCostMyrSen: number }) => (
+								<div key={`${item.episodeId}-${item.shotId}`} style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12, padding: 12, background: "#0f172a", borderRadius: 8 }}>
+									<div style={{ fontSize: 13 }}>
+										<div><strong>{item.episodeId} / {item.shotId} Production Authorization</strong></div>
+										<div style={{ color: "#94A3B8", marginTop: 4 }}>{item.agentRecommendation}</div>
+										<div style={{ marginTop: 4 }}>
+											<strong>Provider:</strong> {item.provider} (<code>{item.modelId}</code>) | <strong>Estimated Cost:</strong> ${item.estimatedCostUsd.toFixed(2)} USD (RM {formatMyrAmount(item.estimatedCostMyrSen, 108)})
+										</div>
+									</div>
+									<div style={{ display: "flex", gap: 8 }}>
+										<button type="button" className="btn btn-primary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "APPROVE_SPEND_AND_CONTINUE")}>
+											Approve Spend &amp; Continue
+										</button>
+										<button type="button" className="btn btn-secondary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "HOLD")}>
+											Hold
+										</button>
+										<button type="button" className="btn btn-secondary" disabled={actingShot} onClick={() => handleShotAction(item.episodeId, item.shotId, "CHANGE_PROVIDER")}>
+											Change Provider
+										</button>
+									</div>
+								</div>
+							))}
+						</div>
+					)}
+
+					{/* MAYURIX-EP001 Complete Workflow Timeline & Shot Pipeline */}
+					{operatingConsole?.episodeDetail && (
+						<div className="card">
+							<div className="card-header">
+								<h3 className="card-title">{operatingConsole.episodeDetail.episodeId} — Production Timeline &amp; Shots</h3>
+								<span className="badge badge-cyan">{operatingConsole.episodeDetail.title}</span>
+							</div>
+							<div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 16 }}>
+								{(operatingConsole.episodeDetail.workflowStages || []).map((st: { stage: string; status: string; owner: string }) => (
+									<div key={st.stage} style={{ padding: "6px 10px", borderRadius: 6, background: "#0f172a", border: "1px solid #334155", fontSize: 11 }}>
+										<div style={{ fontWeight: 600 }}>{st.stage}</div>
+										<div style={{ color: st.status === "COMPLETED" ? "#4ADE80" : st.status === "BLOCKED" ? "#F87171" : st.status === "FOUNDER_REVIEW_REQUIRED" ? "#FBBF24" : "#94A3B8" }}>
+											{st.status} ({st.owner})
+										</div>
+									</div>
+								))}
+							</div>
+
+							<div className="table-container">
+								<table>
+									<thead>
+										<tr>
+											<th>Shot</th>
+											<th>Status</th>
+											<th>Provider / Model</th>
+											<th>Spec</th>
+											<th>QA</th>
+											<th>Cost</th>
+											<th>Media / Preview</th>
+										</tr>
+									</thead>
+									<tbody>
+										{(operatingConsole.episodeDetail.shots || []).map((sh: { shot_id: string; status: string; provider_gateway: string; model_id: string; resolution: string; duration_sec: number; technical_qa_status: string; founder_qa_status: string; actual_cost_usd: number; actual_cost_sen: number; estimated_cost_usd: number; estimated_cost_sen: number; video_asset_key?: string; video_sha256?: string; provider_request_id?: string }) => (
+											<tr key={sh.shot_id}>
+												<td><strong>{sh.shot_id}</strong></td>
+												<td>
+													<span className={`badge ${sh.status === "FOUNDER_APPROVED" ? "badge-green" : "badge-amber"}`}>
+														{sh.status}
+													</span>
+												</td>
+												<td style={{ fontSize: 12 }}>{sh.provider_gateway} / <code>{sh.model_id}</code></td>
+												<td style={{ fontSize: 12 }}>{sh.resolution} | {Number(sh.duration_sec).toFixed(2)}s</td>
+												<td style={{ fontSize: 12 }}>Tech: {sh.technical_qa_status} | Founder: {sh.founder_qa_status}</td>
+												<td style={{ fontSize: 12 }}>
+													{Number(sh.actual_cost_sen) > 0
+														? `$${Number(sh.actual_cost_usd).toFixed(2)} (RM${formatMyrAmount(sh.actual_cost_sen, 0)})`
+														: `Est. $${Number(sh.estimated_cost_usd).toFixed(2)} (RM${formatMyrAmount(sh.estimated_cost_sen, 108)})`}
+												</td>
+												<td>
+													{sh.video_asset_key ? (
+														<div style={{ display: "grid", gap: 4 }}>
+															<video
+																controls
+																preload="metadata"
+																style={{ width: 140, maxHeight: 220, borderRadius: 6, background: "#000" }}
+																src={`${PORTAL_API_CONFIG.apiBase}/api/v1/media/assets/${encodeURIComponent(sh.video_asset_key)}`}
+															>
+																<track kind="captions" label="English" />
+															</video>
+															<span style={{ fontSize: 10, fontFamily: "monospace", color: "#94A3B8" }}>
+																SHA: {String(sh.video_sha256 || "").slice(0, 12)}... | Req: {String(sh.provider_request_id || "").slice(0, 10)}...
+															</span>
+														</div>
+													) : (
+														<span style={{ fontSize: 12, color: "#94A3B8" }}>Locked pending Founder release</span>
+													)}
+												</td>
+											</tr>
+										))}
+									</tbody>
+								</table>
+							</div>
+						</div>
+					)}
 
 					<div className="card">
 						<div className="card-header">

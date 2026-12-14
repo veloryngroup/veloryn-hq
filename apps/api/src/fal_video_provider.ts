@@ -522,7 +522,7 @@ export async function authorizePaidVideoPilotSpend(
 	const now = new Date().toISOString();
 	const approvalId = `FAPV-${params.jobId}`;
 	const prevAudit = await db
-		.prepare('SELECT event_digest FROM audit_events ORDER BY id DESC LIMIT 1')
+		.prepare('SELECT event_digest FROM event_log ORDER BY rowid DESC LIMIT 1')
 		.first<{ event_digest?: string }>()
 		.catch(() => null);
 	const auditPrepared = await prepareAuditEventStatement(
@@ -539,7 +539,7 @@ export async function authorizePaidVideoPilotSpend(
 			outcome: 'SUCCESS',
 			reservedCostMyrSen: params.reservedBudgetSen,
 		},
-		prevAudit?.event_digest || 'GENESIS_AUDIT_CHAIN'
+		prevAudit?.event_digest || '0'.repeat(64)
 	);
 	await db.batch([
 		db

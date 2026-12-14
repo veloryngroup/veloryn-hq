@@ -169,6 +169,11 @@ import {
 	executeObjectivePipeline,
 	getFounderCommandCenterSnapshot,
 } from "./agent_workforce_runtime.js";
+import {
+	getFounderOperatingConsoleSnapshot,
+	handleFounderEpisodeShotAction,
+	readCanonicalMediaAsset,
+} from "./founder_console.js";
 
 const finance = new FinanceManager();
 let killSwitchActive = false;
@@ -181,6 +186,7 @@ const processedMessageKeys = new Set<string>();
 export interface Env extends AuthEnv, MonitoringEnv {
 	ENVIRONMENT: string;
 	STAGE?: string;
+	FAL_KEY?: string;
 	REQUIRE_APP_SESSION?: string;
 	GOOGLE_CLIENT_ID?: string;
 	CLOUDFLARE_ACCESS_AUD?: string;
@@ -600,6 +606,23 @@ export default {
 				}),
 				{ status: 403, headers },
 			);
+		}
+
+		const mediaAssetMatch = /^\/api\/v1\/media\/assets\/([A-Za-z0-9_.-]+)$/.exec(path);
+		if (mediaAssetMatch && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const assetKey = mediaAssetMatch[1] || "";
+			const asset = await readCanonicalMediaAsset(env.DB as D1Database, assetKey);
+			if (!asset) {
+				return new Response(JSON.stringify({ error: "MEDIA_ASSET_NOT_FOUND" }), { status: 404, headers });
+			}
+			const mediaHeaders = new Headers(headers);
+			mediaHeaders.set("Content-Type", asset.mimeType);
+			mediaHeaders.set("Content-Length", String(asset.bytes.byteLength));
+			mediaHeaders.set("ETag", `"${asset.sha256}"`);
+			mediaHeaders.set("Accept-Ranges", "bytes");
+			mediaHeaders.set("Cache-Control", "public, max-age=3600");
+			return new Response(asset.bytes.buffer as ArrayBuffer, { status: 200, headers: mediaHeaders });
 		}
 
 		// 6. Protected API Routes (Requires Authenticated Application Session)
@@ -2225,6 +2248,90 @@ export default {
 				decision: body.decision,
 				notes: body.notes,
 				actorId: auth.actorId,
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		// MVP-4 Founder Operating Console Unified Snapshot & Actions
+		if (path === "/api/v1/founder/operating-console" && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const snap = await getFounderOperatingConsoleSnapshot(env.DB as D1Database, {
+				FAL_KEY: env.FAL_KEY,
+				KILL_SWITCH_ACTIVE: emergency.killSwitchActive || killSwitchActive,
+				PUBLISHING_ENABLED: env.PUBLISHING_ENABLED,
+			});
+			return new Response(JSON.stringify(snap), { status: 200, headers });
+		}
+
+		const epContinueMatch = /^\/api\/v1\/founder\/episodes\/([^/]+)\/continue$/.exec(path);
+		if (epContinueMatch && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const episodeId = decodeURIComponent(epContinueMatch[1] || "");
+			const nextShot = await (env.DB as D1Database)
+				.prepare("SELECT * FROM episode_shot_pipeline WHERE episode_id = ? AND status = 'WAITING_FOR_FOUNDER_RELEASE' ORDER BY shot_id ASC LIMIT 1")
+				.bind(episodeId)
+				.first<Record<string, unknown>>();
+			if (!nextShot) {
+				return new Response(
+					JSON.stringify({
+						success: true,
+						episodeId,
+						nextAction: "NO_WAITING_SHOTS",
+						message: "No shots currently waiting for Founder release.",
+					}),
+					{ status: 200, headers }
+				);
+			}
+			const res = await handleFounderEpisodeShotAction(env.DB as D1Database, {
+				episodeId,
+				shotId: String(nextShot.shot_id),
+				action: "APPROVE_SPEND_AND_CONTINUE",
+				founderActorId: auth.actorId,
+			});
+			return new Response(
+				JSON.stringify({
+					...res,
+					episodeId,
+					shotId: String(nextShot.shot_id),
+					estimatedCostUsd: Number(nextShot.estimated_cost_usd),
+					estimatedCostSen: Number(nextShot.estimated_cost_sen),
+				}),
+				{ status: res.httpStatus, headers }
+			);
+		}
+
+		const shotActionMatch = /^\/api\/v1\/founder\/episodes\/([^/]+)\/shots\/([^/]+)\/action$/.exec(path);
+		if (shotActionMatch && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const episodeId = decodeURIComponent(shotActionMatch[1] || "");
+			const shotId = decodeURIComponent(shotActionMatch[2] || "");
+			const body = (await request.json().catch(() => null)) as {
+				action?: "APPROVE_SPEND_AND_CONTINUE" | "HOLD" | "CHANGE_PROVIDER" | "APPROVE" | "REGENERATE" | "REJECT";
+			} | null;
+			if (!body?.action) {
+				return new Response(JSON.stringify({ error: "MISSING_ACTION" }), { status: 400, headers });
+			}
+			const res = await handleFounderEpisodeShotAction(env.DB as D1Database, {
+				episodeId,
+				shotId,
+				action: body.action,
+				founderActorId: auth.actorId,
 			});
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}

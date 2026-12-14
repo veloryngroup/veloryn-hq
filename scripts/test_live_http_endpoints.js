@@ -89,6 +89,10 @@ import {
   decideFounderSh01Pilot,
 } from '../dist/apps/api/src/fal_video_provider.js';
 import {
+  upsertCanonicalMediaAsset,
+  importMayurixEp001CanonicalState,
+} from '../dist/apps/api/src/founder_console.js';
+import {
   buildMayurixCinematicShotPlan,
   buildMayurixVisualPrompt,
 } from '../dist/apps/api/src/shot_planner.js';
@@ -8824,6 +8828,120 @@ async function runTestSuite() {
     });
     if (!appRes.success || !sh02Unlocked.success) {
       throw new Error(`Expected APPROVE_SH01 to unlock SH-02: ${JSON.stringify({ appRes, sh02Unlocked })}`);
+    }
+  });
+
+  await assertCase('T-MVP4-CONSOLE-01: SH-01 canonical import & /api/v1/media/assets streaming without local paths', async () => {
+    await importMayurixEp001CanonicalState(d1Adapter, {
+      episodeId: 'MAYURIX-EP001',
+      title: 'Echoes of Eternity',
+      objectiveId: 'OBJ-MAYURIX-1797072954436-OIN',
+      founderObjective: 'Create the first original Mayurix Worlds short cinematic episode.',
+      story: { title: 'Echoes of Eternity', genre: 'Fantasy Drama' },
+      script: [{ scene: 1, timing: '0-6s', visualAction: 'Emma enters Elyria Library' }],
+      canonSummary: { character: { name: 'Emma' } },
+      shots: [
+        {
+          shotId: 'SH-01',
+          status: 'FOUNDER_APPROVED',
+          narrativePurpose: 'Establishment / Discovery Setup',
+          keyframeAssetKey: 'MAYURIX-EP001_SH-01.jpg',
+          keyframeSha256: '1bcd965d9c941b64d9fccf80608c7d8b0492b39ed4ecb57e4b0cf0b7faef169b',
+          videoAssetKey: 'MAYURIX-EP001_SH-01.mp4',
+          videoSha256: '8304602e1175817e528aca7a195f0ba0152de00816295248a08a0c1e1d53097e',
+          providerRequestId: '01a26fa2-c60b-7220-be4a-256ed2b3ea7f',
+          resolution: '768x1344',
+          durationSec: 6.58,
+          estimatedCostUsd: 0.24,
+          estimatedCostSen: 108,
+          actualCostUsd: 0.24,
+          actualCostSen: 108,
+          technicalQaStatus: 'PASS',
+          founderQaStatus: 'APPROVED',
+        },
+        {
+          shotId: 'SH-02',
+          status: 'WAITING_FOR_FOUNDER_RELEASE',
+          narrativePurpose: 'Discovery / Character Beat',
+          keyframeAssetKey: 'MAYURIX-EP001_SH-02.jpg',
+          keyframeSha256: 'c95a7016913890725cd7edbfe1f9390b26884b9ff6fa484a7abd257f2a735541',
+          resolution: '768P',
+          durationSec: 6,
+          estimatedCostUsd: 0.24,
+          estimatedCostSen: 108,
+          actualCostUsd: 0,
+          actualCostSen: 0,
+          technicalQaStatus: 'PENDING',
+          founderQaStatus: 'PENDING',
+        },
+      ],
+    });
+
+    const sampleMp4 = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+    await upsertCanonicalMediaAsset(d1Adapter, {
+      assetKey: 'MAYURIX-EP001_SH-01.mp4',
+      episodeId: 'MAYURIX-EP001',
+      shotId: 'SH-01',
+      mimeType: 'video/mp4',
+      sha256: '8304602e1175817e528aca7a195f0ba0152de00816295248a08a0c1e1d53097e',
+      bytes: sampleMp4,
+    });
+
+    const mediaRes = await fetch(`${BASE_URL}/api/v1/media/assets/MAYURIX-EP001_SH-01.mp4`);
+    if (mediaRes.status !== 200 || mediaRes.headers.get('content-type') !== 'video/mp4') {
+      throw new Error(`Expected canonical MP4 stream, got ${mediaRes.status}`);
+    }
+  });
+
+  await assertCase('T-MVP4-CONSOLE-02: Operating console snapshot reflects SH-01 history, fal $10 prepaid vs $0.24 consumed & Skandora blocker', async () => {
+    const res = await fetch(`${BASE_URL}/api/v1/founder/operating-console`, {
+      headers: { Authorization: `Bearer ${validFounderToken}` },
+    });
+    const body = await res.json();
+    const sh01 = (body.episodeDetail?.shots || []).find((s) => s.shot_id === 'SH-01');
+    const sh02 = (body.episodeDetail?.shots || []).find((s) => s.shot_id === 'SH-02');
+    if (
+      res.status !== 200 ||
+      body.roadmapStage !== 'MVP-4 CONTROLLED ACCEPTANCE' ||
+      sh01?.status !== 'FOUNDER_APPROVED' ||
+      sh01?.video_sha256 !== '8304602e1175817e528aca7a195f0ba0152de00816295248a08a0c1e1d53097e' ||
+      sh02?.status !== 'WAITING_FOR_FOUNDER_RELEASE' ||
+      body.finance?.committedPrepaidMyrSen !== 4500 ||
+      body.finance?.actualConsumedMyrSen !== 108 ||
+      body.finance?.remainingProviderMyrSen !== 4392 ||
+      body.businessUnits?.skandora?.status !== 'SKANDORA_REAL_PRODUCT_INPUT_REQUIRED'
+    ) {
+      throw new Error(`Unexpected operating console snapshot: ${JSON.stringify({ stage: body.roadmapStage, sh01, sh02, finance: body.finance, skandora: body.businessUnits?.skandora })}`);
+    }
+  });
+
+  await assertCase('T-MVP4-CONSOLE-03: Founder-only shot action & Continue Production require veloryn_app_session', async () => {
+    const unauthRes = await fetch(`${BASE_URL}/api/v1/founder/episodes/MAYURIX-EP001/shots/SH-02/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${validFounderToken}` },
+      body: JSON.stringify({ action: 'HOLD' }),
+    });
+    if (unauthRes.status !== 403) {
+      throw new Error(`Expected 403 without app session, got ${unauthRes.status}`);
+    }
+
+    const nonceRes = await fetch(`${BASE_URL}/api/v1/auth/nonce?client_id=test-google-client-id.apps.googleusercontent.com`);
+    const { nonce } = await nonceRes.json();
+    const tokenWithNonce = await createGoogleToken({ nonce });
+    const loginRes = await fetch(`${BASE_URL}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenWithNonce}` },
+    });
+    const founderAppToken = (await loginRes.json()).sessionToken;
+
+    const holdRes = await fetch(`${BASE_URL}/api/v1/founder/episodes/MAYURIX-EP001/shots/SH-02/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${founderAppToken}` },
+      body: JSON.stringify({ action: 'HOLD' }),
+    });
+    const holdBody = await holdRes.json();
+    if (holdRes.status !== 200 || holdBody.nextStatus !== 'HOLD') {
+      throw new Error(`Expected HOLD to succeed cleanly without calling fal: ${JSON.stringify(holdBody)}`);
     }
   });
 
