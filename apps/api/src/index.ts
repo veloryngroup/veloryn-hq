@@ -186,6 +186,7 @@ import {
 	getDiagnosticsSnapshot,
 	getOperatingPolicy,
 	recordSystemIncident,
+	requestEpisodeAssembly,
 	runMayurixAutonomousLoopTick,
 	submitEpisodeFounderDecision,
 	upsertOperatingPolicy,
@@ -426,7 +427,102 @@ export default {
 				request.headers,
 				rawBody,
 			);
+			if (cbRes.success && cbRes.job?.jobType === "EPISODE_ASSEMBLE" && cbRes.job.episodeId) {
+				const parsed = JSON.parse(rawBody) as {
+					finalAssetKey?: string;
+					outputSha256?: string;
+					byteSize?: number;
+					durationSec?: number;
+					audioPresent?: boolean;
+					resolution?: string;
+					ffprobeVerified?: boolean;
+				};
+				if (parsed.finalAssetKey && parsed.outputSha256) {
+					await completeEpisodeAssemblyInD1(env.DB as D1Database, {
+						episodeId: cbRes.job.episodeId,
+						finalAssetKey: parsed.finalAssetKey,
+						finalSha256: parsed.outputSha256,
+						durationSec: Number(parsed.durationSec || 24),
+						byteLength: Number(parsed.byteSize || 0),
+						audioPresent: parsed.audioPresent !== false,
+						resolution: parsed.resolution || "1080x1920",
+						ffprobeVerified: parsed.ffprobeVerified !== false,
+					});
+				}
+			}
 			return new Response(JSON.stringify(cbRes), { status: cbRes.httpStatus, headers });
+		}
+
+		if (path.startsWith("/api/v1/cloud/media/") && method === "GET") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const assetKey = decodeURIComponent(path.replace("/api/v1/cloud/media/", ""));
+			const hmacCheck = await verifyRenderHmacRequest(env.DB as D1Database, {
+				secret: env.RENDER_CALLBACK_SECRET,
+				method: "GET",
+				path,
+				jobId: assetKey,
+				timestampHeader: request.headers.get("X-Veloryn-Timestamp"),
+				nonceHeader: request.headers.get("X-Veloryn-Nonce"),
+				signatureHeader: request.headers.get("X-Veloryn-Signature"),
+				bodyText: "",
+			});
+			if (!hmacCheck.valid) {
+				return new Response(JSON.stringify({ error: hmacCheck.errorCode }), { status: hmacCheck.httpStatus, headers });
+			}
+			const media = await readCanonicalMediaAsset(env.DB as D1Database, assetKey);
+			if (!media) return new Response(JSON.stringify({ error: "MEDIA_ASSET_NOT_FOUND" }), { status: 404, headers });
+			return new Response(new Uint8Array(media.bytes) as unknown as BodyInit, {
+				status: 200,
+				headers: {
+					"Content-Type": media.mimeType,
+					"X-Veloryn-Sha256": media.sha256,
+					"Cache-Control": "no-store",
+				},
+			});
+		}
+
+		if (path === "/api/v1/cloud/media/chunk" && method === "POST") {
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const rawBody = await request.text();
+			const body = JSON.parse(rawBody || "{}") as {
+				assetKey?: string;
+				episodeId?: string;
+				shotId?: string;
+				mimeType?: string;
+				byteLength?: number;
+				sha256?: string;
+				chunkCount?: number;
+				chunkIndex?: number;
+				dataBase64?: string;
+			};
+			const hmacCheck = await verifyRenderHmacRequest(env.DB as D1Database, {
+				secret: env.RENDER_CALLBACK_SECRET,
+				method: "POST",
+				path,
+				jobId: body.assetKey || "CHUNK",
+				timestampHeader: request.headers.get("X-Veloryn-Timestamp"),
+				nonceHeader: request.headers.get("X-Veloryn-Nonce"),
+				signatureHeader: request.headers.get("X-Veloryn-Signature"),
+				bodyText: rawBody,
+			});
+			if (!hmacCheck.valid) {
+				return new Response(JSON.stringify({ error: hmacCheck.errorCode }), { status: hmacCheck.httpStatus, headers });
+			}
+			if (!body.assetKey || !body.episodeId || !body.shotId || !body.mimeType || !body.sha256 || !body.dataBase64) {
+				return new Response(JSON.stringify({ error: "INVALID_MEDIA_CHUNK_PAYLOAD" }), { status: 400, headers });
+			}
+			await upsertCanonicalMediaAssetChunk(env.DB as D1Database, {
+				assetKey: body.assetKey,
+				episodeId: body.episodeId,
+				shotId: body.shotId,
+				mimeType: body.mimeType,
+				byteLength: Number(body.byteLength || 0),
+				sha256: body.sha256,
+				chunkCount: Number(body.chunkCount || 1),
+				chunkIndex: Number(body.chunkIndex || 0),
+				dataBase64: body.dataBase64,
+			});
+			return new Response(JSON.stringify({ success: true }), { status: 200, headers });
 		}
 
 		const renderCallbackMatch = /^\/api\/v1\/g4\/render\/jobs\/([^/]+)\/callback$/.exec(path);
@@ -2479,18 +2575,15 @@ export default {
 			}
 			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
 			const episodeId = path.split("/")[5] || "";
-			const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-			if (!episodeId || !body?.finalAssetKey || !body?.finalSha256) {
-				return new Response(JSON.stringify({ error: "INVALID_ASSEMBLY_PAYLOAD" }), { status: 400, headers });
+			if (!episodeId) {
+				return new Response(JSON.stringify({ error: "EPISODE_ID_REQUIRED" }), { status: 400, headers });
 			}
-			const res = await completeEpisodeAssemblyInD1(env.DB as D1Database, {
+			const emergency = await getEmergencyControlsFromD1(env.DB as D1Database);
+			const res = await requestEpisodeAssembly(env.DB as D1Database, {
 				episodeId,
-				finalAssetKey: String(body.finalAssetKey),
-				finalSha256: String(body.finalSha256),
-				durationSec: Number(body.durationSec || 24),
-				byteLength: Number(body.byteLength || 0),
-				audioPresent: body.audioPresent !== false,
-				resolution: body.resolution ? String(body.resolution) : "1080x1920",
+				requestedByActorId: auth.actorId,
+				queue: env.VELORYN_JOBS as { send(msg: unknown): Promise<void> } | null,
+				killSwitchActive: emergency.killSwitchActive || killSwitchActive,
 			});
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}
@@ -2537,6 +2630,9 @@ export default {
 			const res = await runMayurixAutonomousLoopTick(env.DB as D1Database, {
 				triggerSource: "FOUNDER_TRIGGER",
 				killSwitchActive: emergency.killSwitchActive || killSwitchActive,
+				ai: env.AI as WorkerAiBinding | undefined,
+				queue: env.VELORYN_JOBS as { send(msg: unknown): Promise<void> } | null,
+				falKey: env.FAL_KEY,
 			});
 			return new Response(JSON.stringify({ success: true, ...res }), { status: 200, headers });
 		}
@@ -3531,6 +3627,9 @@ export default {
 				await runMayurixAutonomousLoopTick(env.DB as D1Database, {
 					triggerSource: "CRON",
 					killSwitchActive: emergency.killSwitchActive,
+					ai: env.AI as WorkerAiBinding | undefined,
+					queue: env.VELORYN_JOBS as { send(msg: unknown): Promise<void> } | null,
+					falKey: env.FAL_KEY,
 				});
 			} catch (err) {
 				console.warn("[CRON_DB_WARN]", err);

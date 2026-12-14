@@ -803,6 +803,8 @@ export async function dispatchGitHubMediaRunner(params: {
 	episodeId: string;
 	correlationId: string;
 	callbackUrl: string;
+	jobType?: string;
+	shotAssetKeysJson?: string;
 	fetchImpl?: typeof fetch;
 }): Promise<{ dispatched: boolean; httpStatus?: number; errorClass?: 'TRANSIENT' | 'PERMANENT'; errorCode?: string; errorSummary?: string }> {
 	if (!params.githubToken?.trim()) {
@@ -833,6 +835,8 @@ export async function dispatchGitHubMediaRunner(params: {
 					episode_id: params.episodeId,
 					correlation_id: params.correlationId,
 					callback_url: params.callbackUrl,
+					...(params.jobType ? { job_type: params.jobType } : {}),
+					...(params.shotAssetKeysJson ? { shot_asset_keys_json: params.shotAssetKeysJson } : {}),
 				},
 			}),
 		});
@@ -916,6 +920,8 @@ export async function processCloudProductionQueueMessage(
 		episodeId: msg.episodeId || claim.job.episodeId,
 		correlationId: msg.correlationId || claim.job.correlationId,
 		callbackUrl: options?.callbackUrl || 'https://veloryn-api.veloryn-hq.workers.dev/api/v1/cloud/runner/callback',
+		jobType: claim.job.jobType,
+		shotAssetKeysJson: claim.job.jobType === 'EPISODE_ASSEMBLE' ? claim.job.inputReference : undefined,
 		fetchImpl: options?.fetchImpl,
 	});
 

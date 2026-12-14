@@ -266,6 +266,28 @@ export function App() {
 		}
 	};
 
+	const handleRequestAssembly = async (episodeId: string) => {
+		setBusyAction("assemble");
+		setActionFeedback(null);
+		try {
+			const res = await fetch(`${API_BASE}/api/v1/founder/episodes/${encodeURIComponent(episodeId)}/assemble`, {
+				method: "POST",
+				credentials: "include",
+				headers: authHeaders({ "Content-Type": "application/json" }),
+				body: JSON.stringify({}),
+			});
+			const data = (await res.json()) as { success?: boolean; jobId?: string; error?: string };
+			if (res.ok && data.success) {
+				setActionFeedback({ tone: "green", text: `Off-laptop episode assembly dispatched (${data.jobId || ""}).` });
+				await refreshAll();
+			} else {
+				setActionFeedback({ tone: "red", text: data.error || "Assembly dispatch failed" });
+			}
+		} finally {
+			setBusyAction(null);
+		}
+	};
+
 	const handleRunLoopTick = async () => {
 		setBusyAction("loop-tick");
 		setActionFeedback(null);
@@ -631,6 +653,16 @@ export function App() {
 											>
 												{finalAsset ? "Watch & Inspect Episode" : "View Episode Journey"}
 											</button>
+											{!finalAsset && epDetail.canonicalStage === "READY_FOR_AUDIO_AND_EDITING" && (
+												<button
+													type="button"
+													className="vl-btn vl-btn-success"
+													disabled={Boolean(busyAction)}
+													onClick={() => handleRequestAssembly(epDetail.episodeId)}
+												>
+													Assemble Episode
+												</button>
+											)}
 										</div>
 									</div>
 								)}
@@ -928,16 +960,11 @@ export function App() {
 
 							{settingsSubTab === "policy" && policyForm && (
 								<div className="vl-card" style={{ maxWidth: 820 }}>
-									<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-										<div>
-											<h2 style={{ fontSize: 18, fontWeight: 800 }}>Mayurix Operating Policy</h2>
-											<p style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-												Episodes within these limits run autonomously without per-shot approvals.
-											</p>
-										</div>
-										<button type="button" className="vl-btn vl-btn-secondary" onClick={handleRunLoopTick} disabled={Boolean(busyAction)}>
-											Run Loop Check
-										</button>
+									<div style={{ marginBottom: 14 }}>
+										<h2 style={{ fontSize: 18, fontWeight: 800 }}>Mayurix Operating Policy</h2>
+										<p style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+											Episodes within these RM limits run autonomously via scheduled cron without per-shot approvals.
+										</p>
 									</div>
 									<form onSubmit={handleSavePolicy} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
 										<label style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 700, fontSize: 14 }}>
@@ -951,16 +978,16 @@ export function App() {
 										</label>
 										<div className="vl-grid-3">
 											<div>
-												<label htmlFor="pol-ep-sen" style={{ fontSize: 12, fontWeight: 600 }}>Max Spend / Episode (sen)</label>
-												<input id="pol-ep-sen" className="vl-input" type="number" value={policyForm.maxSpendPerEpisodeSen} onChange={(e) => setPolicyForm({ ...policyForm, maxSpendPerEpisodeSen: Number(e.target.value) })} />
+												<label htmlFor="pol-ep-rm" style={{ fontSize: 12, fontWeight: 600 }}>Max Spend / Episode (RM)</label>
+												<input id="pol-ep-rm" className="vl-input" type="number" step="0.50" min="1" value={(policyForm.maxSpendPerEpisodeSen / 100).toFixed(2)} onChange={(e) => setPolicyForm({ ...policyForm, maxSpendPerEpisodeSen: Math.round(Number(e.target.value || 0) * 100) })} />
 											</div>
 											<div>
-												<label htmlFor="pol-day-sen" style={{ fontSize: 12, fontWeight: 600 }}>Max Spend / Day (sen)</label>
-												<input id="pol-day-sen" className="vl-input" type="number" value={policyForm.maxSpendPerDaySen} onChange={(e) => setPolicyForm({ ...policyForm, maxSpendPerDaySen: Number(e.target.value) })} />
+												<label htmlFor="pol-day-rm" style={{ fontSize: 12, fontWeight: 600 }}>Max Spend / Day (RM)</label>
+												<input id="pol-day-rm" className="vl-input" type="number" step="0.50" min="1" value={(policyForm.maxSpendPerDaySen / 100).toFixed(2)} onChange={(e) => setPolicyForm({ ...policyForm, maxSpendPerDaySen: Math.round(Number(e.target.value || 0) * 100) })} />
 											</div>
 											<div>
-												<label htmlFor="pol-month-sen" style={{ fontSize: 12, fontWeight: 600 }}>Max Spend / Month (sen)</label>
-												<input id="pol-month-sen" className="vl-input" type="number" value={policyForm.maxSpendPerMonthSen} onChange={(e) => setPolicyForm({ ...policyForm, maxSpendPerMonthSen: Number(e.target.value) })} />
+												<label htmlFor="pol-month-rm" style={{ fontSize: 12, fontWeight: 600 }}>Max Spend / Month (RM)</label>
+												<input id="pol-month-rm" className="vl-input" type="number" step="1.00" min="1" value={(policyForm.maxSpendPerMonthSen / 100).toFixed(2)} onChange={(e) => setPolicyForm({ ...policyForm, maxSpendPerMonthSen: Math.round(Number(e.target.value || 0) * 100) })} />
 											</div>
 											<div>
 												<label htmlFor="pol-conc" style={{ fontSize: 12, fontWeight: 600 }}>Max Concurrent Episodes</label>
@@ -981,6 +1008,19 @@ export function App() {
 											</button>
 										</div>
 									</form>
+									<details style={{ marginTop: 18, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+										<summary style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-muted)", cursor: "pointer" }}>
+											Advanced / Diagnostic Controls
+										</summary>
+										<div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 12 }}>
+											<button type="button" className="vl-btn vl-btn-secondary" onClick={handleRunLoopTick} disabled={Boolean(busyAction)}>
+												Run Loop Check
+											</button>
+											<span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+												Normal autonomous operation runs automatically via scheduled cron &amp; queue events.
+											</span>
+										</div>
+									</details>
 								</div>
 							)}
 

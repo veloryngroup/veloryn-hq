@@ -23,6 +23,14 @@ on:
         description: 'Cloudflare Worker HMAC callback URL'
         required: false
         type: string
+      job_type:
+        description: 'Job type (e.g. EPISODE_ASSEMBLE)'
+        required: false
+        type: string
+      shot_asset_keys_json:
+        description: 'JSON array of canonical shot asset keys'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -59,6 +67,8 @@ jobs:
           EPISODE_ID: ${{ inputs.episode_id }}
           CORRELATION_ID: ${{ inputs.correlation_id }}
           CALLBACK_URL: ${{ inputs.callback_url }}
+          JOB_TYPE: ${{ inputs.job_type }}
+          SHOT_ASSET_KEYS_JSON: ${{ inputs.shot_asset_keys_json }}
           RENDER_CALLBACK_SECRET: ${{ secrets.RENDER_CALLBACK_SECRET }}
         run: node ./scripts/run_offlaptop_media_job.mjs
 

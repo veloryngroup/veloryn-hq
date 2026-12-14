@@ -8,6 +8,7 @@
 
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -100,12 +101,14 @@ import {
   getCanonicalFinanceProjection,
   getCanonicalEpisodeProjection,
   upsertOperatingPolicy,
+  requestEpisodeAssembly,
   completeEpisodeAssemblyInD1,
   submitEpisodeFounderDecision,
   runMayurixAutonomousLoopTick,
   recordSystemIncident,
   getDiagnosticsSnapshot,
 } from '../dist/apps/api/src/autonomous_operations.js';
+import { assembleEpisodeOffLaptop } from './run_offlaptop_media_job.mjs';
 import {
   buildMayurixCinematicShotPlan,
   buildMayurixVisualPrompt,
@@ -9455,18 +9458,77 @@ async function runTestSuite() {
     }
   });
 
-  await assertCase('T-FINAL-03: EP001 assembly, Final QA, Founder Episode Approval, Distribution Prep & Revision flow', async () => {
+  await assertCase('T-FINAL-03: Real FFmpeg EP001 assembly, ffprobe, suspense audio, canonical storage, derived provenance QA & Founder decision', async () => {
     const epId = 'MAYURIX-EP001-COMPLETE';
-    const asm = await completeEpisodeAssemblyInD1(d1Adapter, {
+
+    // 1. Fail-closed check: metadata-only registration without canonical_media_assets MUST fail
+    const missingAssetAsm = await completeEpisodeAssemblyInD1(d1Adapter, {
       episodeId: epId,
-      finalAssetKey: 'MAYURIX-EP001_FINAL.mp4',
+      finalAssetKey: 'MISSING_FINAL.mp4',
       finalSha256: 'a'.repeat(64),
-      durationSec: 24.2,
-      byteLength: 18400000,
+      durationSec: 24,
+      byteLength: 1000,
       audioPresent: true,
       resolution: '1080x1920',
     });
-    if (!asm.success || asm.qa?.status !== 'PASS') {
+    if (missingAssetAsm.success || missingAssetAsm.error !== 'FINAL_ASSET_NOT_IN_CANONICAL_STORAGE') {
+      throw new Error(`Expected FINAL_ASSET_NOT_IN_CANONICAL_STORAGE fail-closed check: ${JSON.stringify(missingAssetAsm)}`);
+    }
+
+    // 2. Dispatch off-laptop assembly job via requestEpisodeAssembly (no Founder-supplied metadata)
+    const dispatchedMsgs = [];
+    const reqAsm = await requestEpisodeAssembly(d1Adapter, {
+      episodeId: epId,
+      requestedByActorId: 'veloryngroup@gmail.com',
+      queue: { send: async (m) => { dispatchedMsgs.push(m); } },
+    });
+    if (!reqAsm.success || !reqAsm.jobId || dispatchedMsgs.length !== 1 || dispatchedMsgs[0].jobType !== 'EPISODE_ASSEMBLE') {
+      throw new Error(`Expected EPISODE_ASSEMBLE queue dispatch: ${JSON.stringify({ reqAsm, dispatchedMsgs })}`);
+    }
+
+    // 3. Execute real FFmpeg + procedural suspense audio + real ffprobe using existing SH-01.mp4
+    const sh01Path = path.resolve(process.cwd(), '..', 'scratch', 'mvp4_fal_pilot', 'MAYURIX-EP001_SH-01.mp4');
+    if (!fs.existsSync(sh01Path)) {
+      throw new Error(`Expected real SH-01.mp4 at ${sh01Path}`);
+    }
+    const asmWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'veloryn-r2-asm-'));
+    let assembled;
+    try {
+      const finalOut = path.join(asmWorkDir, 'MAYURIX-EP001_FINAL.mp4');
+      assembled = assembleEpisodeOffLaptop({
+        episodeId: epId,
+        shotFiles: [sh01Path, sh01Path, sh01Path, sh01Path],
+        outputPath: finalOut,
+        workDir: asmWorkDir,
+      });
+      if (!assembled.audioPresent || assembled.durationSec < 20 || assembled.byteSize <= 100000 || assembled.sha256Digest.length !== 64) {
+        throw new Error(`Unexpected real FFmpeg/ffprobe assembly output: ${JSON.stringify(assembled)}`);
+      }
+      const finalBytes = fs.readFileSync(finalOut);
+      await upsertCanonicalMediaAsset(d1Adapter, {
+        assetKey: assembled.finalAssetKey,
+        episodeId: epId,
+        shotId: 'FINAL',
+        mimeType: 'video/mp4',
+        sha256: assembled.sha256Digest,
+        bytes: finalBytes,
+      });
+    } finally {
+      fs.rmSync(asmWorkDir, { recursive: true, force: true });
+    }
+
+    // 4. Complete assembly in D1 using runner-produced metadata + derived provenance QA
+    const asm = await completeEpisodeAssemblyInD1(d1Adapter, {
+      episodeId: epId,
+      finalAssetKey: assembled.finalAssetKey,
+      finalSha256: assembled.sha256Digest,
+      durationSec: assembled.durationSec,
+      byteLength: assembled.byteSize,
+      audioPresent: assembled.audioPresent,
+      resolution: assembled.resolution,
+      ffprobeVerified: true,
+    });
+    if (!asm.success || asm.qa?.status !== 'PASS' || asm.qa?.checks?.rightsAndProvenance !== true) {
       throw new Error(`Expected EP001 assembly + Final QA PASS: ${JSON.stringify(asm)}`);
     }
     const rev = await submitEpisodeFounderDecision(d1Adapter, {
@@ -9488,7 +9550,7 @@ async function runTestSuite() {
     }
   });
 
-  await assertCase('T-FINAL-04: Operating Policy, Mayurix Autonomous Loop, Concurrency Cap, Kill Switch & Funding Escalation', async () => {
+  await assertCase('T-FINAL-04: Operating Policy, AI Workforce Autonomous Loop (Zero Hardcoded EP002), Concurrency Cap & Kill Switch', async () => {
     const pausedTick = await runMayurixAutonomousLoopTick(d1Adapter, { triggerSource: 'TEST' });
     if (pausedTick.status !== 'PAUSED_BY_POLICY') {
       throw new Error(`Expected PAUSED_BY_POLICY when autonomous=false: ${JSON.stringify(pausedTick)}`);
@@ -9516,11 +9578,61 @@ async function runTestSuite() {
     if (haltTick.status !== 'HALTED_KILL_SWITCH') {
       throw new Error(`Expected HALTED_KILL_SWITCH: ${JSON.stringify(haltTick)}`);
     }
-    const activeTick = await runMayurixAutonomousLoopTick(d1Adapter, { triggerSource: 'TEST' });
-    if (activeTick.status !== 'ACTIVE_ADVANCED' || !activeTick.advancedEpisodeId) {
-      throw new Error(`Expected ACTIVE_ADVANCED on backlog: ${JSON.stringify(activeTick)}`);
+
+    // Mock Workers AI binding that returns structured COO plan + Creative episode concept (no hardcoded EP002 in app source)
+    const mockAutonomousAi = {
+      run: async (_model, input) => {
+        const promptText = JSON.stringify(input || {});
+        if (promptText.includes('objective_summary') || promptText.includes('AG-COO-001')) {
+          return {
+            response: JSON.stringify({
+              objective_summary: 'Autonomous Mayurix EP002 creative & production pipeline',
+              tasks: [
+                { sequence: 1, task_type: 'research_trend_discovery', assigned_agent_id: 'AG-STRAT-001', dependencies: [], expected_output: 'Genre & audience direction', qa_required: false },
+                { sequence: 2, task_type: 'creative_concept_and_script', assigned_agent_id: 'AG-CREAT-001', dependencies: [1], expected_output: 'Original episode title, synopsis & script', qa_required: true },
+                { sequence: 3, task_type: 'qa_continuity_review', assigned_agent_id: 'AG-QA-001', dependencies: [2], expected_output: 'QA pass decision', qa_required: false },
+              ],
+            }),
+          };
+        }
+        if (promptText.includes('AG-QA-001') || promptText.includes('decision')) {
+          return {
+            response: JSON.stringify({
+              decision: 'PASS',
+              findings: ['Canon & continuity verified'],
+              requested_changes: [],
+              escalation_required: false,
+            }),
+          };
+        }
+        return {
+          response: JSON.stringify({
+            episodeTitle: 'AI-Generated Meridian Pulse',
+            genre: 'Sci-Fi Mystery',
+            summary: 'AI workforce generated concept for autonomous episode 2.',
+            deliverable: 'Complete script and shot plan',
+          }),
+        };
+      },
+    };
+
+    const activeTick = await runMayurixAutonomousLoopTick(d1Adapter, {
+      triggerSource: 'CRON',
+      ai: mockAutonomousAi,
+      queue: { send: async () => {} },
+      falKey: 'mock-fal-key',
+    });
+    if (activeTick.status !== 'ACTIVE_ADVANCED' || !activeTick.advancedEpisodeId || !activeTick.objectiveId) {
+      throw new Error(`Expected ACTIVE_ADVANCED with AI workforce objective: ${JSON.stringify(activeTick)}`);
     }
-    const capTick = await runMayurixAutonomousLoopTick(d1Adapter, { triggerSource: 'TEST' });
+    const blRow = await d1Adapter
+      .prepare('SELECT title, status, created_by_agent_id FROM mayurix_content_backlog WHERE episode_id = ?')
+      .bind(activeTick.advancedEpisodeId)
+      .first();
+    if (!blRow || blRow.created_by_agent_id !== 'AG-CREAT-001' || blRow.status !== 'PRODUCTION') {
+      throw new Error(`Expected AI-created backlog row in PRODUCTION: ${JSON.stringify(blRow)}`);
+    }
+    const capTick = await runMayurixAutonomousLoopTick(d1Adapter, { triggerSource: 'CRON', ai: mockAutonomousAi });
     if (capTick.status !== 'AT_CONCURRENCY_CAP') {
       throw new Error(`Expected AT_CONCURRENCY_CAP with 1 active episode: ${JSON.stringify(capTick)}`);
     }
