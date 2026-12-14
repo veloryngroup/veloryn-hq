@@ -418,12 +418,13 @@ export async function getFounderOperatingConsoleSnapshot(
 }
 
 export interface ShotPilotQueuePayload {
-	kind: 'shot_pilot_generation';
+	kind: 'shot_pilot_generation' | 'shot_pilot_poll';
 	jobId: string;
 	pilotJobId: string;
 	episodeId: string;
 	shotId: string;
 	businessUnitId: 'MAYURIX';
+	providerRequestId?: string;
 }
 
 export async function handleFounderEpisodeShotAction(
@@ -469,6 +470,9 @@ export async function handleFounderEpisodeShotAction(
 		}
 		if (params.env && !params.env.FAL_KEY?.trim()) {
 			return { success: false, httpStatus: 500, error: 'MISSING_FAL_KEY_CREDENTIAL' };
+		}
+		if (params.env && !params.env.VELORYN_JOBS?.send) {
+			return { success: false, httpStatus: 503, error: 'QUEUE_BINDING_UNAVAILABLE' };
 		}
 
 		// Idempotent boundary: repeated clicks / HTTP retries must not create a second paid generation
@@ -712,6 +716,7 @@ export async function processShotPilotQueueMessage(
 	db: D1Database,
 	env: {
 		FAL_KEY?: string;
+		VELORYN_JOBS?: { send(msg: unknown, options?: { delaySeconds?: number }): Promise<void> } | null;
 		KILL_SWITCH_ACTIVE?: boolean;
 		PUBLISHING_ENABLED?: string;
 	},
@@ -726,6 +731,8 @@ export async function processShotPilotQueueMessage(
 	success: boolean;
 	status: string;
 	deduplicated?: boolean;
+	pollRequeued?: boolean;
+	providerRequestId?: string;
 	videoAssetKey?: string;
 	videoSha256?: string;
 	error?: string;
@@ -791,9 +798,13 @@ export async function processShotPilotQueueMessage(
 		return { success: false, status: 'FAILED', error: 'CANONICAL_KEYFRAME_NOT_FOUND' };
 	}
 
-	// Submit only if still in FOUNDER_SPEND_APPROVED; queue retries during processing skip straight to polling!
-	let providerRequestId = String(pilotJob.provider_request_id || '');
-	if (pStatus === 'FOUNDER_SPEND_APPROVED') {
+	// Submit only if kind === 'shot_pilot_generation' AND still in FOUNDER_SPEND_APPROVED;
+	// shot_pilot_poll and queue retries during processing NEVER submit another billed POST!
+	let providerRequestId = String(pilotJob.provider_request_id || payload.providerRequestId || '');
+	if (payload.kind === 'shot_pilot_poll' && pStatus === 'FOUNDER_SPEND_APPROVED') {
+		return { success: false, status: 'FAILED', error: 'POLL_WITHOUT_SUBMISSION' };
+	}
+	if (payload.kind === 'shot_pilot_generation' && pStatus === 'FOUNDER_SPEND_APPROVED') {
 		let binary = '';
 		for (let i = 0; i < keyframe.bytes.length; i++) {
 			binary += String.fromCharCode(keyframe.bytes[i]!);
@@ -843,14 +854,49 @@ export async function processShotPilotQueueMessage(
 	}
 
 	// Safe infrastructure polling (read-only GET; never triggers another billed generation)
-	const maxPolls = deps?.maxPolls ?? 15;
-	const pollMs = deps?.pollIntervalMs ?? 3000;
-	let pollStatus = 'PROVIDER_PROCESSING';
-	for (let i = 0; i < maxPolls; i++) {
-		if (pollMs > 0) await new Promise((r) => setTimeout(r, pollMs));
-		const poll = await pollPaidVideoPilotInfrastructure(db, provider, payload.pilotJobId);
-		pollStatus = poll.status;
-		if (pollStatus === 'PROVIDER_COMPLETED' || pollStatus === 'FAILED') break;
+	let pollStatus = pStatus === 'PROVIDER_COMPLETED' ? 'PROVIDER_COMPLETED' : 'PROVIDER_PROCESSING';
+	if (pollStatus !== 'PROVIDER_COMPLETED') {
+		const maxPolls = deps?.maxPolls ?? 15;
+		const pollMs = deps?.pollIntervalMs ?? 3000;
+		for (let i = 0; i < maxPolls; i++) {
+			if (pollMs > 0) await new Promise((r) => setTimeout(r, pollMs));
+			const poll = await pollPaidVideoPilotInfrastructure(db, provider, payload.pilotJobId);
+			pollStatus = poll.status;
+			if (pollStatus === 'PROVIDER_COMPLETED' || pollStatus === 'FAILED') break;
+		}
+	}
+	if (pollStatus === 'PROVIDER_PROCESSING' || pollStatus === 'SUBMITTED') {
+		const pollTs = new Date().toISOString();
+		await db
+			.prepare("UPDATE episode_shot_pipeline SET status = 'PROVIDER_PROCESSING', provider_request_id = COALESCE(NULLIF(?, ''), provider_request_id), updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+			.bind(providerRequestId, pollTs, payload.episodeId, payload.shotId)
+			.run();
+		await db
+			.prepare("UPDATE paid_video_pilot_jobs SET updated_at_utc = ? WHERE job_id = ?")
+			.bind(pollTs, payload.pilotJobId)
+			.run();
+		let pollRequeued = false;
+		if (env.VELORYN_JOBS?.send) {
+			await env.VELORYN_JOBS.send(
+				{
+					kind: 'shot_pilot_poll',
+					jobId: payload.jobId,
+					pilotJobId: payload.pilotJobId,
+					episodeId: payload.episodeId,
+					shotId: payload.shotId,
+					businessUnitId: 'MAYURIX',
+					providerRequestId,
+				},
+				{ delaySeconds: 15 }
+			);
+			pollRequeued = true;
+		}
+		return {
+			success: true,
+			status: 'PROVIDER_PROCESSING',
+			pollRequeued,
+			providerRequestId,
+		};
 	}
 	if (pollStatus !== 'PROVIDER_COMPLETED') {
 		const errCode = pollStatus === 'FAILED' ? 'FAL_PROVIDER_FAILED' : 'FAL_POLL_PENDING';
@@ -994,7 +1040,81 @@ export async function processShotPilotQueueMessage(
 	return {
 		success: true,
 		status: 'FOUNDER_VISUAL_QA_REQUIRED',
+		providerRequestId,
 		videoAssetKey,
 		videoSha256,
 	};
+}
+
+export async function recoverStaleShotPilotJobs(
+	db: D1Database,
+	env: {
+		FAL_KEY?: string;
+		VELORYN_JOBS?: { send(msg: unknown, options?: { delaySeconds?: number }): Promise<void> } | null;
+		KILL_SWITCH_ACTIVE?: boolean;
+		PUBLISHING_ENABLED?: string;
+	},
+	deps?: {
+		staleBeforeIso?: string;
+		fetchImpl?: typeof fetch;
+		pollIntervalMs?: number;
+		maxPolls?: number;
+	}
+): Promise<{ checkedCount: number; resumedCount: number; completedCount: number }> {
+	if (env.KILL_SWITCH_ACTIVE || env.PUBLISHING_ENABLED === 'true') {
+		return { checkedCount: 0, resumedCount: 0, completedCount: 0 };
+	}
+	const cutoffIso = deps?.staleBeforeIso || new Date(Date.now() - 60_000).toISOString();
+	const staleRows = await db
+		.prepare(
+			`SELECT * FROM paid_video_pilot_jobs
+			 WHERE status IN ('SUBMITTED', 'PROVIDER_PROCESSING', 'PROVIDER_COMPLETED')
+			   AND provider_request_id IS NOT NULL
+			   AND provider_request_id != ''
+			   AND updated_at_utc <= ?`
+		)
+		.bind(cutoffIso)
+		.all<Record<string, unknown>>()
+		.catch(() => ({ results: [] }));
+
+	const jobs = staleRows.results || [];
+	let resumedCount = 0;
+	let completedCount = 0;
+
+	for (const row of jobs) {
+		const episodeId = String(row.episode_id);
+		const shotId = String(row.shot_id);
+		const pilotJobId = String(row.job_id);
+		const shotRow = await db
+			.prepare('SELECT production_job_id FROM episode_shot_pipeline WHERE episode_id = ? AND shot_id = ?')
+			.bind(episodeId, shotId)
+			.first<{ production_job_id?: string }>()
+			.catch(() => null);
+		const jobId = shotRow?.production_job_id || `CPJ-${episodeId}-${shotId}-A${Number(row.generation_attempt || 1)}`;
+
+		const res = await processShotPilotQueueMessage(
+			db,
+			env,
+			{
+				kind: 'shot_pilot_poll',
+				jobId,
+				pilotJobId,
+				episodeId,
+				shotId,
+				businessUnitId: 'MAYURIX',
+				providerRequestId: String(row.provider_request_id),
+			},
+			{
+				fetchImpl: deps?.fetchImpl,
+				pollIntervalMs: deps?.pollIntervalMs ?? 0,
+				maxPolls: deps?.maxPolls ?? 1,
+			}
+		);
+		resumedCount++;
+		if (res.status === 'FOUNDER_VISUAL_QA_REQUIRED') {
+			completedCount++;
+		}
+	}
+
+	return { checkedCount: jobs.length, resumedCount, completedCount };
 }

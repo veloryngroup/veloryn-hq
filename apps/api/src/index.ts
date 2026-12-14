@@ -174,6 +174,7 @@ import {
 	handleFounderEpisodeShotAction,
 	processShotPilotQueueMessage,
 	readCanonicalMediaAsset,
+	recoverStaleShotPilotJobs,
 	type ShotPilotQueuePayload,
 } from "./founder_console.js";
 
@@ -3019,14 +3020,15 @@ export default {
 			try {
 				const body = message.body as QueueMessagePayload & { kind?: string; businessUnitId?: "MAYURIX" | "SKANDORA" };
 
-				// MVP-4 R2: Asynchronous shot pilot generation via FalImageToVideoProvider
-				if (body && body.kind === "shot_pilot_generation") {
+				// MVP-4 R2/R3: Asynchronous shot pilot generation & read-only poll recovery via FalImageToVideoProvider
+				if (body && (body.kind === "shot_pilot_generation" || body.kind === "shot_pilot_poll")) {
 					if (env.DB) {
 						const payload = body as unknown as ShotPilotQueuePayload;
 						await processShotPilotQueueMessage(
 							env.DB as D1Database,
 							{
 								FAL_KEY: env.FAL_KEY,
+								VELORYN_JOBS: env.VELORYN_JOBS as { send(msg: unknown, options?: { delaySeconds?: number }): Promise<void> } | null,
 								KILL_SWITCH_ACTIVE: killSwitchActive,
 								PUBLISHING_ENABLED: env.PUBLISHING_ENABLED,
 							},
@@ -3274,6 +3276,12 @@ export default {
 						});
 					}
 				}
+				await recoverStaleShotPilotJobs(env.DB as D1Database, {
+					FAL_KEY: env.FAL_KEY,
+					VELORYN_JOBS: env.VELORYN_JOBS as { send(msg: unknown, options?: { delaySeconds?: number }): Promise<void> } | null,
+					KILL_SWITCH_ACTIVE: emergency.killSwitchActive,
+					PUBLISHING_ENABLED: env.PUBLISHING_ENABLED,
+				});
 				// Recover abandoned AI inference reservations
 				const infRecovery = await recoverAbandonedInferenceReservationsInD1(env.DB as D1Database);
 				if (infRecovery.recoveredCount > 0) {

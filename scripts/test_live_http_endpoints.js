@@ -94,6 +94,7 @@ import {
   handleFounderEpisodeShotAction,
   processShotPilotQueueMessage,
   getFounderOperatingConsoleSnapshot,
+  recoverStaleShotPilotJobs,
 } from '../dist/apps/api/src/founder_console.js';
 import {
   buildMayurixCinematicShotPlan,
@@ -9073,21 +9074,21 @@ async function runTestSuite() {
       shotId: 'SH-02',
       action: 'APPROVE_SPEND_AND_CONTINUE',
       founderActorId: 'veloryngroup@gmail.com',
-      env: { FAL_KEY: 'k', KILL_SWITCH_ACTIVE: true },
+      env: { FAL_KEY: 'k', VELORYN_JOBS: { send: async () => {} }, KILL_SWITCH_ACTIVE: true },
     });
     const pubBlock = await handleFounderEpisodeShotAction(d1Adapter, {
       episodeId: 'MAYURIX-EP001-GUARD',
       shotId: 'SH-02',
       action: 'APPROVE_SPEND_AND_CONTINUE',
       founderActorId: 'veloryngroup@gmail.com',
-      env: { FAL_KEY: 'k', PUBLISHING_ENABLED: 'true' },
+      env: { FAL_KEY: 'k', VELORYN_JOBS: { send: async () => {} }, PUBLISHING_ENABLED: 'true' },
     });
     const keyBlock = await handleFounderEpisodeShotAction(d1Adapter, {
       episodeId: 'MAYURIX-EP001-GUARD',
       shotId: 'SH-02',
       action: 'APPROVE_SPEND_AND_CONTINUE',
       founderActorId: 'veloryngroup@gmail.com',
-      env: { FAL_KEY: '' },
+      env: { FAL_KEY: '', VELORYN_JOBS: { send: async () => {} } },
     });
 
     // Insufficient prepaid budget
@@ -9097,7 +9098,7 @@ async function runTestSuite() {
       shotId: 'SH-02',
       action: 'APPROVE_SPEND_AND_CONTINUE',
       founderActorId: 'veloryngroup@gmail.com',
-      env: { FAL_KEY: 'k' },
+      env: { FAL_KEY: 'k', VELORYN_JOBS: { send: async () => {} } },
     });
 
     // Restore balance, authorize, and prove provider 500 failure does NOT auto-retry
@@ -9107,7 +9108,7 @@ async function runTestSuite() {
       shotId: 'SH-02',
       action: 'APPROVE_SPEND_AND_CONTINUE',
       founderActorId: 'veloryngroup@gmail.com',
-      env: { FAL_KEY: 'k' },
+      env: { FAL_KEY: 'k', VELORYN_JOBS: { send: async () => {} } },
     });
     let failPosts = 0;
     const failWorker = await processShotPilotQueueMessage(
@@ -9126,6 +9127,122 @@ async function runTestSuite() {
       failPosts !== 1
     ) {
       throw new Error(`Guardrail failed: ${JSON.stringify({ ksBlock, pubBlock, keyBlock, lowBal, failWorker, failPosts })}`);
+    }
+  });
+
+  await assertCase('T-MVP4-CONSOLE-R3-01: Durable async polling, stale PROVIDER_PROCESSING recovery, & fail-closed VELORYN_JOBS', async () => {
+    await importMayurixEp001CanonicalState(d1Adapter, {
+      episodeId: 'MAYURIX-EP001-ASYNC',
+      title: 'Async Poll Recovery',
+      objectiveId: 'OBJ-ASYNC',
+      founderObjective: 'Async poll test',
+      story: {},
+      script: [],
+      canonSummary: {},
+      shots: [{
+        shotId: 'SH-02',
+        status: 'WAITING_FOR_FOUNDER_RELEASE',
+        narrativePurpose: 'Test async poll',
+        keyframeAssetKey: 'MAYURIX-EP001_SH-02.jpg',
+        keyframeSha256: 'c95a7016913890725cd7edbfe1f9390b26884b9ff6fa484a7abd257f2a735541',
+        resolution: '768P',
+        durationSec: 6,
+        estimatedCostUsd: 0.24,
+        estimatedCostSen: 108,
+        actualCostUsd: 0,
+        actualCostSen: 0,
+        technicalQaStatus: 'PENDING',
+        founderQaStatus: 'PENDING',
+      }],
+    });
+
+    // 1. Missing VELORYN_JOBS fails closed BEFORE creating/claiming any paid job
+    const noQueueRes = await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: 'MAYURIX-EP001-ASYNC',
+      shotId: 'SH-02',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: 'k', VELORYN_JOBS: null },
+    });
+    const shotAfterNoQueue = await d1Adapter
+      .prepare("SELECT status, pilot_job_id FROM episode_shot_pipeline WHERE episode_id = 'MAYURIX-EP001-ASYNC' AND shot_id = 'SH-02'")
+      .first();
+    if (noQueueRes.httpStatus !== 503 || noQueueRes.error !== 'QUEUE_BINDING_UNAVAILABLE' || shotAfterNoQueue?.status !== 'WAITING_FOR_FOUNDER_RELEASE' || shotAfterNoQueue?.pilot_job_id) {
+      throw new Error(`Expected 503 QUEUE_BINDING_UNAVAILABLE before claiming shot: ${JSON.stringify({ noQueueRes, shotAfterNoQueue })}`);
+    }
+
+    // 2. Authorize cleanly with queue binding
+    const enqueued = [];
+    const queueBinding = { send: async (msg) => { enqueued.push(msg); } };
+    const authRes = await handleFounderEpisodeShotAction(d1Adapter, {
+      episodeId: 'MAYURIX-EP001-ASYNC',
+      shotId: 'SH-02',
+      action: 'APPROVE_SPEND_AND_CONTINUE',
+      founderActorId: 'veloryngroup@gmail.com',
+      env: { FAL_KEY: 'k', VELORYN_JOBS: queueBinding },
+    });
+    if (!authRes.success || enqueued.length !== 1) {
+      throw new Error(`Expected 1 enqueued message: ${JSON.stringify(authRes)}`);
+    }
+
+    // 3. Initial worker: provider stays IN_PROGRESS on poll #1 -> exits safely in PROVIDER_PROCESSING & requeues shot_pilot_poll
+    let postCalls = 0;
+    let statusCalls = 0;
+    const mockMp4Bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    const asyncMockFetch = async (url, init) => {
+      if (String(url).includes('queue.fal.run') && init?.method === 'POST') {
+        postCalls++;
+        return new Response(JSON.stringify({
+          request_id: 'REQ-ASYNC-SH02-1',
+          status_url: 'https://queue.fal.run/async/status/1',
+          response_url: 'https://queue.fal.run/async/result/1',
+        }), { status: 200 });
+      }
+      if (String(url).includes('/async/status/')) {
+        statusCalls++;
+        return new Response(JSON.stringify({ status: statusCalls >= 2 ? 'COMPLETED' : 'IN_PROGRESS' }), { status: 200 });
+      }
+      if (String(url).includes('/async/result/')) {
+        return new Response(JSON.stringify({ video: { url: 'https://cdn.fal.mock/async_sh02.mp4' } }), { status: 200 });
+      }
+      if (String(url).includes('cdn.fal.mock/async_sh02.mp4')) {
+        return new Response(mockMp4Bytes, { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const firstPass = await processShotPilotQueueMessage(
+      d1Adapter,
+      { FAL_KEY: 'k', VELORYN_JOBS: queueBinding, KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      enqueued[0],
+      { fetchImpl: asyncMockFetch, pollIntervalMs: 0, maxPolls: 1 }
+    );
+    if (!firstPass.success || firstPass.status !== 'PROVIDER_PROCESSING' || !firstPass.pollRequeued || postCalls !== 1 || enqueued.length !== 2 || enqueued[1].kind !== 'shot_pilot_poll') {
+      throw new Error(`Expected safe PROVIDER_PROCESSING exit + shot_pilot_poll requeue: ${JSON.stringify({ firstPass, postCalls, enqueued })}`);
+    }
+
+    // 4. Stale cron recovery / requeued poll resumes from SAME providerRequestId, completes -> Technical QA -> FOUNDER_VISUAL_QA_REQUIRED
+    const rec = await recoverStaleShotPilotJobs(
+      d1Adapter,
+      { FAL_KEY: 'k', VELORYN_JOBS: queueBinding, KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      { staleBeforeIso: new Date(Date.now() + 60_000).toISOString(), fetchImpl: asyncMockFetch, pollIntervalMs: 0, maxPolls: 1 }
+    );
+    if (rec.completedCount !== 1 || postCalls !== 1) {
+      throw new Error(`Expected stale recovery to complete without another POST: ${JSON.stringify({ rec, postCalls })}`);
+    }
+
+    // 5. Duplicate recovery / duplicate shot_pilot_poll remains safe & idempotent (postCalls still 1)
+    const dupPoll = await processShotPilotQueueMessage(
+      d1Adapter,
+      { FAL_KEY: 'k', VELORYN_JOBS: queueBinding, KILL_SWITCH_ACTIVE: false, PUBLISHING_ENABLED: 'false' },
+      enqueued[1],
+      { fetchImpl: asyncMockFetch, pollIntervalMs: 0, maxPolls: 1 }
+    );
+    const finalShot = await d1Adapter
+      .prepare("SELECT status, technical_qa_status, video_asset_key FROM episode_shot_pipeline WHERE episode_id = 'MAYURIX-EP001-ASYNC' AND shot_id = 'SH-02'")
+      .first();
+    if (!dupPoll.deduplicated || postCalls !== 1 || finalShot?.status !== 'FOUNDER_VISUAL_QA_REQUIRED' || finalShot?.technical_qa_status !== 'PASS') {
+      throw new Error(`Expected duplicate poll deduplication and FOUNDER_VISUAL_QA_REQUIRED: ${JSON.stringify({ dupPoll, postCalls, finalShot })}`);
     }
   });
 
