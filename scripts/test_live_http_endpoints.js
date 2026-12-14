@@ -9374,6 +9374,24 @@ async function runTestSuite() {
     if (!sh03OfferedAfterApproval || sh03OfferedAfterApproval.approvalType !== 'SHOT_PRODUCTION_AUTHORIZATION') {
       throw new Error(`Expected SH-03 offered after SH-02 FOUNDER_APPROVED: ${JSON.stringify(snapApproved.approvalInbox)}`);
     }
+
+    // 5. Verify default fetch binding preserves globalThis receiver (prevents Cloudflare Workers "Illegal invocation")
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async function () {
+        if (this !== globalThis) {
+          throw new TypeError('Illegal invocation: function called with incorrect this reference');
+        }
+        return new Response(JSON.stringify({ request_id: 'REQ-BIND-1', status_url: 'https://queue.fal.run/s', response_url: 'https://queue.fal.run/r' }), { status: 200 });
+      };
+      const defaultFetchProvider = new FalImageToVideoProvider({ falKey: 'k' });
+      const bindRes = await defaultFetchProvider.submitQueueRequest({ imageUrlOrDataUri: 'data:image/jpeg;base64,AA==', prompt: 'test', durationSec: 6 });
+      if (!bindRes.success || bindRes.requestId !== 'REQ-BIND-1') {
+        throw new Error(`Expected globalThis-bound fetch to succeed: ${JSON.stringify(bindRes)}`);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   console.log(`\n======================================================================`);

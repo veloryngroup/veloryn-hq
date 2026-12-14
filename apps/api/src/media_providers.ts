@@ -279,7 +279,7 @@ export class CloudflareWorkersAiImageProvider implements MediaGenerationProvider
 		this.aiRunner = options.aiRunner;
 		this.accountId = options.accountId;
 		this.apiToken = options.apiToken;
-		this.fetchImpl = options.fetchImpl || fetch;
+		this.fetchImpl = options.fetchImpl || ((input, init) => globalThis.fetch(input, init));
 	}
 
 	private async invokeModelOnce(req: MediaImageGenerationRequest): Promise<Uint8Array> {

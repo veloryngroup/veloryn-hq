@@ -183,7 +183,7 @@ export class FalImageToVideoProvider implements ImageToVideoProvider {
 		this.capability = options.capability || FAL_MINIMAX_DEFAULT_CAPABILITY;
 		this.modelId = options.modelId || this.capability.modelId;
 		this.falKey = options.falKey?.trim() || undefined;
-		this.fetchImpl = options.fetchImpl || fetch;
+		this.fetchImpl = options.fetchImpl || ((input, init) => globalThis.fetch(input, init));
 	}
 
 	isCredentialConfigured(): boolean {
@@ -574,7 +574,7 @@ export async function executePaidVideoPilotSubmission(
 		prompt: string;
 		durationSec: number;
 	}
-): Promise<{ success: boolean; httpStatus: number; requestId?: string; error?: string }> {
+): Promise<{ success: boolean; httpStatus: number; requestId?: string; error?: string; errorMessage?: string }> {
 	if (!provider.isCredentialConfigured()) {
 		return { success: false, httpStatus: 500, error: 'MISSING_FAL_KEY_CREDENTIAL' };
 	}
@@ -610,7 +610,7 @@ export async function executePaidVideoPilotSubmission(
 			.prepare("UPDATE paid_video_pilot_jobs SET status = 'FAILED', error_code = ?, error_message = ?, updated_at_utc = ? WHERE job_id = ?")
 			.bind(res.errorCode || 'FAL_SUBMIT_FAILED', res.errorMessage || 'Submission failed', new Date().toISOString(), params.jobId)
 			.run();
-		return { success: false, httpStatus: 502, error: res.errorCode };
+		return { success: false, httpStatus: 502, error: res.errorCode, errorMessage: res.errorMessage };
 	}
 
 	await db

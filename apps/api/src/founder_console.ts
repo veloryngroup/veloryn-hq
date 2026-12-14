@@ -969,8 +969,8 @@ export async function processShotPilotQueueMessage(
 		});
 		if (!submit.success) {
 			await db
-				.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', error_code = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
-				.bind(submit.error || 'FAL_SUBMIT_FAILED', new Date().toISOString(), payload.episodeId, payload.shotId)
+				.prepare("UPDATE episode_shot_pipeline SET status = 'FAILED', error_code = ?, error_message = ?, updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+				.bind(submit.error || 'FAL_SUBMIT_FAILED', submit.errorMessage || null, new Date().toISOString(), payload.episodeId, payload.shotId)
 				.run();
 			await db
 				.prepare("UPDATE cloud_production_jobs SET status = 'FAILED', error_code = ?, updated_at = ? WHERE job_id = ?")

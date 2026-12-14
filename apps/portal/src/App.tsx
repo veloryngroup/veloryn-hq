@@ -2004,6 +2004,11 @@ export const App: React.FC = () => {
 																SHA: {String(sh.video_sha256 || "").slice(0, 12)}... | Req: {String(sh.provider_request_id || "").slice(0, 10)}...
 															</span>
 														</div>
+													) : sh.status === "FAILED" ? (
+														<span style={{ fontSize: 12, color: "#FCA5A5" }}>
+															{String(sh.error_code || "FAILED")}
+															{sh.error_message ? `: ${String(sh.error_message)}` : ""}
+														</span>
 													) : (
 														<span style={{ fontSize: 12, color: "#94A3B8" }}>Locked pending Founder release</span>
 													)}
