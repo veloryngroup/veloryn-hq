@@ -1071,3 +1071,260 @@ export async function saveVisualQaReviewInD1(
 
 	return { success: true, httpStatus: 201, visualQa };
 }
+
+export const DEFAULT_MAYURIX_VISION_MODEL = '@cf/meta/llama-3.2-11b-vision-instruct';
+
+export interface VisionQaDimensionScores {
+	characterIdentityConsistency: number;
+	wardrobeConsistency: number;
+	objectConsistency: number;
+	environmentWorldConsistency: number;
+	anatomyCoherence: number;
+	limbsHandsFingersClean: number;
+	noUnwantedTextOrWatermark: number;
+	artifactFreeQuality: number;
+	shotAdherence: number;
+	continuityWithReferencesAndAdjacent: number;
+}
+
+export interface VisionQaInspectionInput {
+	episodeId: string;
+	shotId: string;
+	keyframeMimeType: 'image/png' | 'image/jpeg';
+	keyframeBytes: Uint8Array;
+	keyframeSha256: string;
+	shotPrompt: string;
+	characterCanonSummary: string;
+	objectCanonSummary: string;
+	worldCanonSummary: string;
+	referenceAssets: Array<{ referenceId: string; role: 'character' | 'object'; mimeType: 'image/png' | 'image/jpeg'; bytes: Uint8Array; sha256: string }>;
+	adjacentPreviousShot?: { shotId: string; mimeType: 'image/png' | 'image/jpeg'; bytes: Uint8Array; sha256: string } | null;
+	attempt: number;
+}
+
+export interface VisionQaInspectionResult {
+	success: boolean;
+	decision: 'PASS' | 'REVISION_REQUIRED' | 'BLOCKED';
+	dimensionScores: VisionQaDimensionScores;
+	findings: string[];
+	requestedCorrections: string[];
+	model: string;
+	provider: string;
+	inspectedAtUtc: string;
+	errorCode?: string;
+	errorMessage?: string;
+}
+
+export interface VisionQaInspector {
+	inspectKeyframe(input: VisionQaInspectionInput): Promise<VisionQaInspectionResult>;
+}
+
+export interface TechnicalKeyframeValidationResult {
+	valid: boolean;
+	errors: string[];
+	byteLength: number;
+	mimeType: 'image/png' | 'image/jpeg' | null;
+	width: number;
+	height: number;
+	sha256: string;
+}
+
+export function validateTechnicalKeyframe(params: {
+	bytes: Uint8Array;
+	expectedSha256: string;
+	actualSha256: string;
+	mimeType: 'image/png' | 'image/jpeg';
+	width: number;
+	height: number;
+	minBytes: number;
+	provider: string;
+	model: string;
+	referenceIdsUsed: string[];
+	requiredReferenceIds: string[];
+}): TechnicalKeyframeValidationResult {
+	const errors: string[] = [];
+	const isJpeg = params.bytes.length >= 3 && params.bytes[0] === 0xff && params.bytes[1] === 0xd8 && params.bytes[2] === 0xff;
+	const isPng =
+		params.bytes.length >= 8 &&
+		params.bytes[0] === 0x89 &&
+		params.bytes[1] === 0x50 &&
+		params.bytes[2] === 0x4e &&
+		params.bytes[3] === 0x47;
+	if (!isJpeg && !isPng) errors.push('INVALID_IMAGE_MAGIC_HEADER');
+	if (params.bytes.length < params.minBytes) errors.push(`UNDERSIZED_IMAGE_${params.bytes.length}_LT_${params.minBytes}`);
+	if (params.width <= 0 || params.height <= 0) errors.push('INVALID_DIMENSIONS');
+	if (!params.actualSha256 || params.actualSha256 !== params.expectedSha256) errors.push('SHA256_MISMATCH');
+	if (!params.provider || !params.model) errors.push('MISSING_PROVIDER_PROVENANCE');
+	for (const reqRef of params.requiredReferenceIds) {
+		if (!params.referenceIdsUsed.includes(reqRef)) {
+			errors.push(`MISSING_REQUIRED_REFERENCE_${reqRef}`);
+		}
+	}
+	return {
+		valid: errors.length === 0,
+		errors,
+		byteLength: params.bytes.length,
+		mimeType: isPng ? 'image/png' : isJpeg ? 'image/jpeg' : null,
+		width: params.width,
+		height: params.height,
+		sha256: params.actualSha256,
+	};
+}
+
+function zeroDimensionScores(): VisionQaDimensionScores {
+	return {
+		characterIdentityConsistency: 0,
+		wardrobeConsistency: 0,
+		objectConsistency: 0,
+		environmentWorldConsistency: 0,
+		anatomyCoherence: 0,
+		limbsHandsFingersClean: 0,
+		noUnwantedTextOrWatermark: 0,
+		artifactFreeQuality: 0,
+		shotAdherence: 0,
+		continuityWithReferencesAndAdjacent: 0,
+	};
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+	let bin = '';
+	for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
+	return btoa(bin);
+}
+
+export class WorkersAiVisionQaInspector implements VisionQaInspector {
+	private ai: { run(model: string, input: Record<string, unknown>): Promise<unknown> } | null;
+	private model: string;
+
+	constructor(ai: { run(model: string, input: Record<string, unknown>): Promise<unknown> } | null | undefined, model = DEFAULT_MAYURIX_VISION_MODEL) {
+		this.ai = ai || null;
+		this.model = model;
+	}
+
+	async inspectKeyframe(input: VisionQaInspectionInput): Promise<VisionQaInspectionResult> {
+		const inspectedAtUtc = new Date().toISOString();
+		if (!this.ai) {
+			return {
+				success: false,
+				decision: 'BLOCKED',
+				dimensionScores: zeroDimensionScores(),
+				findings: ['Vision QA model binding unavailable'],
+				requestedCorrections: [],
+				model: this.model,
+				provider: 'cloudflare_workers_ai',
+				inspectedAtUtc,
+				errorCode: 'VISION_QA_UNAVAILABLE',
+				errorMessage: 'Workers AI binding unavailable for visual QA inspection.',
+			};
+		}
+
+		const contentParts: Array<Record<string, unknown>> = [
+			{
+				type: 'text',
+				text: [
+					`Perform strict visual QA on Mayurix keyframe ${input.episodeId}/${input.shotId} (attempt ${input.attempt}).`,
+					`Shot prompt: ${input.shotPrompt}`,
+					`Character canon: ${input.characterCanonSummary}`,
+					`Object canon: ${input.objectCanonSummary}`,
+					`World canon: ${input.worldCanonSummary}`,
+					`Evaluate all 10 dimensions (0-100): characterIdentityConsistency, wardrobeConsistency, objectConsistency, environmentWorldConsistency, anatomyCoherence, limbsHandsFingersClean, noUnwantedTextOrWatermark, artifactFreeQuality, shotAdherence, continuityWithReferencesAndAdjacent.`,
+					`Return ONLY strict JSON: {"decision":"PASS"|"REVISION_REQUIRED"|"BLOCKED","dimensionScores":{...},"findings":["..."],"requestedCorrections":["..."]}`,
+				].join('\n'),
+			},
+			{
+				type: 'image_url',
+				image_url: { url: `data:${input.keyframeMimeType};base64,${bytesToBase64(input.keyframeBytes)}` },
+			},
+		];
+		for (const ref of input.referenceAssets) {
+			contentParts.push({
+				type: 'image_url',
+				image_url: { url: `data:${ref.mimeType};base64,${bytesToBase64(ref.bytes)}` },
+			});
+		}
+		if (input.adjacentPreviousShot) {
+			contentParts.push({
+				type: 'image_url',
+				image_url: { url: `data:${input.adjacentPreviousShot.mimeType};base64,${bytesToBase64(input.adjacentPreviousShot.bytes)}` },
+			});
+		}
+
+		try {
+			const raw = (await this.ai.run(this.model, {
+				messages: [
+					{
+						role: 'system',
+						content: 'You are AG-QA-001 Visual QA Inspector. Inspect the supplied keyframe against references for defects, extra hands/limbs, text/watermarks, and continuity. Output strict JSON only.',
+					},
+					{
+						role: 'user',
+						content: contentParts,
+					},
+				],
+				max_tokens: 512,
+				temperature: 0.1,
+			})) as { response?: unknown } | string | null;
+
+			const text = typeof raw === 'string' ? raw : typeof raw?.response === 'string' ? raw.response : JSON.stringify(raw?.response || raw || '');
+			const jsonMatch = text.match(/\{[\s\S]*\}/);
+			if (!jsonMatch) {
+				throw new Error('VISION_QA_NON_JSON_RESPONSE');
+			}
+			const parsed = JSON.parse(jsonMatch[0]) as {
+				decision?: unknown;
+				dimensionScores?: Record<string, unknown>;
+				findings?: unknown;
+				requestedCorrections?: unknown;
+			};
+
+			if (parsed.decision !== 'PASS' && parsed.decision !== 'REVISION_REQUIRED' && parsed.decision !== 'BLOCKED') {
+				throw new Error('VISION_QA_INVALID_DECISION');
+			}
+			const ds = parsed.dimensionScores || {};
+			const requiredKeys: Array<keyof VisionQaDimensionScores> = [
+				'characterIdentityConsistency',
+				'wardrobeConsistency',
+				'objectConsistency',
+				'environmentWorldConsistency',
+				'anatomyCoherence',
+				'limbsHandsFingersClean',
+				'noUnwantedTextOrWatermark',
+				'artifactFreeQuality',
+				'shotAdherence',
+				'continuityWithReferencesAndAdjacent',
+			];
+			const scores = zeroDimensionScores();
+			for (const k of requiredKeys) {
+				const v = Number(ds[k]);
+				if (!Number.isFinite(v) || v < 0 || v > 100) {
+					throw new Error(`VISION_QA_INVALID_SCORE_${k}`);
+				}
+				scores[k] = v;
+			}
+
+			return {
+				success: true,
+				decision: parsed.decision,
+				dimensionScores: scores,
+				findings: Array.isArray(parsed.findings) ? parsed.findings.map(String) : [],
+				requestedCorrections: Array.isArray(parsed.requestedCorrections) ? parsed.requestedCorrections.map(String) : [],
+				model: this.model,
+				provider: 'cloudflare_workers_ai',
+				inspectedAtUtc,
+			};
+		} catch (err) {
+			return {
+				success: false,
+				decision: 'BLOCKED',
+				dimensionScores: zeroDimensionScores(),
+				findings: [err instanceof Error ? err.message : String(err)],
+				requestedCorrections: [],
+				model: this.model,
+				provider: 'cloudflare_workers_ai',
+				inspectedAtUtc,
+				errorCode: 'VISION_QA_INSPECTION_FAILED',
+				errorMessage: err instanceof Error ? err.message : String(err),
+			};
+		}
+	}
+}

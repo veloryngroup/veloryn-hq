@@ -9590,6 +9590,27 @@ async function runTestSuite() {
           fs.rmSync(p, { force: true });
           return { image: b64 };
         }
+        if (String(model).includes('vision')) {
+          return {
+            response: JSON.stringify({
+              decision: 'PASS',
+              dimensionScores: {
+                characterIdentityConsistency: 94,
+                wardrobeConsistency: 95,
+                objectConsistency: 93,
+                environmentWorldConsistency: 92,
+                anatomyCoherence: 96,
+                limbsHandsFingersClean: 95,
+                noUnwantedTextOrWatermark: 98,
+                artifactFreeQuality: 94,
+                shotAdherence: 93,
+                continuityWithReferencesAndAdjacent: 92,
+              },
+              findings: ['Character, wardrobe, crystal relic, and anatomy verified against references'],
+              requestedCorrections: [],
+            }),
+          };
+        }
         const promptText = JSON.stringify(input || {});
         if (promptText.includes('objective_summary') || promptText.includes('AG-COO-001')) {
           return {
@@ -9696,6 +9717,27 @@ async function runTestSuite() {
           const b64 = fs.readFileSync(p).toString('base64');
           fs.rmSync(p, { force: true });
           return { image: b64 };
+        }
+        if (String(model).includes('vision')) {
+          return {
+            response: JSON.stringify({
+              decision: 'PASS',
+              dimensionScores: {
+                characterIdentityConsistency: 95,
+                wardrobeConsistency: 94,
+                objectConsistency: 94,
+                environmentWorldConsistency: 93,
+                anatomyCoherence: 97,
+                limbsHandsFingersClean: 96,
+                noUnwantedTextOrWatermark: 99,
+                artifactFreeQuality: 95,
+                shotAdherence: 94,
+                continuityWithReferencesAndAdjacent: 93,
+              },
+              findings: ['Mock vision inspection passed all 10 continuity & anatomy dimensions'],
+              requestedCorrections: [],
+            }),
+          };
         }
         const txt = JSON.stringify(input || {});
         if (txt.includes('objective_summary') || txt.includes('AG-COO-001')) {
@@ -10007,6 +10049,148 @@ async function runTestSuite() {
     );
     if (falCalled || guardRes.success || guardRes.error !== 'INVALID_OR_PLACEHOLDER_KEYFRAME_ASSET') {
       throw new Error(`Expected anti-fabrication guard to block 12-byte header before fal POST: ${JSON.stringify({ falCalled, guardRes })}`);
+    }
+  });
+
+  await assertCase('T-FINAL-R5-01: Truthful Vision QA, Revision Loop (extra hand -> regen -> PASS), Reference Fail-Closed & Vision Unavailable Fail-Closed', async () => {
+    // 1. Static source-integrity check: no fabricated visual consistency booleans in autonomous_operations.ts
+    const autoOpsSrc = fs.readFileSync(path.join(process.cwd(), 'apps', 'api', 'src', 'autonomous_operations.ts'), 'utf-8');
+    const forbiddenLiterals = [
+      'characterConsistencyPassed: true',
+      'objectConsistencyPassed: true',
+      'environmentConsistencyPassed: true',
+      'noUnwantedTextOrArtifacts: true',
+    ];
+    for (const lit of forbiddenLiterals) {
+      if (autoOpsSrc.includes(lit)) {
+        throw new Error(`Forbidden fabricated visual QA assertion found in autonomous_operations.ts: ${lit}`);
+      }
+    }
+
+    const baseScores = {
+      characterIdentityConsistency: 93,
+      wardrobeConsistency: 94,
+      objectConsistency: 92,
+      environmentWorldConsistency: 91,
+      anatomyCoherence: 95,
+      limbsHandsFingersClean: 96,
+      noUnwantedTextOrWatermark: 98,
+      artifactFreeQuality: 94,
+      shotAdherence: 93,
+      continuityWithReferencesAndAdjacent: 92,
+    };
+
+    const makeR5Ai = (opts) => ({
+      run: async (model, input) => {
+        if (String(model).includes('flux')) {
+          if (opts?.failCharRef) {
+            opts.fluxCount++;
+            throw new Error('CHAR_REF_SIMULATED_ERROR');
+          }
+          opts.fluxCount++;
+          const p = path.join(os.tmpdir(), `veloryn_r5_${Date.now()}_${opts.fluxCount}.png`);
+          renderProceduralCardPng({ brandTemplate: 'mayurix_vertical_v1', headline: `R5 Shot ${opts.fluxCount}`, subtext: 'Truthful Vision QA', outputPath: p });
+          const b64 = fs.readFileSync(p).toString('base64');
+          fs.rmSync(p, { force: true });
+          return { image: b64 };
+        }
+        if (String(model).includes('vision')) {
+          if (opts?.visionUnavailable) {
+            throw new Error('VISION_MODEL_OFFLINE');
+          }
+          const bodyStr = JSON.stringify(input || {});
+          if (opts?.reviseSh02Once && bodyStr.includes('/SH-02') && !opts.sh02Revised) {
+            opts.sh02Revised = true;
+            return {
+              response: JSON.stringify({
+                decision: 'REVISION_REQUIRED',
+                dimensionScores: { ...baseScores, characterIdentityConsistency: 58, limbsHandsFingersClean: 35, anatomyCoherence: 42 },
+                findings: ['Extra hand/forearm visible beneath relic and minor character drift on SH-02'],
+                requestedCorrections: ['Remove extra hand/forearm; ensure exactly two natural hands and preserve Emma face/coat'],
+              }),
+            };
+          }
+          return {
+            response: JSON.stringify({
+              decision: 'PASS',
+              dimensionScores: baseScores,
+              findings: ['All 10 visual & continuity dimensions verified'],
+              requestedCorrections: [],
+            }),
+          };
+        }
+        const txt = JSON.stringify(input || {});
+        if (txt.includes('objective_summary') || txt.includes('AG-COO-001')) {
+          return {
+            response: JSON.stringify({
+              objective_summary: 'R5 Vision QA autonomous pipeline',
+              tasks: [
+                { sequence: 1, task_type: 'research_trend_discovery', assigned_agent_id: 'AG-STRAT-001', dependencies: [], expected_output: 'Direction', qa_required: false },
+                { sequence: 2, task_type: 'creative_concept_and_script', assigned_agent_id: 'AG-CREAT-001', dependencies: [1], expected_output: 'Script & shot plan', qa_required: true },
+                { sequence: 3, task_type: 'qa_continuity_review', assigned_agent_id: 'AG-QA-001', dependencies: [2], expected_output: 'QA pass', qa_required: false },
+              ],
+            }),
+          };
+        }
+        if (txt.includes('AG-QA-001') || txt.includes('decision')) {
+          return { response: JSON.stringify({ decision: 'PASS', findings: ['Canon ok'], requested_changes: [], escalation_required: false }) };
+        }
+        return { response: JSON.stringify({ episodeTitle: 'R5 Vision Signal', genre: 'Sci-Fi', summary: 'Truthful vision QA test.', deliverable: 'Script' }) };
+      },
+    });
+
+    // 2. Revision loop test: SH-02 returns REVISION_REQUIRED once (extra hand), regenerates ONLY SH-02, then passes -> 4 paid jobs created
+    await d1Adapter.prepare("UPDATE mayurix_content_backlog SET status = 'DISTRIBUTION_READY'").run();
+    const beforePaidA = Number((await d1Adapter.prepare('SELECT COUNT(*) AS c FROM paid_video_pilot_jobs').first())?.c || 0);
+    const revState = { fluxCount: 0, reviseSh02Once: true, sh02Revised: false };
+    const revQ = [];
+    const revTick = await runMayurixAutonomousLoopTick(d1Adapter, {
+      triggerSource: 'CRON',
+      ai: makeR5Ai(revState),
+      queue: { send: async (m) => { revQ.push(m); } },
+      falKey: 'mock-fal-key',
+    });
+    const afterPaidA = Number((await d1Adapter.prepare('SELECT COUNT(*) AS c FROM paid_video_pilot_jobs').first())?.c || 0);
+    // 2 refs + 4 initial shots + 1 targeted SH-02 regeneration = 7 flux calls (unaffected passing shots NOT regenerated)
+    if (revTick.status !== 'ACTIVE_ADVANCED' || !revState.sh02Revised || revState.fluxCount !== 7 || afterPaidA - beforePaidA !== 4 || revQ.length !== 4) {
+      throw new Error(`Expected targeted SH-02 revision (7 flux calls) then 4 paid jobs: ${JSON.stringify({ revTick, revState, paidDelta: afterPaidA - beforePaidA, qLen: revQ.length })}`);
+    }
+    const sh02Kf = await d1Adapter.prepare("SELECT generation_attempt, qa_status, qa_scores_json FROM episode_production_keyframes WHERE episode_id = ? AND shot_id = 'SH-02'").bind(revTick.advancedEpisodeId).first();
+    const sh01Kf = await d1Adapter.prepare("SELECT generation_attempt, qa_status FROM episode_production_keyframes WHERE episode_id = ? AND shot_id = 'SH-01'").bind(revTick.advancedEpisodeId).first();
+    if (!sh02Kf || sh02Kf.generation_attempt !== 2 || sh02Kf.qa_status !== 'PASS' || !sh01Kf || sh01Kf.generation_attempt !== 1) {
+      throw new Error(`Expected SH-02 attempt=2 PASS and SH-01 untouched attempt=1: ${JSON.stringify({ sh02Kf, sh01Kf })}`);
+    }
+
+    // 3. Vision unavailable fails closed -> 0 paid video jobs + diagnostic incident
+    await d1Adapter.prepare("UPDATE mayurix_content_backlog SET status = 'DISTRIBUTION_READY'").run();
+    const beforePaidB = Number((await d1Adapter.prepare('SELECT COUNT(*) AS c FROM paid_video_pilot_jobs').first())?.c || 0);
+    const offlineState = { fluxCount: 0, visionUnavailable: true };
+    const offlineQ = [];
+    const offlineTick = await runMayurixAutonomousLoopTick(d1Adapter, {
+      triggerSource: 'CRON',
+      ai: makeR5Ai(offlineState),
+      queue: { send: async (m) => { offlineQ.push(m); } },
+      falKey: 'mock-fal-key',
+    });
+    const afterPaidB = Number((await d1Adapter.prepare('SELECT COUNT(*) AS c FROM paid_video_pilot_jobs').first())?.c || 0);
+    if (offlineTick.status !== 'AT_CONCURRENCY_CAP' || afterPaidB !== beforePaidB || offlineQ.length !== 0) {
+      throw new Error(`Expected vision unavailable to fail closed with 0 paid jobs: ${JSON.stringify({ offlineTick, beforePaidB, afterPaidB, qLen: offlineQ.length })}`);
+    }
+
+    // 4. Canonical reference failure fails closed -> 0 paid video jobs
+    await d1Adapter.prepare("UPDATE mayurix_content_backlog SET status = 'DISTRIBUTION_READY'").run();
+    const beforePaidC = Number((await d1Adapter.prepare('SELECT COUNT(*) AS c FROM paid_video_pilot_jobs').first())?.c || 0);
+    const refFailState = { fluxCount: 0, failCharRef: true };
+    const refFailQ = [];
+    const refFailTick = await runMayurixAutonomousLoopTick(d1Adapter, {
+      triggerSource: 'CRON',
+      ai: makeR5Ai(refFailState),
+      queue: { send: async (m) => { refFailQ.push(m); } },
+      falKey: 'mock-fal-key',
+    });
+    const afterPaidC = Number((await d1Adapter.prepare('SELECT COUNT(*) AS c FROM paid_video_pilot_jobs').first())?.c || 0);
+    if (refFailTick.status !== 'AT_CONCURRENCY_CAP' || afterPaidC !== beforePaidC || refFailQ.length !== 0) {
+      throw new Error(`Expected reference failure to fail closed with 0 paid jobs: ${JSON.stringify({ refFailTick, beforePaidC, afterPaidC, qLen: refFailQ.length })}`);
     }
   });
 
