@@ -798,6 +798,9 @@ export async function submitEpisodeFounderDecision(
 		decision: 'APPROVE_EPISODE' | 'REQUEST_REVISION' | 'REJECT_EPISODE';
 		notes?: string;
 		founderActorId: string;
+		ai?: WorkerAiBinding;
+		queue?: { send(msg: unknown): Promise<void> } | null;
+		killSwitchActive?: boolean;
 	}
 ) {
 	const now = new Date().toISOString();
@@ -849,9 +852,37 @@ export async function submitEpisodeFounderDecision(
 	}
 
 	const mapped = params.decision === 'REQUEST_REVISION' ? 'REVISION_REQUIRED' : 'REJECTED';
+	let revisionSummary = params.notes || 'Founder requested episode revision';
+	let assemblyJobId: string | undefined;
+
+	if (params.decision === 'REQUEST_REVISION' && params.ai) {
+		try {
+			const aiRes = (await params.ai.run('@cf/meta/llama-3.2-3b-instruct', {
+				messages: [
+					{
+						role: 'system',
+						content:
+							'You are AG-COO-001 for Mayurix Worlds. Summarize the Founder revision request into a concise 1-sentence off-laptop re-edit/re-assembly directive without incurring paid video spend.',
+					},
+					{
+						role: 'user',
+						content: `Episode: ${params.episodeId}\nFounder notes: ${params.notes || 'Improve pacing, transitions, and audio mix.'}`,
+					},
+				],
+				max_tokens: 150,
+				temperature: 0.2,
+			})) as { response?: string } | null;
+			if (aiRes?.response && typeof aiRes.response === 'string' && aiRes.response.trim().length > 0) {
+				revisionSummary = aiRes.response.trim().slice(0, 280);
+			}
+		} catch {
+			// Fallback to Founder notes cleanly without failing revision dispatch
+		}
+	}
+
 	await db
 		.prepare('UPDATE episode_final_assets SET founder_decision = ?, founder_revision_notes = ?, updated_at_utc = ? WHERE episode_id = ?')
-		.bind(mapped, params.notes || 'Founder requested episode revision', now, params.episodeId)
+		.bind(mapped, revisionSummary, now, params.episodeId)
 		.run();
 	await db
 		.prepare(
@@ -863,7 +894,7 @@ export async function submitEpisodeFounderDecision(
 			     updated_at_utc = ?
 			 WHERE episode_id = ?`
 		)
-		.bind(mapped, `Founder ${mapped}: ${params.notes || 'Revision requested'}`, now, params.episodeId)
+		.bind(mapped, `Founder ${mapped}: ${revisionSummary}`, now, params.episodeId)
 		.run();
 	await writeDiagnosticLog(db, {
 		severity: 'WARNING',
@@ -871,9 +902,28 @@ export async function submitEpisodeFounderDecision(
 		episodeId: params.episodeId,
 		agentId: 'AG-COO-001',
 		eventName: `EPISODE_${mapped}`,
-		message: `Founder marked ${params.episodeId} as ${mapped}: ${params.notes || 'No notes'}`,
+		message: `Founder marked ${params.episodeId} as ${mapped}: ${revisionSummary}`,
 	});
-	return { success: true, httpStatus: 200, decision: mapped };
+
+	if (params.decision === 'REQUEST_REVISION' && params.queue?.send && !params.killSwitchActive) {
+		const asmRes = await requestEpisodeAssembly(db, {
+			episodeId: params.episodeId,
+			requestedByActorId: params.founderActorId,
+			queue: params.queue,
+			killSwitchActive: params.killSwitchActive,
+		});
+		if (asmRes.success && asmRes.jobId) {
+			assemblyJobId = asmRes.jobId;
+		}
+	}
+
+	return {
+		success: true,
+		httpStatus: 200,
+		decision: mapped,
+		...(assemblyJobId ? { assemblyJobId } : {}),
+		...(params.decision === 'REQUEST_REVISION' ? { revisionSummary } : {}),
+	};
 }
 
 export async function runMayurixAutonomousLoopTick(

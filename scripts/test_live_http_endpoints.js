@@ -10200,6 +10200,33 @@ async function runTestSuite() {
     }
   });
 
+  await assertCase('T-FINAL-REV-01: REQUEST_REVISION invokes AG-COO-001 and dispatches real off-laptop EPISODE_ASSEMBLE at RM0', async () => {
+    const revEpId = 'MAYURIX-EP001-COMPLETE';
+    const dispatched = [];
+    let aiCalled = false;
+    const revRes = await submitEpisodeFounderDecision(d1Adapter, {
+      episodeId: revEpId,
+      decision: 'REQUEST_REVISION',
+      notes: 'Tighten pacing and boost suspense audio transitions.',
+      founderActorId: 'veloryngroup@gmail.com',
+      ai: {
+        run: async () => {
+          aiCalled = true;
+          return { response: 'Re-assemble EP001 with tighter transition pacing and elevated suspense audio mix.' };
+        },
+      },
+      queue: { send: async (msg) => { dispatched.push(msg); } },
+      killSwitchActive: false,
+    });
+    if (!revRes.success || !aiCalled || !revRes.assemblyJobId || dispatched.length !== 1 || dispatched[0].jobType !== 'EPISODE_ASSEMBLE') {
+      throw new Error(`Expected REQUEST_REVISION to invoke AI and dispatch EPISODE_ASSEMBLE: ${JSON.stringify({ revRes, aiCalled, dispatched })}`);
+    }
+    const epState = await d1Adapter.prepare('SELECT current_stage, assembly_state FROM episode_production_state WHERE episode_id = ?').bind(revEpId).first();
+    if (!epState || epState.current_stage !== 'AUDIO_AND_EDITING' || epState.assembly_state !== 'OFFLAPTOP_ASSEMBLY_DISPATCHED') {
+      throw new Error(`Expected AUDIO_AND_EDITING / OFFLAPTOP_ASSEMBLY_DISPATCHED after revision dispatch: ${JSON.stringify(epState)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);

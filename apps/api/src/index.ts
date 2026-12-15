@@ -2600,11 +2600,15 @@ export default {
 			if (!episodeId || !decision) {
 				return new Response(JSON.stringify({ error: "INVALID_EPISODE_DECISION" }), { status: 400, headers });
 			}
+			const emergency = await getEmergencyControlsFromD1(env.DB as D1Database);
 			const res = await submitEpisodeFounderDecision(env.DB as D1Database, {
 				episodeId,
 				decision,
 				notes: body?.notes,
 				founderActorId: auth.actorId,
+				ai: env.AI as WorkerAiBinding | undefined,
+				queue: env.VELORYN_JOBS as { send(msg: unknown): Promise<void> } | undefined,
+				killSwitchActive: Boolean(emergency.killSwitchActive),
 			});
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}

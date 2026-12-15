@@ -257,14 +257,22 @@ export function App() {
 				headers: authHeaders({ "Content-Type": "application/json" }),
 				body: JSON.stringify({ decision, notes: revisionNotes || undefined }),
 			});
-			const data = (await res.json()) as { success?: boolean; error?: string; distributionPackageId?: string };
+			const data = (await res.json()) as {
+				success?: boolean;
+				error?: string;
+				distributionPackageId?: string;
+				assemblyJobId?: string;
+				revisionSummary?: string;
+			};
 			if (res.ok && data.success) {
 				setActionFeedback({
 					tone: "green",
 					text:
 						decision === "APPROVE_EPISODE"
 							? `${episodeId} approved. Distribution package ${data.distributionPackageId || ""} prepared for manual handoff.`
-							: `${episodeId} updated (${decision.toLowerCase().replace("_", " ")}).`,
+							: decision === "REQUEST_REVISION" && data.assemblyJobId
+								? `${episodeId} revision scoped and off-laptop re-assembly dispatched (${data.assemblyJobId}).`
+								: `${episodeId} updated (${decision.toLowerCase().replace("_", " ")}).`,
 				});
 				setRevisionNotes("");
 				await refreshAll();
