@@ -161,6 +161,9 @@ export function App() {
 				setLoginStatus(null);
 			} else {
 				setLoginStatus(data.error || "Sign-in denied");
+				if (data.error === "INVALID_OR_CONSUMED_NONCE") {
+					initGsiRef.current?.();
+				}
 			}
 		} catch (err) {
 			setLoginStatus(err instanceof Error ? err.message : "Sign-in failed");
@@ -217,8 +220,12 @@ export function App() {
 			void initGsi();
 		};
 		void initGsi();
+		const refreshTimer = window.setInterval(() => {
+			if (!cancelled) void initGsi();
+		}, 10 * 60 * 1000);
 		return () => {
 			cancelled = true;
+			window.clearInterval(refreshTimer);
 		};
 	}, [authState.authenticated, handleGoogleCredential]);
 

@@ -341,15 +341,7 @@ export default {
 				"1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com";
 			let nonce = "";
 			if (env.DB) {
-				try {
-					nonce = await createAuthNonceInD1(env.DB as D1Database, clientId);
-				} catch {
-					const bytes = new Uint8Array(16);
-					crypto.getRandomValues(bytes);
-					nonce = Array.from(bytes, (b) =>
-						b.toString(16).padStart(2, "0"),
-					).join("");
-				}
+				nonce = await createAuthNonceInD1(env.DB as D1Database, clientId);
 			} else {
 				const bytes = new Uint8Array(16);
 				crypto.getRandomValues(bytes);

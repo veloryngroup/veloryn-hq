@@ -587,7 +587,7 @@ export async function createAuthNonceInD1(db: D1Database, clientId: string): Pro
   crypto.getRandomValues(bytes);
   const nonce = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + 5 * 60 * 1000).toISOString(); // 5-minute expiry
+  const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString(); // 15-minute expiry
 
   await db
     .prepare('INSERT INTO auth_nonces (nonce, client_id, expires_at_utc, used_at_utc, created_at_utc) VALUES (?, ?, ?, NULL, ?)')
