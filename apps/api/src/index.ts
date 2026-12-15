@@ -273,6 +273,7 @@ export default {
 			"X-Frame-Options": "DENY",
 			"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none';",
 			"Access-Control-Allow-Origin": matchedOrigin,
+			"Access-Control-Allow-Credentials": "true",
 			"Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
 			"Access-Control-Allow-Headers":
 				"Content-Type, Authorization, X-Breakglass-Token, Cf-Access-Jwt-Assertion, X-Session-Nonce",
