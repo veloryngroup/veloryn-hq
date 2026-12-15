@@ -147,7 +147,10 @@ export function App() {
 			const verifyRes = await fetch(`${API_BASE}/api/v1/auth/verify`, {
 				method: "POST",
 				credentials: "include",
-				headers: { "Content-Type": "application/json" },
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${response.credential}`,
+				},
 				body: JSON.stringify({ idToken: response.credential }),
 			});
 			const data = (await verifyRes.json()) as { success?: boolean; token?: string; actorId?: string; role?: string; error?: string };
