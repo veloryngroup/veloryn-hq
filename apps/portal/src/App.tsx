@@ -153,11 +153,22 @@ export function App() {
 				},
 				body: JSON.stringify({ idToken: response.credential }),
 			});
-			const data = (await verifyRes.json()) as { success?: boolean; token?: string; actorId?: string; role?: string; error?: string };
-			if (verifyRes.ok && data.success && data.token) {
-				sessionStorage.setItem("veloryn_auth_token", data.token);
-				setAuthToken(data.token);
-				setAuthState({ authenticated: true, actorId: data.actorId || null, role: data.role || "founder" });
+			const data = (await verifyRes.json()) as {
+				success?: boolean;
+				authenticated?: boolean;
+				token?: string;
+				sessionToken?: string;
+				actorId?: string;
+				identity?: string;
+				role?: string;
+				error?: string;
+			};
+			const resolvedToken = data.sessionToken || data.token;
+			const resolvedActor = data.identity || data.actorId || null;
+			if (verifyRes.ok && (data.authenticated || data.success) && resolvedToken) {
+				sessionStorage.setItem("veloryn_auth_token", resolvedToken);
+				setAuthToken(resolvedToken);
+				setAuthState({ authenticated: true, actorId: resolvedActor, role: data.role || "founder" });
 				setLoginStatus(null);
 			} else {
 				setLoginStatus(data.error || "Sign-in denied");
