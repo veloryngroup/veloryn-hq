@@ -66,7 +66,9 @@ export function App() {
 		role: null,
 	});
 	const [loginStatus, setLoginStatus] = useState<string | null>(null);
+	const [gsiReady, setGsiReady] = useState(false);
 	const googleBtnRef = useRef<HTMLDivElement | null>(null);
+	const initGsiRef = useRef<(() => void) | null>(null);
 
 	const [consoleData, setConsoleData] = useState<any>(null);
 	const [diagnosticsData, setDiagnosticsData] = useState<any>(null);
@@ -165,42 +167,53 @@ export function App() {
 	useEffect(() => {
 		if (authState.authenticated || !API_BASE) return;
 		let cancelled = false;
+		const renderGsiButton = (gg: any, nonce: string) => {
+			if (!gg?.accounts?.id || !googleBtnRef.current || cancelled) return;
+			gg.accounts.id.initialize({
+				client_id: "1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com",
+				callback: handleGoogleCredential,
+				nonce,
+			});
+			gg.accounts.id.renderButton(googleBtnRef.current, { theme: "outline", size: "large", text: "signin_with" });
+			setGsiReady(true);
+		};
 		const initGsi = async () => {
 			try {
 				const nonceRes = await fetch(`${API_BASE}/api/v1/auth/nonce`, { credentials: "include" });
-				if (!nonceRes.ok || cancelled) return;
+				if (!nonceRes.ok || cancelled) {
+					if (!cancelled) setLoginStatus(`Auth service returned HTTP ${nonceRes.status}`);
+					return;
+				}
 				const { nonce } = (await nonceRes.json()) as { nonce?: string };
 				if (!nonce || cancelled) return;
 				const g = (window as unknown as { google?: any }).google;
 				if (!g?.accounts?.id) {
-					const script = document.createElement("script");
-					script.src = "https://accounts.google.com/gsi/client";
-					script.async = true;
+					const existingScript = document.querySelector('script[src="https://accounts.google.com/gsi/client"]') as HTMLScriptElement | null;
+					const script = existingScript || document.createElement("script");
+					if (!existingScript) {
+						script.src = "https://accounts.google.com/gsi/client";
+						script.async = true;
+						document.head.appendChild(script);
+					}
 					script.onload = () => {
 						const gg = (window as unknown as { google?: any }).google;
-						if (gg?.accounts?.id && googleBtnRef.current && !cancelled) {
-							gg.accounts.id.initialize({
-								client_id: "1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com",
-								callback: handleGoogleCredential,
-								nonce,
-							});
-							gg.accounts.id.renderButton(googleBtnRef.current, { theme: "outline", size: "medium", text: "signin_with" });
-						}
+						renderGsiButton(gg, nonce);
 					};
-					document.head.appendChild(script);
-				} else if (googleBtnRef.current) {
-					g.accounts.id.initialize({
-						client_id: "1018500179469-7ooii7hq3fu2lkhi6vnah87vp3vooho4.apps.googleusercontent.com",
-						callback: handleGoogleCredential,
-						nonce,
-					});
-					g.accounts.id.renderButton(googleBtnRef.current, { theme: "outline", size: "medium", text: "signin_with" });
+					script.onerror = () => {
+						if (!cancelled) setLoginStatus("Google Sign-In script failed to load. Check network or browser blockers.");
+					};
+				} else {
+					renderGsiButton(g, nonce);
 				}
-			} catch {
-				// Ignore non-fatal GSI init errors
+			} catch (err) {
+				if (!cancelled) setLoginStatus(`Sign-in unavailable: ${err instanceof Error ? err.message : String(err)}`);
 			}
 		};
-		initGsi();
+		initGsiRef.current = () => {
+			setLoginStatus("Retrying Google Sign-In...");
+			void initGsi();
+		};
+		void initGsi();
 		return () => {
 			cancelled = true;
 		};
@@ -369,7 +382,13 @@ export function App() {
 		activeReservationsSen: 0,
 		unallocatedCompanyCapitalSen: 15500,
 	};
-	const pulse = consoleData?.companyPulse || { companyStatus: "Healthy", requiresAttentionCount: 0, whatVelorynIsDoing: "Loading...", blockers: [], nextAction: "" };
+	const pulse = consoleData?.companyPulse || {
+		companyStatus: "Healthy",
+		requiresAttentionCount: 0,
+		whatVelorynIsDoing: authState.authenticated ? "Loading live Veloryn state..." : "Sign in as Founder to view live operations.",
+		blockers: [],
+		nextAction: "",
+	};
 	const mayurix = consoleData?.businessUnits?.mayurix || {};
 	const epDetail = consoleData?.episodeDetail || null;
 	const finalAsset = epDetail?.finalAsset || null;
@@ -434,8 +453,7 @@ export function App() {
 						</div>
 					) : (
 						<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-							<div ref={googleBtnRef} />
-							{loginStatus && <span style={{ fontSize: 12, color: "#64748B" }}>{loginStatus}</span>}
+							<span className="vl-badge vl-badge-amber">Founder Sign-In Required</span>
 						</div>
 					)}
 				</div>
@@ -466,6 +484,46 @@ export function App() {
 							</button>
 						))}
 					</nav>
+
+					{!authState.authenticated && (
+						<div
+							className="vl-card"
+							style={{
+								marginBottom: 16,
+								borderColor: "#C7D2FE",
+								background: "#EEF2FF",
+								display: "flex",
+								justifyContent: "space-between",
+								alignItems: "center",
+								flexWrap: "wrap",
+								gap: 14,
+							}}
+						>
+							<div>
+								<div style={{ fontSize: 15, fontWeight: 700, color: "#1E1B4B" }}>Founder Sign-In Required</div>
+								<div style={{ fontSize: 13, color: "#4338CA", marginTop: 2 }}>
+									Sign in with your authorized Founder Google account to load Mayurix, Skandora, Approvals, Finance, and Controls.
+								</div>
+								{loginStatus && <div style={{ fontSize: 12.5, color: "#B91C1C", marginTop: 6 }}>{loginStatus}</div>}
+							</div>
+							<div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+								<div ref={googleBtnRef} />
+								{!gsiReady && (
+									<button
+										type="button"
+										className="vl-btn vl-btn-primary"
+										onClick={() => {
+											const gg = (window as unknown as { google?: any }).google;
+											if (gg?.accounts?.id) gg.accounts.id.prompt();
+											else initGsiRef.current?.();
+										}}
+									>
+										Sign in with Google
+									</button>
+								)}
+							</div>
+						</div>
+					)}
 
 					{actionFeedback && (
 						<div
