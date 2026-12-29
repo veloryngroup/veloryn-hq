@@ -805,6 +805,8 @@ export async function dispatchGitHubMediaRunner(params: {
 	callbackUrl: string;
 	jobType?: string;
 	shotAssetKeysJson?: string;
+	episodeTitle?: string;
+	narrationLinesJson?: string;
 	fetchImpl?: typeof fetch;
 }): Promise<{ dispatched: boolean; httpStatus?: number; errorClass?: 'TRANSIENT' | 'PERMANENT'; errorCode?: string; errorSummary?: string }> {
 	if (!params.githubToken?.trim()) {
@@ -837,6 +839,8 @@ export async function dispatchGitHubMediaRunner(params: {
 					callback_url: params.callbackUrl,
 					...(params.jobType ? { job_type: params.jobType } : {}),
 					...(params.shotAssetKeysJson ? { shot_asset_keys_json: params.shotAssetKeysJson } : {}),
+					...(params.episodeTitle ? { episode_title: params.episodeTitle } : {}),
+					...(params.narrationLinesJson ? { narration_lines_json: params.narrationLinesJson } : {}),
 				},
 			}),
 		});
@@ -867,7 +871,15 @@ export async function dispatchGitHubMediaRunner(params: {
  */
 export async function processCloudProductionQueueMessage(
 	db: D1Database,
-	msg: { kind: string; jobId: string; businessUnitId: 'MAYURIX' | 'SKANDORA'; episodeId?: string; correlationId?: string },
+	msg: {
+		kind: string;
+		jobId: string;
+		businessUnitId: 'MAYURIX' | 'SKANDORA';
+		episodeId?: string;
+		correlationId?: string;
+		episodeTitle?: string;
+		narrationLines?: string[];
+	},
 	options?: {
 		killSwitchActive?: boolean;
 		workerId?: string;
@@ -877,9 +889,9 @@ export async function processCloudProductionQueueMessage(
 		fetchImpl?: typeof fetch;
 		skipGitHubDispatch?: boolean;
 	}
-): Promise<{ processed: boolean; action: string; errorCode?: string }> {
+): Promise<{ processed: boolean; action: string; errorCode?: string; retryable?: boolean }> {
 	if (options?.killSwitchActive) {
-		return { processed: false, action: 'SKIPPED_KILL_SWITCH_ACTIVE' };
+		return { processed: false, action: 'SKIPPED_KILL_SWITCH_ACTIVE', retryable: true };
 	}
 	const existingDispatch = await db
 		.prepare("SELECT dispatch_id FROM cloud_runner_dispatches WHERE job_id = ? AND status IN ('dispatched', 'running', 'completed')")
@@ -912,6 +924,81 @@ export async function processCloudProductionQueueMessage(
 		return { processed: true, action: 'CLAIMED_AND_WAITING_CALLBACK' };
 	}
 
+	let episodeTitleForDispatch = typeof msg.episodeTitle === 'string' ? msg.episodeTitle.trim() : '';
+	let narrationLinesForDispatch: string[] = Array.isArray(msg.narrationLines)
+		? msg.narrationLines.map((l) => String(l || '').trim()).filter(Boolean)
+		: [];
+
+	if (claim.job.jobType === 'EPISODE_ASSEMBLE') {
+		if (!episodeTitleForDispatch || narrationLinesForDispatch.length === 0) {
+			const epRow = await db
+				.prepare('SELECT title, story_json, script_json FROM episode_production_state WHERE episode_id = ?')
+				.bind(msg.episodeId || claim.job.episodeId)
+				.first<{ title?: string; story_json?: string; script_json?: string }>()
+				.catch(() => null);
+			if (!episodeTitleForDispatch && epRow?.title) {
+				episodeTitleForDispatch = String(epRow.title).trim();
+			}
+			if (narrationLinesForDispatch.length === 0 && epRow?.script_json) {
+				try {
+					const parsedScript = JSON.parse(epRow.script_json) as unknown;
+					if (Array.isArray(parsedScript)) {
+						for (const s of parsedScript) {
+							if (s && typeof s === 'object' && typeof (s as { narration?: unknown }).narration === 'string' && (s as { narration: string }).narration.trim()) {
+								narrationLinesForDispatch.push((s as { narration: string }).narration.trim());
+							}
+						}
+					} else if (parsedScript && typeof parsedScript === 'object' && Array.isArray((parsedScript as { scenes?: unknown[] }).scenes)) {
+						for (const s of (parsedScript as { scenes: Array<{ narration?: unknown }> }).scenes) {
+							if (s && typeof s.narration === 'string' && s.narration.trim()) {
+								narrationLinesForDispatch.push(s.narration.trim());
+							}
+						}
+					}
+				} catch {
+					narrationLinesForDispatch = [];
+				}
+			}
+		}
+
+		const totalNarrationChars = narrationLinesForDispatch.reduce((acc, l) => acc + l.length, 0);
+		if (
+			!episodeTitleForDispatch ||
+			episodeTitleForDispatch.length > 120 ||
+			narrationLinesForDispatch.length === 0 ||
+			narrationLinesForDispatch.length > 20 ||
+			totalNarrationChars > 4000
+		) {
+			await handleProductionJobFailure(db, {
+				jobId: msg.jobId,
+				errorClass: 'PERMANENT',
+				errorCode: 'EPISODE_ASSEMBLY_INPUT_MISSING_OR_INVALID',
+				errorSummary: 'Approved episodeTitle or narrationLines missing/invalid for EPISODE_ASSEMBLE; never inventing script text.',
+				actorId: 'cf_queue_worker',
+			});
+			const failNow = new Date().toISOString();
+			await db
+				.prepare(
+					`UPDATE episode_production_state
+					 SET current_stage = 'BLOCKED',
+					     assembly_state = 'BLOCKED_MISSING_NARRATION_SCRIPT',
+					     blockers_json = '["Approved episode title or narration lines missing/invalid; assembly blocked."]',
+					     next_activity = 'Provide approved episode title and narration script before retrying assembly.',
+					     updated_at_utc = ?
+					 WHERE episode_id = ?`
+				)
+				.bind(failNow, msg.episodeId || claim.job.episodeId)
+				.run()
+				.catch(() => null);
+			return {
+				processed: false,
+				action: 'ASSEMBLY_INPUT_MISSING_FAIL_CLOSED',
+				errorCode: 'EPISODE_ASSEMBLY_INPUT_MISSING_OR_INVALID',
+				retryable: false,
+			};
+		}
+	}
+
 	const dispatch = await dispatchGitHubMediaRunner({
 		githubToken: options?.githubToken,
 		githubRepo: options?.githubRepo || 'veloryngroup/veloryn-hq',
@@ -922,10 +1009,13 @@ export async function processCloudProductionQueueMessage(
 		callbackUrl: options?.callbackUrl || 'https://veloryn-api.veloryn-hq.workers.dev/api/v1/cloud/runner/callback',
 		jobType: claim.job.jobType,
 		shotAssetKeysJson: claim.job.jobType === 'EPISODE_ASSEMBLE' ? claim.job.inputReference : undefined,
+		episodeTitle: claim.job.jobType === 'EPISODE_ASSEMBLE' ? episodeTitleForDispatch : undefined,
+		narrationLinesJson: claim.job.jobType === 'EPISODE_ASSEMBLE' ? JSON.stringify(narrationLinesForDispatch) : undefined,
 		fetchImpl: options?.fetchImpl,
 	});
 
 	if (!dispatch.dispatched) {
+		const isPermanent = dispatch.errorClass === 'PERMANENT';
 		await handleProductionJobFailure(db, {
 			jobId: msg.jobId,
 			errorClass: dispatch.errorClass || 'TRANSIENT',
@@ -933,7 +1023,30 @@ export async function processCloudProductionQueueMessage(
 			errorSummary: dispatch.errorSummary || 'Failed to dispatch GitHub Actions media runner.',
 			actorId: 'cf_queue_worker',
 		});
-		return { processed: false, action: 'DISPATCH_FAILED_NO_FALSE_PROGRESS', errorCode: dispatch.errorCode };
+		if (claim.job.jobType === 'EPISODE_ASSEMBLE' && claim.job.episodeId) {
+			const failNow = new Date().toISOString();
+			const errLabel = dispatch.errorSummary || dispatch.errorCode || 'GITHUB_DISPATCH_FAILED';
+			await db
+				.prepare(
+					`UPDATE episode_production_state
+					 SET current_stage = 'FAILED',
+					     assembly_state = 'ASSEMBLY_DISPATCH_FAILED',
+					     blockers_json = ?,
+					     last_completed_activity = ?,
+					     next_activity = 'Check GITHUB_DISPATCH_TOKEN and media_worker.yml, then retry assembly.',
+					     updated_at_utc = ?
+					 WHERE episode_id = ?`
+				)
+				.bind(JSON.stringify([errLabel]), `Off-laptop assembly dispatch failed (${dispatch.errorCode || 'GITHUB_DISPATCH_FAILED'})`, failNow, claim.job.episodeId)
+				.run()
+				.catch(() => null);
+		}
+		return {
+			processed: false,
+			action: 'DISPATCH_FAILED_NO_FALSE_PROGRESS',
+			errorCode: dispatch.errorCode,
+			retryable: !isPermanent,
+		};
 	}
 
 	const now = new Date().toISOString();
@@ -961,6 +1074,109 @@ export async function processCloudProductionQueueMessage(
 	});
 
 	return { processed: true, action: 'DISPATCHED_TO_GITHUB_MEDIA_RUNNER' };
+}
+
+export async function recoverStaleEpisodeAssemblyJobsInD1(
+	db: D1Database,
+	opts?: {
+		staleThresholdMs?: number;
+		queue?: { send(msg: unknown): Promise<void> } | null;
+	}
+): Promise<{ checked: number; retried: number; failed: number }> {
+	const thresholdMs = Math.max(1000, opts?.staleThresholdMs ?? 15 * 60 * 1000);
+	const cutoff = new Date(Date.now() - thresholdMs).toISOString();
+	const now = new Date().toISOString();
+	const staleRes = await db
+		.prepare(
+			`SELECT job_id, business_unit_id, episode_id, correlation_id, input_reference, retry_count, max_retries
+			 FROM cloud_production_jobs
+			 WHERE job_type = 'EPISODE_ASSEMBLE'
+			   AND status IN ('QUEUED', 'CLAIMED', 'RUNNING', 'WAITING_PROVIDER')
+			   AND updated_at < ?`
+		)
+		.bind(cutoff)
+		.all<Record<string, unknown>>()
+		.catch(() => ({ results: [] as Record<string, unknown>[] }));
+
+	const staleJobs = staleRes.results || [];
+	let retried = 0;
+	let failed = 0;
+
+	for (const row of staleJobs) {
+		const jobId = String(row.job_id);
+		const epId = String(row.episode_id || '');
+		const buId = (String(row.business_unit_id || 'MAYURIX') as 'MAYURIX' | 'SKANDORA');
+		const retryCount = Number(row.retry_count || 0);
+		const maxRetries = Number(row.max_retries || 3);
+
+		if (retryCount < maxRetries && opts?.queue?.send) {
+			await db
+				.prepare(
+					`UPDATE cloud_production_jobs
+					 SET status = 'RETRY_SCHEDULED',
+					     current_stage = 'assembly_retry_scheduled',
+					     retry_count = retry_count + 1,
+					     error_code = 'ASSEMBLY_STALE_RETRY',
+					     error_summary = 'Off-laptop assembly job timed out; scheduled bounded retry.',
+					     updated_at = ?
+					 WHERE job_id = ?`
+				)
+				.bind(now, jobId)
+				.run();
+			await opts.queue.send({
+				kind: 'cloud_production_job',
+				jobId,
+				businessUnitId: buId,
+				episodeId: epId,
+				correlationId: String(row.correlation_id || `CORR-${jobId}`),
+				jobType: 'EPISODE_ASSEMBLE',
+			});
+			retried++;
+		} else {
+			await db
+				.prepare(
+					`UPDATE cloud_production_jobs
+					 SET status = 'FAILED',
+					     current_stage = 'assembly_timeout_failed',
+					     error_code = 'ASSEMBLY_RUNNER_TIMEOUT',
+					     error_summary = 'Off-laptop assembly runner timed out without callback after retry ceiling.',
+					     completed_at = ?,
+					     updated_at = ?
+					 WHERE job_id = ?`
+				)
+				.bind(now, now, jobId)
+				.run();
+			if (epId) {
+				await db
+					.prepare(
+						`UPDATE episode_production_state
+						 SET current_stage = 'FAILED',
+						     assembly_state = 'ASSEMBLY_TIMEOUT_FAILED',
+						     blockers_json = '["Off-laptop assembly runner timed out without callback"]',
+						     last_completed_activity = ?,
+						     next_activity = 'Inspect System Health / media_worker.yml and retry episode assembly.',
+						     updated_at_utc = ?
+						 WHERE episode_id = ?`
+					)
+					.bind(`Assembly job ${jobId} timed out after ${retryCount} retries`, now, epId)
+					.run()
+					.catch(() => null);
+			}
+			await db
+				.prepare(
+					`INSERT INTO system_incidents (
+						incident_id, severity, business_unit_id, episode_id, job_id, agent_id,
+						canonical_state, friendly_summary, error_code, error_message, status, created_at_utc, updated_at_utc
+					) VALUES (?, 'ERROR', ?, ?, ?, 'AG-PROD-001', 'FAILED', ?, 'ASSEMBLY_RUNNER_TIMEOUT', 'Off-laptop assembly runner timed out without callback.', 'OPEN', ?, ?)`
+				)
+				.bind(`INC-ASM-${jobId}`, buId, epId || null, jobId, `${epId || jobId} assembly timed out without callback`, now, now)
+				.run()
+				.catch(() => null);
+			failed++;
+		}
+	}
+
+	return { checked: staleJobs.length, retried, failed };
 }
 
 export function getProductionResourceManifest() {

@@ -97,6 +97,7 @@ import {
   processShotPilotQueueMessage,
   getFounderOperatingConsoleSnapshot,
   recoverStaleShotPilotJobs,
+  saveSkandoraProductInputInD1,
 } from '../dist/apps/api/src/founder_console.js';
 import {
   getCanonicalFinanceProjection,
@@ -104,12 +105,15 @@ import {
   upsertOperatingPolicy,
   requestEpisodeAssembly,
   completeEpisodeAssemblyInD1,
+  evaluateFinalEpisodeQa,
   submitEpisodeFounderDecision,
   runMayurixAutonomousLoopTick,
   recordSystemIncident,
   getDiagnosticsSnapshot,
 } from '../dist/apps/api/src/autonomous_operations.js';
-import { assembleEpisodeOffLaptop } from './run_offlaptop_media_job.mjs';
+import { assembleEpisodeOffLaptop, generateSuspenseAudioWav, parseAndValidateAssemblyInputs } from './run_offlaptop_media_job.mjs';
+import { recoverStaleEpisodeAssemblyJobsInD1 } from '../dist/apps/api/src/cloud_runtime.js';
+import { generateHealthReport } from '../dist/packages/monitoring/src/index.js';
 import {
   buildMayurixCinematicShotPlan,
   buildMayurixVisualPrompt,
@@ -9476,7 +9480,11 @@ async function runTestSuite() {
       throw new Error(`Expected FINAL_ASSET_NOT_IN_CANONICAL_STORAGE fail-closed check: ${JSON.stringify(missingAssetAsm)}`);
     }
 
-    // 2. Dispatch off-laptop assembly job via requestEpisodeAssembly (no Founder-supplied metadata)
+    // 2. Dispatch off-laptop assembly job via requestEpisodeAssembly (with approved script narration)
+    await d1Adapter
+      .prepare('UPDATE episode_production_state SET script_json = ? WHERE episode_id = ?')
+      .bind(JSON.stringify({ scenes: [{ narration: 'In the sunken archive of Elyria, Emma approaches the resonant crystal.' }] }), epId)
+      .run();
     const dispatchedMsgs = [];
     const reqAsm = await requestEpisodeAssembly(d1Adapter, {
       episodeId: epId,
@@ -9487,7 +9495,7 @@ async function runTestSuite() {
       throw new Error(`Expected EPISODE_ASSEMBLE queue dispatch: ${JSON.stringify({ reqAsm, dispatchedMsgs })}`);
     }
 
-    // 3. Execute real FFmpeg + procedural suspense audio + real ffprobe using existing SH-01.mp4 (or CI FFmpeg fixture)
+    // 3. Execute real FFmpeg + narration WAV + suspense audio + opening title + real ffprobe using existing SH-01.mp4 (or CI FFmpeg fixture)
     const asmWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'veloryn-r2-asm-'));
     let sh01Path = path.resolve(process.cwd(), '..', 'scratch', 'mvp4_fal_pilot', 'MAYURIX-EP001_SH-01.mp4');
     if (!fs.existsSync(sh01Path)) {
@@ -9498,16 +9506,20 @@ async function runTestSuite() {
         { stdio: 'pipe' }
       );
     }
+    const narrWavPath = path.join(asmWorkDir, 'ep001_narr_fixture.wav');
+    generateSuspenseAudioWav(4, narrWavPath);
     let assembled;
     try {
       const finalOut = path.join(asmWorkDir, 'MAYURIX-EP001_FINAL.mp4');
       assembled = assembleEpisodeOffLaptop({
         episodeId: epId,
+        episodeTitle: 'Echoes of Eternity',
+        narrationWavPath: narrWavPath,
         shotFiles: [sh01Path, sh01Path, sh01Path, sh01Path],
         outputPath: finalOut,
         workDir: asmWorkDir,
       });
-      if (!assembled.audioPresent || assembled.durationSec < 20 || assembled.byteSize <= 100000 || assembled.sha256Digest.length !== 64) {
+      if (!assembled.audioPresent || !assembled.narrationPresent || !assembled.titleOrCaptionsPresent || assembled.durationSec < 20 || assembled.byteSize <= 100000 || assembled.sha256Digest.length !== 64) {
         throw new Error(`Unexpected real FFmpeg/ffprobe assembly output: ${JSON.stringify(assembled)}`);
       }
       const finalBytes = fs.readFileSync(finalOut);
@@ -9531,6 +9543,10 @@ async function runTestSuite() {
       durationSec: assembled.durationSec,
       byteLength: assembled.byteSize,
       audioPresent: assembled.audioPresent,
+      narrationPresent: assembled.narrationPresent,
+      titleOrCaptionsPresent: assembled.titleOrCaptionsPresent,
+      narrationEvidence: assembled.narrationEvidence,
+      titleCaptionEvidence: assembled.titleCaptionEvidence,
       resolution: assembled.resolution,
       ffprobeVerified: true,
     });
@@ -9864,6 +9880,10 @@ async function runTestSuite() {
       durationSec: 24.0,
       byteLength: mockMp4.length,
       audioPresent: true,
+      narrationPresent: true,
+      titleOrCaptionsPresent: true,
+      narrationEvidence: 'Piper TTS narration verified',
+      titleCaptionEvidence: 'Opening title verified',
       resolution: '1080x1920',
       ffprobeVerified: true,
     });
@@ -10085,7 +10105,6 @@ async function runTestSuite() {
       shotAdherence: 93,
       continuityWithReferencesAndAdjacent: 92,
     };
-
     const makeR5Ai = (opts) => ({
       run: async (model, input) => {
         if (String(model).includes('flux')) {
@@ -10168,6 +10187,7 @@ async function runTestSuite() {
     }
 
     // 3. Vision unavailable fails closed -> 0 paid video jobs + diagnostic incident
+    await d1Adapter.prepare("UPDATE founder_operating_policies SET max_spend_per_day_sen = 5000, max_spend_per_week_sen = 10000 WHERE business_unit_id = 'MAYURIX'").run();
     await d1Adapter.prepare("UPDATE mayurix_content_backlog SET status = 'DISTRIBUTION_READY'").run();
     const beforePaidB = Number((await d1Adapter.prepare('SELECT COUNT(*) AS c FROM paid_video_pilot_jobs').first())?.c || 0);
     const offlineState = { fluxCount: 0, visionUnavailable: true };
@@ -10198,6 +10218,7 @@ async function runTestSuite() {
     if (refFailTick.status !== 'AT_CONCURRENCY_CAP' || afterPaidC !== beforePaidC || refFailQ.length !== 0) {
       throw new Error(`Expected reference failure to fail closed with 0 paid jobs: ${JSON.stringify({ refFailTick, beforePaidC, afterPaidC, qLen: refFailQ.length })}`);
     }
+    await d1Adapter.prepare("UPDATE founder_operating_policies SET max_spend_per_day_sen = 1500, max_spend_per_week_sen = 4500 WHERE business_unit_id = 'MAYURIX'").run();
   });
 
   await assertCase('T-FINAL-REV-01: REQUEST_REVISION invokes AG-COO-001 and dispatches real off-laptop EPISODE_ASSEMBLE at RM0', async () => {
@@ -10224,6 +10245,461 @@ async function runTestSuite() {
     const epState = await d1Adapter.prepare('SELECT current_stage, assembly_state FROM episode_production_state WHERE episode_id = ?').bind(revEpId).first();
     if (!epState || epState.current_stage !== 'AUDIO_AND_EDITING' || epState.assembly_state !== 'OFFLAPTOP_ASSEMBLY_DISPATCHED') {
       throw new Error(`Expected AUDIO_AND_EDITING / OFFLAPTOP_ASSEMBLY_DISPATCHED after revision dispatch: ${JSON.stringify(epState)}`);
+    }
+  });
+
+  await assertCase('T-REP-01: Queue retry/ack & D1 emergency stop handling for cloud_production_job', async () => {
+    const jobId = `CPJ-REP01-${Date.now()}`;
+    const now = new Date().toISOString();
+    await d1Adapter
+      .prepare(
+        `INSERT INTO cloud_production_jobs (
+          job_id, business_unit_id, project_id, episode_id, job_type,
+          requested_by_actor_id, requested_by_agent_id, priority, status, current_stage,
+          checkpoints_json, idempotency_key, created_at, queued_at, input_reference,
+          provider, model, estimated_cost, actual_cost, approval_state, correlation_id, updated_at
+        ) VALUES (?, 'MAYURIX', 'PROJ-REP01', 'MAYURIX-EP001-COMPLETE', 'EPISODE_ASSEMBLE', 'veloryngroup@gmail.com', 'AG-PROD-001', 5, 'QUEUED', 'episode_assembly_queued', '{}', ?, ?, ?, '[]', 'ffmpeg_offlaptop', 'ffmpeg_concat_aac_v1', 0, 0, 'approved', ?, ?)`
+      )
+      .bind(jobId, `REP01:${jobId}`, now, now, `CORR-${jobId}`, now)
+      .run();
+
+    // Kill switch skips with retryable=true
+    const ksRes = await processCloudProductionQueueMessage(
+      d1Adapter,
+      { kind: 'cloud_production_job', jobId, businessUnitId: 'MAYURIX', episodeId: 'MAYURIX-EP001-COMPLETE' },
+      { killSwitchActive: true }
+    );
+    if (ksRes.processed || !ksRes.retryable) {
+      throw new Error(`Expected kill switch skip to be retryable: ${JSON.stringify(ksRes)}`);
+    }
+
+    // Transient dispatch error (502) returns retryable=true
+    const transRes = await processCloudProductionQueueMessage(
+      d1Adapter,
+      { kind: 'cloud_production_job', jobId, businessUnitId: 'MAYURIX', episodeId: 'MAYURIX-EP001-COMPLETE' },
+      {
+        githubToken: 'mock-gh-token',
+        fetchImpl: async () => new Response('Bad Gateway', { status: 502 }),
+      }
+    );
+    if (transRes.processed || !transRes.retryable) {
+      throw new Error(`Expected transient 502 dispatch error to be retryable: ${JSON.stringify(transRes)}`);
+    }
+
+    // Permanent missing token fails closed with retryable=false and updates episode_production_state out of AUDIO_AND_EDITING
+    const jobId2 = `CPJ-REP01-PERM-${Date.now()}`;
+    await d1Adapter
+      .prepare(
+        `INSERT INTO cloud_production_jobs (
+          job_id, business_unit_id, project_id, episode_id, job_type,
+          requested_by_actor_id, requested_by_agent_id, priority, status, current_stage,
+          checkpoints_json, idempotency_key, created_at, queued_at, input_reference,
+          provider, model, estimated_cost, actual_cost, approval_state, correlation_id, updated_at
+        ) VALUES (?, 'MAYURIX', 'PROJ-REP01', 'MAYURIX-EP001-COMPLETE', 'EPISODE_ASSEMBLE', 'veloryngroup@gmail.com', 'AG-PROD-001', 5, 'QUEUED', 'episode_assembly_queued', '{}', ?, ?, ?, '[]', 'ffmpeg_offlaptop', 'ffmpeg_concat_aac_v1', 0, 0, 'approved', ?, ?)`
+      )
+      .bind(jobId2, `REP01:${jobId2}`, now, now, `CORR-${jobId2}`, now)
+      .run();
+    const permRes = await processCloudProductionQueueMessage(
+      d1Adapter,
+      { kind: 'cloud_production_job', jobId: jobId2, businessUnitId: 'MAYURIX', episodeId: 'MAYURIX-EP001-COMPLETE' },
+      { githubToken: '' }
+    );
+    if (permRes.processed || permRes.retryable !== false) {
+      throw new Error(`Expected missing token to be permanent non-retryable failure: ${JSON.stringify(permRes)}`);
+    }
+    const epAfterPerm = await d1Adapter.prepare('SELECT current_stage, assembly_state FROM episode_production_state WHERE episode_id = ?').bind('MAYURIX-EP001-COMPLETE').first();
+    if (!epAfterPerm || epAfterPerm.current_stage !== 'FAILED' || epAfterPerm.assembly_state !== 'ASSEMBLY_DISPATCH_FAILED') {
+      throw new Error(`Expected episode_production_state FAILED / ASSEMBLY_DISPATCH_FAILED: ${JSON.stringify(epAfterPerm)}`);
+    }
+  });
+
+  await assertCase('T-REP-02: Stale EPISODE_ASSEMBLE recovery retries then fails closed at ceiling', async () => {
+    const staleJobId = `CPJ-STALE-${Date.now()}`;
+    const oldTs = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    await d1Adapter
+      .prepare(
+        `INSERT INTO cloud_production_jobs (
+          job_id, business_unit_id, project_id, episode_id, job_type,
+          requested_by_actor_id, requested_by_agent_id, priority, status, current_stage,
+          checkpoints_json, idempotency_key, created_at, queued_at, input_reference,
+          provider, model, estimated_cost, actual_cost, approval_state, correlation_id, retry_count, max_retries, updated_at
+        ) VALUES (?, 'MAYURIX', 'PROJ-STALE', 'MAYURIX-EP001-COMPLETE', 'EPISODE_ASSEMBLE', 'veloryngroup@gmail.com', 'AG-PROD-001', 5, 'WAITING_PROVIDER', 'awaiting_runner_callback', '{}', ?, ?, ?, '[]', 'ffmpeg_offlaptop', 'ffmpeg_concat_aac_v1', 0, 0, 'approved', ?, 3, 3, ?)`
+      )
+      .bind(staleJobId, `STALE:${staleJobId}`, oldTs, oldTs, `CORR-${staleJobId}`, oldTs)
+      .run();
+    const rec = await recoverStaleEpisodeAssemblyJobsInD1(d1Adapter, { staleThresholdMs: 60000 });
+    if (rec.failed < 1) {
+      throw new Error(`Expected stale assembly job at retry ceiling to fail closed: ${JSON.stringify(rec)}`);
+    }
+    const jobRow = await d1Adapter.prepare('SELECT status, error_code FROM cloud_production_jobs WHERE job_id = ?').bind(staleJobId).first();
+    if (!jobRow || jobRow.status !== 'FAILED' || jobRow.error_code !== 'ASSEMBLY_RUNNER_TIMEOUT') {
+      throw new Error(`Expected FAILED / ASSEMBLY_RUNNER_TIMEOUT: ${JSON.stringify(jobRow)}`);
+    }
+  });
+
+  await assertCase('T-REP-03: Strict Final QA rejects drone-only audio without narration or title', async () => {
+    const failQa = evaluateFinalEpisodeQa({
+      episodeId: 'MAYURIX-EP001',
+      finalSha256: 'a'.repeat(64),
+      byteLength: 500000,
+      durationSec: 24,
+      audioPresent: true,
+      narrationPresent: false,
+      titleOrCaptionsPresent: false,
+      resolution: '1080x1920',
+      allShotsApproved: true,
+      totalCostSen: 432,
+      maxSpendPerEpisodeSen: 500,
+      rightsAndProvenanceVerified: true,
+      ffprobeVerified: true,
+    });
+    if (failQa.status !== 'FAIL' || failQa.checks.narrationPresent || failQa.checks.titleOrCaptionsPresent) {
+      throw new Error(`Expected Final QA to FAIL when narration/title missing: ${JSON.stringify(failQa)}`);
+    }
+    const passQa = evaluateFinalEpisodeQa({
+      episodeId: 'MAYURIX-EP001',
+      finalSha256: 'a'.repeat(64),
+      byteLength: 500000,
+      durationSec: 24,
+      audioPresent: true,
+      narrationPresent: true,
+      titleOrCaptionsPresent: true,
+      narrationEvidence: 'Piper TTS en_GB-alan-medium (21.5s)',
+      titleCaptionEvidence: 'FFmpeg drawtext opening title',
+      resolution: '1080x1920',
+      allShotsApproved: true,
+      totalCostSen: 432,
+      maxSpendPerEpisodeSen: 500,
+      rightsAndProvenanceVerified: true,
+      ffprobeVerified: true,
+    });
+    if (passQa.status !== 'PASS' || !passQa.evidence?.narrationEvidence.includes('Piper TTS')) {
+      throw new Error(`Expected Final QA PASS with separate evidence: ${JSON.stringify(passQa)}`);
+    }
+  });
+
+  await assertCase('T-REP-04: Truthful Portal telemetry & capability-aware health reporting', async () => {
+    const health = await generateHealthReport({ ENVIRONMENT: 'staging', DB: d1Adapter });
+    if (health.status === 'healthy' || !health.subsystems.scheduledRecovery || !health.subsystems.mediaRunnerCallback) {
+      throw new Error(`Expected staging health not to report healthy with unconfigured subsystems: ${JSON.stringify(health)}`);
+    }
+    await d1Adapter.prepare("UPDATE agent_tasks SET status = 'COMPLETED' WHERE status IN ('RUNNING', 'ASSIGNED')").run();
+    const snap = await getFounderOperatingConsoleSnapshot(d1Adapter, { FAL_KEY: 'k', PUBLISHING_ENABLED: 'false' });
+    if (snap.companyPulse.companyStatus === 'Healthy' && snap.diagnosticsSummary.openIncidentCount > 0) {
+      throw new Error(`Expected companyStatus not to be Healthy with open incidents: ${JSON.stringify(snap.companyPulse)}`);
+    }
+    const activeWorking = (snap.workforceActivity || []).filter((w) => ['RUNNING', 'ASSIGNED'].includes(String(w.taskStatus || '')));
+    if (activeWorking.length > 0) {
+      throw new Error(`Expected 0 working agents when all tasks are completed/failed: ${JSON.stringify(activeWorking)}`);
+    }
+  });
+
+  await assertCase('T-REP-05: Skandora D1 persistence saves pending dossier without fabricating or auto-verifying', async () => {
+    const badRes = await saveSkandoraProductInputInD1(d1Adapter, {
+      listingUrl: 'https://example.com/fake',
+      priceMyr: '10.00',
+      affiliateLink: 'https://s.shopee.com.my/abc',
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (badRes.success || badRes.error !== 'UNSUPPORTED_MARKETPLACE_DOMAIN') {
+      throw new Error(`Expected non-Shopee/Lazada domain rejected: ${JSON.stringify(badRes)}`);
+    }
+    const okRes = await saveSkandoraProductInputInD1(d1Adapter, {
+      listingUrl: 'https://shopee.com.my/product/1005462958/28770614284',
+      priceMyr: 'RM268.90',
+      affiliateLink: 'https://s.shopee.com.my/4LLivL1qqb',
+      productName: 'Verified Listing Input Test',
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (!okRes.success || okRes.verificationStatus !== 'pending' || !okRes.dossierId) {
+      throw new Error(`Expected Skandora product saved as pending verification: ${JSON.stringify(okRes)}`);
+    }
+    const row = await d1Adapter.prepare('SELECT rights_status, price_snapshot_myr_sen FROM product_dossiers WHERE id = ?').bind(okRes.dossierId).first();
+    if (!row || row.rights_status !== 'pending' || row.price_snapshot_myr_sen !== 26890) {
+      throw new Error(`Expected persisted D1 dossier row with pending status & 26890 sen: ${JSON.stringify(row)}`);
+    }
+  });
+
+  await assertCase('T-REP-06: EPISODE_ASSEMBLE forwards validated episodeTitle & narrationLines to GitHub dispatch and runner, and fails closed when missing/invalid', async () => {
+    // 1. Runner input validator accepts valid inputs and rejects missing/oversized inputs
+    const validParsed = parseAndValidateAssemblyInputs({
+      episodeTitle: 'Meridian Signal',
+      narrationLinesJson: JSON.stringify(['Line one narration.', 'Line two narration.']),
+    });
+    if (validParsed.episodeTitle !== 'Meridian Signal' || validParsed.narrationLines.length !== 2) {
+      throw new Error(`Unexpected parseAndValidateAssemblyInputs output: ${JSON.stringify(validParsed)}`);
+    }
+    for (const badCase of [
+      { episodeTitle: '', narrationLinesJson: '["ok"]' },
+      { episodeTitle: 'Title', narrationLinesJson: '[]' },
+      { episodeTitle: 'Title', narrationLinesJson: 'not-json' },
+      { episodeTitle: 'Title', narrationLinesJson: JSON.stringify(['x'.repeat(4001)]) },
+    ]) {
+      let threw = false;
+      try {
+        parseAndValidateAssemblyInputs(badCase);
+      } catch {
+        threw = true;
+      }
+      if (!threw) throw new Error(`Expected parseAndValidateAssemblyInputs to reject: ${JSON.stringify(badCase)}`);
+    }
+
+    // 2. End-to-end pass-through from processCloudProductionQueueMessage -> GitHub workflow_dispatch body
+    const now = new Date().toISOString();
+    const passJobId = `CPJ-REP06-PASS-${Date.now()}`;
+    await d1Adapter
+      .prepare(
+        `INSERT INTO cloud_production_jobs (
+          job_id, business_unit_id, project_id, episode_id, job_type,
+          requested_by_actor_id, requested_by_agent_id, priority, status, current_stage,
+          checkpoints_json, idempotency_key, created_at, queued_at, input_reference,
+          provider, model, estimated_cost, actual_cost, approval_state, correlation_id, updated_at
+        ) VALUES (?, 'MAYURIX', 'PROJ-REP06', 'MAYURIX-EP001-COMPLETE', 'EPISODE_ASSEMBLE', 'veloryngroup@gmail.com', 'AG-PROD-001', 5, 'QUEUED', 'episode_assembly_queued', '{}', ?, ?, ?, '["SH-01.mp4"]', 'ffmpeg_offlaptop', 'ffmpeg_concat_aac_v1', 0, 0, 'approved', ?, ?)`
+      )
+      .bind(passJobId, `REP06:${passJobId}`, now, now, `CORR-${passJobId}`, now)
+      .run();
+
+    let capturedInputs = null;
+    const passDispatch = await processCloudProductionQueueMessage(
+      d1Adapter,
+      {
+        kind: 'cloud_production_job',
+        jobId: passJobId,
+        businessUnitId: 'MAYURIX',
+        episodeId: 'MAYURIX-EP001-COMPLETE',
+        episodeTitle: 'Echoes of Eternity',
+        narrationLines: ['Approved line one.', 'Approved line two.'],
+      },
+      {
+        githubToken: 'mock-gh-token',
+        fetchImpl: async (_url, init) => {
+          const parsedBody = JSON.parse(String(init?.body || '{}'));
+          capturedInputs = parsedBody.inputs;
+          return new Response(null, { status: 204 });
+        },
+      }
+    );
+    if (
+      !passDispatch.processed ||
+      capturedInputs?.episode_title !== 'Echoes of Eternity' ||
+      capturedInputs?.narration_lines_json !== JSON.stringify(['Approved line one.', 'Approved line two.'])
+    ) {
+      throw new Error(`Expected workflow_dispatch inputs to carry episode_title & narration_lines_json: ${JSON.stringify({ passDispatch, capturedInputs })}`);
+    }
+
+    // 3. Missing narration/title on an episode without script_json fails closed with 0 GitHub dispatches
+    const badEpId = `MAYURIX-REP06-EMPTY-${Date.now()}`;
+    await d1Adapter
+      .prepare(
+        `INSERT INTO episode_production_state (
+          episode_id, business_unit_id, title, objective_id, founder_objective, current_stage,
+          progress_pct, responsible_agent_id, last_completed_activity, next_activity,
+          blockers_json, provider_gateway, model_id, distribution_readiness,
+          story_json, script_json, canon_summary_json, workflow_stages_json,
+          voice_state, assembly_state, record_classification, updated_at_utc
+        ) VALUES (?, 'MAYURIX', '', 'OBJ-REP06', 'Test', 'PRODUCTION', 80, 'AG-PROD-001', 'Test', 'Test', '[]', 'fal', 'minimax/h3-max-turbo/image-to-video', 'NOT_READY', '{}', '{}', '{}', '[]', 'PENDING', 'WAITING', 'PRODUCTION', ?)`
+      )
+      .bind(badEpId, now)
+      .run();
+    const failJobId = `CPJ-REP06-FAIL-${Date.now()}`;
+    await d1Adapter
+      .prepare(
+        `INSERT INTO cloud_production_jobs (
+          job_id, business_unit_id, project_id, episode_id, job_type,
+          requested_by_actor_id, requested_by_agent_id, priority, status, current_stage,
+          checkpoints_json, idempotency_key, created_at, queued_at, input_reference,
+          provider, model, estimated_cost, actual_cost, approval_state, correlation_id, updated_at
+        ) VALUES (?, 'MAYURIX', 'PROJ-REP06', ?, 'EPISODE_ASSEMBLE', 'veloryngroup@gmail.com', 'AG-PROD-001', 5, 'QUEUED', 'episode_assembly_queued', '{}', ?, ?, ?, '["SH-01.mp4"]', 'ffmpeg_offlaptop', 'ffmpeg_concat_aac_v1', 0, 0, 'approved', ?, ?)`
+      )
+      .bind(failJobId, badEpId, `REP06:${failJobId}`, now, now, `CORR-${failJobId}`, now)
+      .run();
+
+    let ghCalledOnMissing = false;
+    const failDispatch = await processCloudProductionQueueMessage(
+      d1Adapter,
+      { kind: 'cloud_production_job', jobId: failJobId, businessUnitId: 'MAYURIX', episodeId: badEpId },
+      {
+        githubToken: 'mock-gh-token',
+        fetchImpl: async () => { ghCalledOnMissing = true; return new Response(null, { status: 204 }); },
+      }
+    );
+    const badEpAfter = await d1Adapter.prepare('SELECT current_stage, assembly_state FROM episode_production_state WHERE episode_id = ?').bind(badEpId).first();
+    if (
+      ghCalledOnMissing ||
+      failDispatch.processed ||
+      failDispatch.errorCode !== 'EPISODE_ASSEMBLY_INPUT_MISSING_OR_INVALID' ||
+      failDispatch.retryable !== false ||
+      badEpAfter?.current_stage !== 'BLOCKED'
+    ) {
+      throw new Error(`Expected missing assembly inputs to fail closed without GitHub dispatch: ${JSON.stringify({ ghCalledOnMissing, failDispatch, badEpAfter })}`);
+    }
+  });
+
+  await assertCase('LOOP-01: Off-laptop callback forwards narrationPresent & titleOrCaptionsPresent into completeEpisodeAssemblyInD1', async () => {
+    const { completeEpisodeAssemblyInD1 } = await import('../dist/apps/api/src/autonomous_operations.js');
+    const epId = `EP-CBQA-${Date.now()}`;
+    const now = new Date().toISOString();
+    const assetKey = `${epId}_FINAL.mp4`;
+    const fakeSha = 'a'.repeat(64);
+    const shotSha = 'b'.repeat(64);
+
+    await d1Adapter
+      .prepare(
+        `INSERT OR REPLACE INTO canonical_media_assets (asset_key, episode_id, shot_id, mime_type, byte_length, sha256, chunk_count, created_at_utc)
+         VALUES (?, ?, 'FINAL', 'video/mp4', 20480, ?, 1, ?)`
+      )
+      .bind(assetKey, epId, fakeSha, now)
+      .run();
+    for (const sid of ['SH-01', 'SH-02']) {
+      await d1Adapter
+        .prepare(
+          `INSERT OR REPLACE INTO episode_shot_pipeline (
+            episode_id, shot_id, status, narrative_purpose, keyframe_asset_key, keyframe_sha256,
+            video_asset_key, video_sha256, provider_gateway, model_id, provider_request_id,
+            resolution, duration_sec, estimated_cost_usd, estimated_cost_sen, actual_cost_usd, actual_cost_sen,
+            technical_qa_status, founder_qa_status, updated_at_utc
+          ) VALUES (?, ?, 'FOUNDER_APPROVED', 'hook', ?, ?, ?, ?, 'fal', 'minimax/h3-max-turbo/image-to-video', ?, '1080x1920', 6, 0.24, 108, 0.24, 108, 'PASS', 'APPROVED', ?)`
+        )
+        .bind(epId, sid, `${epId}_${sid}.png`, shotSha, `${epId}_${sid}.mp4`, shotSha, `req-${sid}`, now)
+        .run();
+    }
+
+    const failRes = await completeEpisodeAssemblyInD1(d1Adapter, {
+      episodeId: epId,
+      finalAssetKey: assetKey,
+      finalSha256: fakeSha,
+      durationSec: 12,
+      byteLength: 20480,
+      audioPresent: true,
+      narrationPresent: false,
+      titleOrCaptionsPresent: false,
+      resolution: '1080x1920',
+      ffprobeVerified: true,
+    });
+    if (failRes.success || failRes.error !== 'FINAL_EPISODE_QA_FAILED') {
+      throw new Error(`Expected missing narration/title to fail QA: ${JSON.stringify(failRes)}`);
+    }
+
+    const passRes = await completeEpisodeAssemblyInD1(d1Adapter, {
+      episodeId: epId,
+      finalAssetKey: assetKey,
+      finalSha256: fakeSha,
+      durationSec: 12,
+      byteLength: 20480,
+      audioPresent: true,
+      narrationPresent: true,
+      titleOrCaptionsPresent: true,
+      narrationEvidence: 'Piper TTS (en_US-libritts_r-medium.onnx, 10.2s)',
+      titleCaptionEvidence: 'FFmpeg drawtext opening title: "Echoes"',
+      resolution: '1080x1920',
+      ffprobeVerified: true,
+    });
+    if (!passRes.success) {
+      throw new Error(`Expected narration+title QA to PASS: ${JSON.stringify(passRes)}`);
+    }
+  });
+
+  await assertCase('LOOP-02: Founder REQUEST_REVISION scopes only affected shot(s) and increments revision_version', async () => {
+    const { submitEpisodeFounderDecision } = await import('../dist/apps/api/src/autonomous_operations.js');
+    const epId = `EP-REV-${Date.now()}`;
+    const now = new Date().toISOString();
+    await d1Adapter.prepare("UPDATE founder_operating_policies SET max_spend_per_day_sen = 5000, max_spend_per_week_sen = 10000 WHERE business_unit_id = 'MAYURIX'").run();
+    await d1Adapter
+      .prepare(
+        `INSERT OR REPLACE INTO episode_production_state (
+          episode_id, business_unit_id, title, founder_objective, current_stage, progress_pct,
+          responsible_agent_id, last_completed_activity, next_activity, blockers_json,
+          provider_gateway, model_id, distribution_readiness, workflow_stages_json,
+          voice_state, assembly_state, record_classification, updated_at_utc
+        ) VALUES (?, 'MAYURIX', 'Revision Test', 'Test', 'EPISODE_READY_FOR_FOUNDER_REVIEW', 95, 'AG-QA-001', 'QA', 'Review', '[]', 'fal', 'minimax/h3-max-turbo/image-to-video', 'NOT_STARTED', '[]', 'READY', 'ASSEMBLED', 'PRODUCTION', ?)`
+      )
+      .bind(epId, now)
+      .run();
+    await d1Adapter
+      .prepare(
+        `INSERT OR REPLACE INTO episode_final_assets (
+          episode_id, final_asset_key, final_sha256, duration_sec, byte_length, audio_present,
+          resolution, technical_qa_status, final_qa_score, final_qa_details_json,
+          total_cost_usd, total_cost_sen, founder_decision, updated_at_utc
+        ) VALUES (?, ?, ?, 24, 20480, 1, '1080x1920', 'PASS', 1.0, '{}', 0.96, 432, 'EPISODE_READY_FOR_FOUNDER_REVIEW', ?)`
+      )
+      .bind(epId, `${epId}_FINAL.mp4`, 'c'.repeat(64), now)
+      .run();
+    for (const sid of ['SH-01', 'SH-02', 'SH-03', 'SH-04']) {
+      await d1Adapter
+        .prepare(
+          `INSERT OR REPLACE INTO episode_shot_pipeline (
+            episode_id, shot_id, status, narrative_purpose, keyframe_asset_key, keyframe_sha256,
+            provider_gateway, model_id, resolution, duration_sec, technical_qa_status, founder_qa_status, updated_at_utc
+          ) VALUES (?, ?, 'FOUNDER_APPROVED', 'beat', ?, ?, 'fal', 'minimax/h3-max-turbo/image-to-video', '1080x1920', 6, 'PASS', 'APPROVED', ?)`
+        )
+        .bind(epId, sid, `${epId}_${sid}.png`, 'd'.repeat(64), now)
+        .run();
+    }
+
+    const queuedMsgs = [];
+    const revRes = await submitEpisodeFounderDecision(d1Adapter, {
+      episodeId: epId,
+      decision: 'REQUEST_REVISION',
+      notes: 'Make the crystal glow red in SH-03 instead of blue',
+      founderActorId: 'veloryngroup@gmail.com',
+      queue: { send: async (m) => { queuedMsgs.push(m); } },
+    });
+    const sh01 = await d1Adapter.prepare('SELECT status FROM episode_shot_pipeline WHERE episode_id = ? AND shot_id = ?').bind(epId, 'SH-01').first();
+    const sh03 = await d1Adapter.prepare('SELECT status FROM episode_shot_pipeline WHERE episode_id = ? AND shot_id = ?').bind(epId, 'SH-03').first();
+    await d1Adapter.prepare("UPDATE founder_operating_policies SET max_spend_per_day_sen = 1500, max_spend_per_week_sen = 4500 WHERE business_unit_id = 'MAYURIX'").run();
+    if (!revRes.success || revRes.revisionVersion !== 2 || sh01?.status !== 'FOUNDER_APPROVED' || sh03?.status !== 'REVISION_REQUIRED' || queuedMsgs.length !== 1) {
+      throw new Error(`Expected scoped revision on SH-03 only: ${JSON.stringify({ revRes, sh01, sh03, queuedMsgs })}`);
+    }
+  });
+
+  await assertCase('LOOP-03: Skandora dossier stays pending on URL+price alone and requires concrete evidence before production', async () => {
+    const { saveSkandoraProductInputInD1, verifySkandoraDossierInD1, produceSkandoraCampaignInD1 } = await import('../dist/apps/api/src/founder_console.js');
+    const saved = await saveSkandoraProductInputInD1(d1Adapter, {
+      listingUrl: 'https://shopee.com.my/product/12345/67890',
+      priceMyr: '59.90',
+      affiliateLink: 'https://s.shopee.com.my/abc123',
+      productName: 'Test Desk Lamp',
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (!saved.success || saved.verificationStatus !== 'pending' || !saved.dossierId || !saved.affiliateLinkId) {
+      throw new Error(`Expected pending dossier creation: ${JSON.stringify(saved)}`);
+    }
+    const unverifiedProd = await produceSkandoraCampaignInD1(d1Adapter, {
+      dossierId: saved.dossierId,
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (unverifiedProd.success || unverifiedProd.error !== 'SKANDORA_DOSSIER_NOT_VERIFIED') {
+      throw new Error(`Expected unverified dossier to block production: ${JSON.stringify(unverifiedProd)}`);
+    }
+    const badVerify = await verifySkandoraDossierInD1(d1Adapter, {
+      dossierId: saved.dossierId,
+      sellerRef: '',
+      stockAvailable: false,
+      commissionRateBps: 0,
+      claims: [],
+      affiliateLinkId: saved.affiliateLinkId,
+    });
+    if (badVerify.success || badVerify.rightsStatus !== 'pending') {
+      throw new Error(`Expected missing evidence to keep dossier pending: ${JSON.stringify(badVerify)}`);
+    }
+    const goodVerify = await verifySkandoraDossierInD1(d1Adapter, {
+      dossierId: saved.dossierId,
+      sellerRef: 'OfficialLampStoreMY',
+      stockAvailable: true,
+      commissionRateBps: 650,
+      claims: ['USB-C powered 3-mode dimming'],
+      affiliateLinkId: saved.affiliateLinkId,
+    });
+    if (!goodVerify.success || goodVerify.rightsStatus !== 'verified') {
+      throw new Error(`Expected complete evidence to verify dossier: ${JSON.stringify(goodVerify)}`);
+    }
+    const okProd = await produceSkandoraCampaignInD1(d1Adapter, {
+      dossierId: saved.dossierId,
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (!okProd.success || !okProd.campaignId) {
+      throw new Error(`Expected verified dossier to produce campaign: ${JSON.stringify(okProd)}`);
     }
   });
 

@@ -1,6 +1,13 @@
 import { type D1Database, prepareAuditEventStatement } from './db.js';
 import { HARD_CAPITAL_CEILING_SEN } from './cinematic_engine.js';
+import { prepareDistributionPackageInD1 } from './distribution.js';
 import { FAL_MINIMAX_DEFAULT_CAPABILITY } from './fal_video_provider.js';
+import { computeContentPackageDigest } from './media_engine.js';
+
+async function sha256Hex(text: string): Promise<string> {
+	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+	return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
 import {
 	createCompanyObjective,
 	executeObjectivePipeline,
@@ -491,6 +498,10 @@ export function evaluateFinalEpisodeQa(params: {
 	byteLength: number;
 	durationSec: number;
 	audioPresent: boolean;
+	narrationPresent?: boolean;
+	titleOrCaptionsPresent?: boolean;
+	narrationEvidence?: string;
+	titleCaptionEvidence?: string;
 	resolution: string;
 	allShotsApproved: boolean;
 	totalCostSen: number;
@@ -498,10 +509,14 @@ export function evaluateFinalEpisodeQa(params: {
 	rightsAndProvenanceVerified: boolean;
 	ffprobeVerified?: boolean;
 }) {
+	const narrationOk = Boolean(params.narrationPresent);
+	const titleOrCaptionsOk = Boolean(params.titleOrCaptionsPresent);
 	const checks = {
 		playableMedia: params.byteLength > 0 && params.finalSha256.length === 64,
 		formatAndOrientation: params.resolution.includes('1080') || params.resolution.includes('768'),
 		audioPresent: params.audioPresent,
+		narrationPresent: narrationOk,
+		titleOrCaptionsPresent: titleOrCaptionsOk,
 		durationValid: params.durationSec >= 10 && params.durationSec <= 180,
 		productionCompleteness: params.allShotsApproved,
 		policyCostCompliance: params.totalCostSen <= params.maxSpendPerEpisodeSen,
@@ -513,6 +528,8 @@ export function evaluateFinalEpisodeQa(params: {
 	const passed =
 		checks.playableMedia &&
 		checks.audioPresent &&
+		checks.narrationPresent &&
+		checks.titleOrCaptionsPresent &&
 		checks.durationValid &&
 		checks.productionCompleteness &&
 		checks.policyCostCompliance &&
@@ -522,6 +539,10 @@ export function evaluateFinalEpisodeQa(params: {
 		status: passed ? 'PASS' : 'FAIL',
 		score,
 		checks,
+		evidence: {
+			narrationEvidence: params.narrationEvidence || (narrationOk ? 'TTS narration track verified' : 'MISSING: No speech/narration track (background drone alone is insufficient)'),
+			titleCaptionEvidence: params.titleCaptionEvidence || (titleOrCaptionsOk ? 'Title/caption overlay verified' : 'MISSING: No opening title or captions'),
+		},
 		humanReviewRequired: 'FOUNDER_VISUAL_REVIEW_REQUIRED',
 	};
 }
@@ -533,6 +554,7 @@ export async function requestEpisodeAssembly(
 		requestedByActorId: string;
 		queue?: { send(msg: unknown): Promise<void> } | null;
 		killSwitchActive?: boolean;
+		allowTeaserWithoutNarration?: boolean;
 	}
 ): Promise<{
 	success: boolean;
@@ -543,6 +565,64 @@ export async function requestEpisodeAssembly(
 }> {
 	if (params.killSwitchActive) {
 		return { success: false, httpStatus: 503, error: 'EMERGENCY_KILL_SWITCH_ACTIVE' };
+	}
+	const epRow = await db
+		.prepare('SELECT title, story_json, script_json FROM episode_production_state WHERE episode_id = ?')
+		.bind(params.episodeId)
+		.first<{ title?: string; story_json?: string; script_json?: string }>()
+		.catch(() => null);
+	let episodeTitle = epRow?.title ? String(epRow.title) : '';
+	const narrationLines: string[] = [];
+	try {
+		const parsedScript = epRow?.script_json ? (JSON.parse(epRow.script_json) as unknown) : null;
+		if (Array.isArray(parsedScript)) {
+			for (const s of parsedScript) {
+				if (s && typeof s === 'object' && typeof (s as { narration?: unknown }).narration === 'string' && (s as { narration: string }).narration.trim()) {
+					narrationLines.push((s as { narration: string }).narration.trim());
+				}
+			}
+		} else if (parsedScript && typeof parsedScript === 'object' && Array.isArray((parsedScript as { scenes?: unknown[] }).scenes)) {
+			for (const s of (parsedScript as { scenes: Array<{ narration?: unknown }> }).scenes) {
+				if (s && typeof s.narration === 'string' && s.narration.trim()) {
+					narrationLines.push(s.narration.trim());
+				}
+			}
+		}
+		if (narrationLines.length === 0 && epRow?.story_json) {
+			const parsedStory = JSON.parse(epRow.story_json) as { title?: string; storyBeats?: Array<{ narration?: unknown }> };
+			if (!episodeTitle && parsedStory?.title) episodeTitle = String(parsedStory.title);
+			if (Array.isArray(parsedStory?.storyBeats)) {
+				for (const b of parsedStory.storyBeats) {
+					if (b && typeof b.narration === 'string' && b.narration.trim()) {
+						narrationLines.push(b.narration.trim());
+					}
+				}
+			}
+		}
+	} catch {
+		// Malformed script JSON handled below by fail-closed narration check
+	}
+
+	if (narrationLines.length === 0 && !params.allowTeaserWithoutNarration) {
+		const blockNow = new Date().toISOString();
+		await db
+			.prepare(
+				`UPDATE episode_production_state
+				 SET current_stage = 'BLOCKED',
+				     assembly_state = 'BLOCKED_MISSING_NARRATION_SCRIPT',
+				     blockers_json = '["Approved narration script lines missing; cannot assemble full episode without inventing text."]',
+				     next_activity = 'Provide approved script/narration lines in episode_production_state.script_json before assembly.',
+				     updated_at_utc = ?
+				 WHERE episode_id = ?`
+			)
+			.bind(blockNow, params.episodeId)
+			.run()
+			.catch(() => null);
+		return {
+			success: false,
+			httpStatus: 422,
+			error: 'EPISODE_NARRATION_SCRIPT_MISSING',
+		};
 	}
 	const shotsRes = await db
 		.prepare('SELECT * FROM episode_shot_pipeline WHERE episode_id = ? ORDER BY shot_id ASC')
@@ -619,6 +699,8 @@ export async function requestEpisodeAssembly(
 			correlationId,
 			jobType: 'EPISODE_ASSEMBLE',
 			shotAssetKeys,
+			episodeTitle: episodeTitle || params.episodeId,
+			narrationLines,
 		});
 	}
 
@@ -646,6 +728,10 @@ export async function completeEpisodeAssemblyInD1(
 		durationSec: number;
 		byteLength: number;
 		audioPresent: boolean;
+		narrationPresent?: boolean;
+		titleOrCaptionsPresent?: boolean;
+		narrationEvidence?: string;
+		titleCaptionEvidence?: string;
 		resolution?: string;
 		ffprobeVerified?: boolean;
 	}
@@ -699,6 +785,10 @@ export async function completeEpisodeAssemblyInD1(
 		byteLength: params.byteLength,
 		durationSec: params.durationSec,
 		audioPresent: params.audioPresent,
+		narrationPresent: params.narrationPresent,
+		titleOrCaptionsPresent: params.titleOrCaptionsPresent,
+		narrationEvidence: params.narrationEvidence,
+		titleCaptionEvidence: params.titleCaptionEvidence,
 		resolution: params.resolution || '1080x1920',
 		allShotsApproved: allApproved,
 		totalCostSen,
@@ -720,13 +810,16 @@ export async function completeEpisodeAssemblyInD1(
 		return { success: false, httpStatus: 422, error: 'FINAL_EPISODE_QA_FAILED', qa };
 	}
 
+	const assetClassification =
+		qa.checks.narrationPresent && qa.checks.titleOrCaptionsPresent ? 'FULL_EPISODE' : 'TEASER_COMPILATION';
+
 	await db
 		.prepare(
 			`INSERT INTO episode_final_assets (
 				episode_id, final_asset_key, final_sha256, duration_sec, byte_length, audio_present,
 				resolution, technical_qa_status, final_qa_score, final_qa_details_json,
-				total_cost_usd, total_cost_sen, founder_decision, updated_at_utc
-			) VALUES (?, ?, ?, ?, ?, ?, ?, 'PASS', ?, ?, ?, ?, 'EPISODE_READY_FOR_FOUNDER_REVIEW', ?)
+				total_cost_usd, total_cost_sen, founder_decision, asset_classification, updated_at_utc
+			) VALUES (?, ?, ?, ?, ?, ?, ?, 'PASS', ?, ?, ?, ?, 'EPISODE_READY_FOR_FOUNDER_REVIEW', ?, ?)
 			ON CONFLICT(episode_id) DO UPDATE SET
 				final_asset_key = excluded.final_asset_key,
 				final_sha256 = excluded.final_sha256,
@@ -740,6 +833,7 @@ export async function completeEpisodeAssemblyInD1(
 				total_cost_usd = excluded.total_cost_usd,
 				total_cost_sen = excluded.total_cost_sen,
 				founder_decision = 'EPISODE_READY_FOR_FOUNDER_REVIEW',
+				asset_classification = excluded.asset_classification,
 				updated_at_utc = excluded.updated_at_utc`
 		)
 		.bind(
@@ -754,6 +848,7 @@ export async function completeEpisodeAssemblyInD1(
 			JSON.stringify(qa),
 			totalCostUsd,
 			totalCostSen,
+			assetClassification,
 			now
 		)
 		.run();
@@ -813,7 +908,80 @@ export async function submitEpisodeFounderDecision(
 	}
 
 	if (params.decision === 'APPROVE_EPISODE') {
-		const pkgId = `DPKG-${params.episodeId}-${Date.now().toString(36).toUpperCase()}`;
+		const finalAssetKey = String(finalAsset.final_asset_key || `${params.episodeId}_FINAL.mp4`);
+		const finalSha256 = String(finalAsset.final_sha256 || '');
+		const epRow = await db
+			.prepare('SELECT title, script_json FROM episode_production_state WHERE episode_id = ?')
+			.bind(params.episodeId)
+			.first<{ title?: string; script_json?: string }>()
+			.catch(() => null);
+		const epTitle = String(epRow?.title || params.episodeId);
+		const captionText = `${epTitle} #MayurixWorlds #AIFilm #SciFi`;
+		const captionSha = await sha256Hex(captionText);
+		const rightsId = `RM-${params.episodeId}`;
+		const approvalId = `APR-${params.episodeId}-${Date.now().toString(36).toUpperCase()}`;
+
+		await db
+			.prepare(
+				`INSERT OR REPLACE INTO rights_manifests (
+					id, business_unit_id, subject_type, license_type, source_url, author_or_licensor,
+					commercial_use_allowed, model_terms_ref, attribution_text, sha256_digest,
+					verification_status, verified_by_agent_id, created_at_utc, updated_at_utc
+				) VALUES (?, 'MAYURIX', 'content_item', 'veloryn_original_ai_production', ?, 'Veloryn Group / Mayurix Worlds', 1, 'Cloudflare Workers AI + fal.ai + Piper TTS MIT', 'Original Mayurix Worlds production', ?, 'verified', 'AG-QA-001', ?, ?)`
+			)
+			.bind(rightsId, `/api/v1/media/assets/${encodeURIComponent(finalAssetKey)}`, finalSha256 || captionSha, now, now)
+			.run()
+			.catch(() => null);
+
+		const pkgDigest = await computeContentPackageDigest({
+			contentId: params.episodeId,
+			masterSha256: finalSha256,
+			captionSha256: captionSha,
+			rightsManifestRef: rightsId,
+		});
+
+		await db
+			.prepare(
+				`INSERT OR REPLACE INTO approvals (
+					id, kind, business_unit_id, subject_id, subject_digest, scope_json, status,
+					founder_actor_id, decided_at_utc, created_at_utc
+				) VALUES (?, 'content_release', 'MAYURIX', ?, ?, ?, 'approved', ?, ?, ?)`
+			)
+			.bind(approvalId, params.episodeId, pkgDigest, JSON.stringify({ episodeId: params.episodeId, publishingEnabled: false }), params.founderActorId, now, now)
+			.run()
+			.catch(() => null);
+
+		await db
+			.prepare(
+				`INSERT OR REPLACE INTO content_items (
+					id, business_unit_id, format, title, status, script_ref, rights_manifest_ref,
+					master_r2_key, master_sha256, caption_sha256, qa_state, approval_id, created_at_utc, updated_at_utc
+				) VALUES (?, 'MAYURIX', 'vertical_short_9x16', ?, 'ready_to_publish', ?, ?, ?, ?, ?, 'passed', ?, ?, ?)`
+			)
+			.bind(
+				params.episodeId,
+				epTitle,
+				epRow?.script_json ? `SCRIPT-${params.episodeId}` : null,
+				rightsId,
+				finalAssetKey,
+				finalSha256,
+				captionSha,
+				approvalId,
+				now,
+				now
+			)
+			.run()
+			.catch(() => null);
+
+		const distRes = await prepareDistributionPackageInD1(db, {
+			contentId: params.episodeId,
+			businessUnitId: 'MAYURIX',
+			targetChannelType: 'platform_agnostic_draft',
+			actorId: 'AG-DIST-001',
+		}).catch(() => null);
+
+		const pkgId =
+			distRes?.distributionPackageId || `DPKG-${params.episodeId}-${Date.now().toString(36).toUpperCase()}`;
 		await db
 			.prepare("UPDATE episode_final_assets SET founder_decision = 'APPROVED', distribution_package_id = ?, updated_at_utc = ? WHERE episode_id = ?")
 			.bind(pkgId, now, params.episodeId)
@@ -844,7 +1012,7 @@ export async function submitEpisodeFounderDecision(
 			episodeId: params.episodeId,
 			agentId: 'AG-DIST-001',
 			eventName: 'EPISODE_APPROVED_DISTRIBUTION_PREPARED',
-			message: `Founder approved ${params.episodeId}. Manual distribution package ${pkgId} prepared (PUBLISHING_ENABLED=false).`,
+			message: `Founder approved ${params.episodeId}. Distribution package ${pkgId} prepared (PUBLISHING_ENABLED=false).`,
 		});
 
 		const loopAdvance = await runMayurixAutonomousLoopTick(db, { triggerSource: 'EPISODE_APPROVED' }).catch(() => null);
@@ -852,8 +1020,32 @@ export async function submitEpisodeFounderDecision(
 	}
 
 	const mapped = params.decision === 'REQUEST_REVISION' ? 'REVISION_REQUIRED' : 'REJECTED';
-	let revisionSummary = params.notes || 'Founder requested episode revision';
+	const rawNotes = String(params.notes || 'Founder requested episode revision').trim();
+	let revisionSummary = rawNotes;
 	let assemblyJobId: string | undefined;
+	let scopedPlan: {
+		affectedShotIds: string[];
+		regenerateNarration: boolean;
+		regenerateTitle: boolean;
+		regenerateVideos: boolean;
+		estimatedIncrementalCostSen: number;
+		summary: string;
+	} = {
+		affectedShotIds: [],
+		regenerateNarration: /narrat|voice|script|line|dialogue|tts/i.test(rawNotes),
+		regenerateTitle: /title|caption|subtitle/i.test(rawNotes),
+		regenerateVideos: /shot|scene|visual|glow|color|crystal|red|blue|camera|motion|sh-0/i.test(rawNotes),
+		estimatedIncrementalCostSen: 0,
+		summary: rawNotes,
+	};
+
+	const explicitShotMatches = Array.from(rawNotes.matchAll(/\bSH-0[1-4]\b/gi)).map((m) => m[0].toUpperCase());
+	if (explicitShotMatches.length > 0) {
+		scopedPlan.affectedShotIds = Array.from(new Set(explicitShotMatches));
+		scopedPlan.regenerateVideos = true;
+	} else if (scopedPlan.regenerateVideos) {
+		scopedPlan.affectedShotIds = ['SH-04'];
+	}
 
 	if (params.decision === 'REQUEST_REVISION' && params.ai) {
 		try {
@@ -862,39 +1054,79 @@ export async function submitEpisodeFounderDecision(
 					{
 						role: 'system',
 						content:
-							'You are AG-COO-001 for Mayurix Worlds. Summarize the Founder revision request into a concise 1-sentence off-laptop re-edit/re-assembly directive without incurring paid video spend.',
+							'You are AG-COO-001 for Mayurix Worlds. Return ONLY compact JSON: {"affectedShotIds":["SH-01"],"regenerateNarration":false,"regenerateTitle":false,"regenerateVideos":false,"summary":"1-sentence scoped revision plan"}.',
 					},
 					{
 						role: 'user',
-						content: `Episode: ${params.episodeId}\nFounder notes: ${params.notes || 'Improve pacing, transitions, and audio mix.'}`,
+						content: `Episode: ${params.episodeId}\nFounder notes: ${rawNotes}`,
 					},
 				],
-				max_tokens: 150,
-				temperature: 0.2,
+				max_tokens: 180,
+				temperature: 0.1,
 			})) as { response?: string } | null;
-			if (aiRes?.response && typeof aiRes.response === 'string' && aiRes.response.trim().length > 0) {
-				revisionSummary = aiRes.response.trim().slice(0, 280);
+			if (aiRes?.response && typeof aiRes.response === 'string') {
+				const jsonMatch = aiRes.response.match(/\{[\s\S]*\}/);
+				if (jsonMatch) {
+					const parsed = JSON.parse(jsonMatch[0]) as Partial<typeof scopedPlan>;
+					if (Array.isArray(parsed.affectedShotIds)) {
+						scopedPlan.affectedShotIds = parsed.affectedShotIds
+							.map((s) => String(s).toUpperCase())
+							.filter((s) => /^SH-0[1-4]$/.test(s));
+					}
+					if (typeof parsed.regenerateNarration === 'boolean') scopedPlan.regenerateNarration = parsed.regenerateNarration;
+					if (typeof parsed.regenerateTitle === 'boolean') scopedPlan.regenerateTitle = parsed.regenerateTitle;
+					if (typeof parsed.regenerateVideos === 'boolean') scopedPlan.regenerateVideos = parsed.regenerateVideos;
+					if (typeof parsed.summary === 'string' && parsed.summary.trim()) {
+						scopedPlan.summary = parsed.summary.trim().slice(0, 280);
+						revisionSummary = scopedPlan.summary;
+					}
+				}
 			}
 		} catch {
-			// Fallback to Founder notes cleanly without failing revision dispatch
+			// Fallback to deterministic keyword scoping cleanly
 		}
 	}
+	scopedPlan.estimatedIncrementalCostSen = scopedPlan.regenerateVideos ? scopedPlan.affectedShotIds.length * 108 : 0;
+
+	const currentVersion = Number(finalAsset.revision_version || 1);
+	const nextVersion = params.decision === 'REQUEST_REVISION' ? currentVersion + 1 : currentVersion;
+	const diffSummary =
+		params.decision === 'REQUEST_REVISION'
+			? `v${nextVersion}: ${revisionSummary} (shots=${scopedPlan.affectedShotIds.join(',') || 'none'}, narration=${scopedPlan.regenerateNarration}, title=${scopedPlan.regenerateTitle}, estCostSen=${scopedPlan.estimatedIncrementalCostSen})`
+			: revisionSummary;
 
 	await db
-		.prepare('UPDATE episode_final_assets SET founder_decision = ?, founder_revision_notes = ?, updated_at_utc = ? WHERE episode_id = ?')
-		.bind(mapped, revisionSummary, now, params.episodeId)
-		.run();
+		.prepare(
+			'UPDATE episode_final_assets SET founder_decision = ?, founder_revision_notes = ?, revision_version = ?, revision_diff_summary = ?, updated_at_utc = ? WHERE episode_id = ?'
+		)
+		.bind(mapped, revisionSummary, nextVersion, diffSummary, now, params.episodeId)
+		.run()
+		.catch(async () => {
+			await db
+				.prepare('UPDATE episode_final_assets SET founder_decision = ?, founder_revision_notes = ?, updated_at_utc = ? WHERE episode_id = ?')
+				.bind(mapped, revisionSummary, now, params.episodeId)
+				.run();
+		});
+
 	await db
 		.prepare(
 			`UPDATE episode_production_state
 			 SET current_stage = ?,
 			     responsible_agent_id = 'AG-COO-001',
 			     last_completed_activity = ?,
-			     next_activity = 'AI COO & Creative Director scoping targeted revision without restarting approved scenes.',
+			     next_activity = ?,
 			     updated_at_utc = ?
 			 WHERE episode_id = ?`
 		)
-		.bind(mapped, `Founder ${mapped}: ${revisionSummary}`, now, params.episodeId)
+		.bind(
+			mapped,
+			`Founder ${mapped}: ${revisionSummary}`,
+			scopedPlan.affectedShotIds.length > 0
+				? `Regenerating scoped shot(s) ${scopedPlan.affectedShotIds.join(', ')} only (preserving approved shots).`
+				: 'AI COO & Production executing scoped re-edit / narration update.',
+			now,
+			params.episodeId
+		)
 		.run();
 	await writeDiagnosticLog(db, {
 		severity: 'WARNING',
@@ -902,18 +1134,51 @@ export async function submitEpisodeFounderDecision(
 		episodeId: params.episodeId,
 		agentId: 'AG-COO-001',
 		eventName: `EPISODE_${mapped}`,
-		message: `Founder marked ${params.episodeId} as ${mapped}: ${revisionSummary}`,
+		message: `Founder marked ${params.episodeId} as ${mapped}: ${diffSummary}`,
 	});
 
 	if (params.decision === 'REQUEST_REVISION' && params.queue?.send && !params.killSwitchActive) {
-		const asmRes = await requestEpisodeAssembly(db, {
-			episodeId: params.episodeId,
-			requestedByActorId: params.founderActorId,
-			queue: params.queue,
-			killSwitchActive: params.killSwitchActive,
-		});
-		if (asmRes.success && asmRes.jobId) {
-			assemblyJobId = asmRes.jobId;
+		if (scopedPlan.regenerateVideos && scopedPlan.affectedShotIds.length > 0) {
+			const spendCheck = await checkRollingSpendPolicyInD1(db, 'MAYURIX', scopedPlan.estimatedIncrementalCostSen);
+			const finance = await getCanonicalFinanceProjection(db);
+			if (!spendCheck.allowed || finance.remainingProviderMyrSen < scopedPlan.estimatedIncrementalCostSen) {
+				await recordSystemIncident(db, {
+					severity: 'WARNING',
+					businessUnitId: 'MAYURIX',
+					episodeId: params.episodeId,
+					agentId: 'AG-FIN-001',
+					canonicalState: 'REVISION_FUNDING_OR_POLICY_BLOCKED',
+					friendlySummary: `${params.episodeId} scoped revision requires Founder budget/policy authorization`,
+					errorCode: !spendCheck.allowed ? `POLICY_${spendCheck.breachedWindow}_LIMIT_EXCEEDED` : 'INSUFFICIENT_PROVIDER_BALANCE',
+					errorMessage: `Scoped revision est. RM${(scopedPlan.estimatedIncrementalCostSen / 100).toFixed(2)} blocked by policy or balance.`,
+					status: 'ESCALATED',
+				});
+			} else {
+				for (const shotId of scopedPlan.affectedShotIds) {
+					await db
+						.prepare("UPDATE episode_shot_pipeline SET status = 'REVISION_REQUIRED', technical_qa_status = 'PENDING', updated_at_utc = ? WHERE episode_id = ? AND shot_id = ?")
+						.bind(now, params.episodeId, shotId)
+						.run()
+						.catch(() => null);
+					await params.queue.send({
+						kind: 'shot_pilot_generation',
+						jobId: `REV-${params.episodeId}-${shotId}-${Date.now().toString(36).toUpperCase()}`,
+						episodeId: params.episodeId,
+						shotId,
+						revisionNotes: rawNotes,
+					});
+				}
+			}
+		} else {
+			const asmRes = await requestEpisodeAssembly(db, {
+				episodeId: params.episodeId,
+				requestedByActorId: params.founderActorId,
+				queue: params.queue,
+				killSwitchActive: params.killSwitchActive,
+			});
+			if (asmRes.success && asmRes.jobId) {
+				assemblyJobId = asmRes.jobId;
+			}
 		}
 	}
 
@@ -921,9 +1186,63 @@ export async function submitEpisodeFounderDecision(
 		success: true,
 		httpStatus: 200,
 		decision: mapped,
+		revisionVersion: nextVersion,
+		revisionScope: scopedPlan,
+		revisionDiffSummary: diffSummary,
 		...(assemblyJobId ? { assemblyJobId } : {}),
 		...(params.decision === 'REQUEST_REVISION' ? { revisionSummary } : {}),
 	};
+}
+
+export async function checkRollingSpendPolicyInD1(
+	db: D1Database,
+	businessUnitId: 'MAYURIX' | 'SKANDORA',
+	estimatedCostSen: number
+): Promise<{
+	allowed: boolean;
+	breachedWindow?: 'DAY' | 'WEEK' | 'MONTH';
+	daySpendSen: number;
+	weekSpendSen: number;
+	monthSpendSen: number;
+	policy: Awaited<ReturnType<typeof getOperatingPolicy>>;
+}> {
+	const policy = await getOperatingPolicy(db, businessUnitId);
+	const nowMs = Date.now();
+	const dayCutoff = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+	const weekCutoff = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+	const monthCutoff = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+	const sumWindow = async (cutoffIso: string): Promise<number> => {
+		const row = await db
+			.prepare(
+				`SELECT COALESCE(SUM(CASE WHEN actual_cost_sen > 0 THEN actual_cost_sen ELSE reserved_budget_sen END), 0) AS total
+				 FROM paid_video_pilot_jobs
+				 WHERE business_unit_id = ?
+				   AND status != 'FAILED'
+				   AND updated_at_utc >= ?`
+			)
+			.bind(businessUnitId, cutoffIso)
+			.first<{ total?: number }>()
+			.catch(() => null);
+		return Number(row?.total || 0);
+	};
+
+	const [daySpendSen, weekSpendSen, monthSpendSen] = await Promise.all([
+		sumWindow(dayCutoff),
+		sumWindow(weekCutoff),
+		sumWindow(monthCutoff),
+	]);
+
+	if (daySpendSen + estimatedCostSen > policy.maxSpendPerDaySen) {
+		return { allowed: false, breachedWindow: 'DAY', daySpendSen, weekSpendSen, monthSpendSen, policy };
+	}
+	if (weekSpendSen + estimatedCostSen > policy.maxSpendPerWeekSen) {
+		return { allowed: false, breachedWindow: 'WEEK', daySpendSen, weekSpendSen, monthSpendSen, policy };
+	}
+	if (monthSpendSen + estimatedCostSen > policy.maxSpendPerMonthSen) {
+		return { allowed: false, breachedWindow: 'MONTH', daySpendSen, weekSpendSen, monthSpendSen, policy };
+	}
+	return { allowed: true, daySpendSen, weekSpendSen, monthSpendSen, policy };
 }
 
 export async function runMayurixAutonomousLoopTick(
@@ -979,6 +1298,26 @@ export async function runMayurixAutonomousLoopTick(
 			status: 'FOUNDER_FUNDING_DECISION_REQUIRED',
 			backlogCount: Number(countRow?.c || 0),
 			message: 'Episode cost exceeds Operating Policy max spend per episode; escalated to Founder.',
+		};
+	}
+
+	const rollingCheck = await checkRollingSpendPolicyInD1(db, 'MAYURIX', estimatedEpisodeCostSen);
+	if (!rollingCheck.allowed) {
+		await recordSystemIncident(db, {
+			severity: 'WARNING',
+			businessUnitId: 'MAYURIX',
+			agentId: 'AG-FIN-001',
+			canonicalState: `POLICY_${rollingCheck.breachedWindow}_LIMIT_EXCEEDED`,
+			friendlySummary: `Rolling ${rollingCheck.breachedWindow?.toLowerCase()} spend limit reached`,
+			errorCode: `POLICY_${rollingCheck.breachedWindow}_LIMIT_EXCEEDED`,
+			errorMessage: `Rolling ${rollingCheck.breachedWindow} spend check blocked next episode (day=${rollingCheck.daySpendSen}, week=${rollingCheck.weekSpendSen}, month=${rollingCheck.monthSpendSen}).`,
+			status: 'ESCALATED',
+		});
+		const countRow = await db.prepare('SELECT COUNT(*) AS c FROM mayurix_content_backlog').first<{ c?: number }>().catch(() => null);
+		return {
+			status: 'FOUNDER_FUNDING_DECISION_REQUIRED',
+			backlogCount: Number(countRow?.c || 0),
+			message: `Rolling ${rollingCheck.breachedWindow?.toLowerCase()} spend cap reached; escalated to Founder.`,
 		};
 	}
 
@@ -1078,16 +1417,65 @@ export async function runMayurixAutonomousLoopTick(
 			};
 		}
 
-		// Extract AI-generated creative direction from task_deliverables (zero hardcoded episode titles)
-		const delivRow = await db
-			.prepare("SELECT title, content_json FROM task_deliverables WHERE objective_id = ? AND business_unit_id = 'MAYURIX' ORDER BY created_at_utc DESC LIMIT 1")
+		// Extract AI-generated creative direction from completed agent_tasks.output_payload_json; fail closed if absent/invalid
+		const taskRowsRes = await db
+			.prepare("SELECT assigned_agent_id, task_type, output_payload_json FROM agent_tasks WHERE objective_id = ? AND business_unit_id = 'MAYURIX' AND status = 'COMPLETED' ORDER BY completed_at_utc DESC")
 			.bind(createdObjId)
-			.first<{ title?: string; content_json?: string }>()
-			.catch(() => null);
-		const parsedContent = delivRow?.content_json ? JSON.parse(delivRow.content_json) : {};
-		const aiTitle = String(parsedContent.episodeTitle || parsedContent.title || delivRow?.title || `${newEpId} Autonomous Concept`).slice(0, 80);
+			.all<{ assigned_agent_id?: string; task_type?: string; output_payload_json?: string }>()
+			.catch(() => ({ results: [] as Array<{ assigned_agent_id?: string; task_type?: string; output_payload_json?: string }> }));
+		const completedTasks = taskRowsRes.results || [];
+		let parsedContent: Record<string, unknown> = {};
+		let matchedTitle = '';
+		let matchedSynopsis = '';
+		for (const row of completedTasks) {
+			let payload: Record<string, unknown> = {};
+			try {
+				payload = row?.output_payload_json ? (JSON.parse(row.output_payload_json) as Record<string, unknown>) : {};
+			} catch {
+				payload = {};
+			}
+			let candidate: Record<string, unknown> = payload;
+			if (typeof payload.content === 'string') {
+				try {
+					const inner = JSON.parse(payload.content) as Record<string, unknown>;
+					if (inner && typeof inner === 'object') candidate = inner;
+				} catch {
+					// keep outer payload if content is not JSON
+				}
+			}
+			const t = String(candidate.episodeTitle || candidate.title || '').trim();
+			const s = String(candidate.summary || candidate.synopsis || candidate.deliverable || '').trim();
+			if (t && s) {
+				parsedContent = candidate;
+				matchedTitle = t;
+				matchedSynopsis = s;
+				break;
+			}
+		}
+		const rawTitle = matchedTitle;
+		const rawSynopsis = matchedSynopsis;
+		if (!rawTitle || !rawSynopsis) {
+			await recordSystemIncident(db, {
+				severity: 'ERROR',
+				businessUnitId: 'MAYURIX',
+				episodeId: newEpId,
+				agentId: 'AG-CREAT-001',
+				canonicalState: 'AI_DELIVERABLE_INVALID_OR_MISSING',
+				friendlySummary: `${newEpId} AI deliverable missing valid title or synopsis; blocked`,
+				errorCode: 'AI_DELIVERABLE_INVALID_OR_MISSING',
+				errorMessage: `Objective ${createdObjId} produced no valid episodeTitle/summary in task_deliverables.`,
+				status: 'ESCALATED',
+			});
+			return {
+				status: 'AT_CONCURRENCY_CAP',
+				objectiveId: createdObjId,
+				backlogCount,
+				message: `AI deliverable missing valid title/synopsis for ${newEpId}; production blocked.`,
+			};
+		}
+		const aiTitle = rawTitle.slice(0, 80);
 		const aiGenre = String(parsedContent.genre || 'Sci-Fi Mystery');
-		const aiSynopsis = String(parsedContent.summary || parsedContent.synopsis || `AI-developed episode concept for ${newEpId} (${createdObjId}).`).slice(0, 280);
+		const aiSynopsis = rawSynopsis.slice(0, 280);
 		const blId = `BL-${newEpId}-${Date.now().toString(36).toUpperCase()}`;
 
 		await db
@@ -1148,7 +1536,13 @@ export async function runMayurixAutonomousLoopTick(
 					policy.preferredProvider,
 					policy.preferredModel,
 					JSON.stringify({ title: nextConcept.title, genre: nextConcept.genre, synopsis: nextConcept.synopsis }),
-					JSON.stringify({ scenes: 4, targetDurationSec: policy.targetEpisodeDurationSec }),
+					JSON.stringify({
+						scenes: shotIds.map((sid, i) => ({
+							beatId: `BEAT-${sid}`,
+							narration: `Scene ${i + 1} (${String(nextConcept.title)}): ${String(nextConcept.synopsis)}`,
+						})),
+						targetDurationSec: policy.targetEpisodeDurationSec,
+					}),
 					JSON.stringify({ objectiveId: createdObjectiveId || null, policyAuthorized: true }),
 					JSON.stringify(workflowStages),
 					now
@@ -1264,6 +1658,55 @@ export async function runMayurixAutonomousLoopTick(
 			};
 
 			const charPrompt = buildCanonicalCharacterReferencePrompt(charBible, worldBible);
+
+			// Persist canonical bibles into mayurix_story_bibles & sibling canon tables
+			await db
+				.prepare(
+					`INSERT OR REPLACE INTO mayurix_story_bibles (
+						id, business_unit_id, working_title, genre, tone, storytelling_style, visual_style,
+						story_json, status, created_by_actor_id, created_at_utc, updated_at_utc
+					) VALUES (?, 'MAYURIX', ?, ?, ?, ?, ?, ?, 'active', 'AG-CREAT-001', ?, ?)`
+				)
+				.bind(
+					storyBible.storyId,
+					storyBible.workingTitle,
+					storyBible.genre,
+					storyBible.tone,
+					storyBible.storytellingStyle,
+					storyBible.visualStyle,
+					JSON.stringify(storyBible),
+					now,
+					now
+				)
+				.run()
+				.catch(() => null);
+			await db
+				.prepare(
+					`INSERT OR REPLACE INTO mayurix_character_bibles (
+						id, business_unit_id, story_id, canonical_name, character_json, locked, created_at_utc, updated_at_utc
+					) VALUES (?, 'MAYURIX', ?, ?, ?, 1, ?, ?)`
+				)
+				.bind(`${epId}-CHAR-01`, storyBible.storyId, charBible.canonicalName, JSON.stringify(charBible), now, now)
+				.run()
+				.catch(() => null);
+			await db
+				.prepare(
+					`INSERT OR REPLACE INTO mayurix_world_bibles (
+						id, business_unit_id, story_id, environment_name, world_json, locked, created_at_utc, updated_at_utc
+					) VALUES (?, 'MAYURIX', ?, ?, ?, 1, ?, ?)`
+				)
+				.bind(worldBible.environmentId, storyBible.storyId, worldBible.name, JSON.stringify(worldBible), now, now)
+				.run()
+				.catch(() => null);
+			await db
+				.prepare(
+					`INSERT OR REPLACE INTO mayurix_object_bibles (
+						id, business_unit_id, story_id, canonical_name, object_json, locked, created_at_utc, updated_at_utc
+					) VALUES (?, 'MAYURIX', ?, ?, ?, 1, ?, ?)`
+				)
+				.bind(`${epId}-OBJ-01`, storyBible.storyId, objBible.canonicalName, JSON.stringify(objBible), now, now)
+				.run()
+				.catch(() => null);
 			const objPrompt = buildCanonicalObjectReferencePrompt(objBible, worldBible);
 
 			let charRes: Awaited<ReturnType<CloudflareWorkersAiImageProvider['generateImage']>> | null = null;
@@ -1995,6 +2438,36 @@ export async function runMayurixAutonomousLoopTick(
 		backlogCount,
 		message: 'Backlog queue up to date.',
 	};
+}
+
+export async function runWeeklyGovernanceAuditInD1(db: D1Database): Promise<{
+	status: 'PASS' | 'DISCREPANCY_ESCALATED';
+	summary: string;
+}> {
+	const finance = await getCanonicalFinanceProjection(db);
+	const overCeiling = finance.committedPrepaidMyrSen > HARD_CAPITAL_CEILING_SEN;
+	const negativeBalance = finance.remainingProviderMyrSen < 0;
+	if (overCeiling || negativeBalance) {
+		await recordSystemIncident(db, {
+			severity: 'CRITICAL',
+			businessUnitId: 'HQ',
+			agentId: 'AG-AUD-001',
+			canonicalState: 'INTERNAL_AUDIT_DISCREPANCY',
+			friendlySummary: 'Internal Audit detected capital ceiling or provider balance discrepancy',
+			errorCode: 'AUDIT_FINANCIAL_DISCREPANCY',
+			errorMessage: `committed=${finance.committedPrepaidMyrSen}, consumed=${finance.actualConsumedMyrSen}, remaining=${finance.remainingProviderMyrSen}`,
+			status: 'ESCALATED',
+		});
+		return { status: 'DISCREPANCY_ESCALATED', summary: 'Audit escalated financial discrepancy.' };
+	}
+	await writeDiagnosticLog(db, {
+		severity: 'INFO',
+		businessUnitId: 'HQ',
+		agentId: 'AG-AUD-001',
+		eventName: 'WEEKLY_INTERNAL_AUDIT_PASS',
+		message: `Internal Audit reconciliation passed (committed=${finance.committedPrepaidMyrSen} sen, consumed=${finance.actualConsumedMyrSen} sen).`,
+	});
+	return { status: 'PASS', summary: 'Internal Audit reconciliation passed.' };
 }
 
 export async function getDiagnosticsSnapshot(

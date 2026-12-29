@@ -31,6 +31,14 @@ on:
         description: 'JSON array of canonical shot asset keys'
         required: false
         type: string
+      episode_title:
+        description: 'Approved episode title for opening overlay'
+        required: false
+        type: string
+      narration_lines_json:
+        description: 'JSON array of approved narration lines for Piper TTS'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -55,10 +63,50 @@ jobs:
       - name: Build Backend TypeScript Modules
         run: node ./node_modules/typescript/bin/tsc -p tsconfig.build.json
 
-      - name: Install FFmpeg (RM0 Ubuntu package)
+      - name: Cache Pinned Piper TTS Binary & LibriTTS-R Voice Model
+        id: cache-piper
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/veloryn-tts
+          key: piper-2023.11.14-2-libritts_r-medium-v1
+
+      - name: Install & Verify Pinned Piper TTS (MIT) and en_US-libritts_r-medium (CC BY 4.0)
+        run: |
+          TTS_DIR="$HOME/.cache/veloryn-tts"
+          mkdir -p "$TTS_DIR"
+          PIPER_TAR="$TTS_DIR/piper_linux_x86_64.tar.gz"
+          PIPER_SHA="a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992"
+          MODEL_ONNX="$TTS_DIR/en_US-libritts_r-medium.onnx"
+          MODEL_ONNX_SHA="10bb85e071d616fcf4071f369f1799d0491492ab3c5d552ec19fb548fac13195"
+          MODEL_JSON="$TTS_DIR/en_US-libritts_r-medium.onnx.json"
+          MODEL_JSON_SHA="f1f46154f0daa7cf65b7b241ad1ba2be76e322297563174af6e9a86a0bf62421"
+
+          if [ ! -x "$TTS_DIR/piper/piper" ]; then
+            curl -fsSL -o "$PIPER_TAR" "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz"
+            echo "$PIPER_SHA  $PIPER_TAR" | sha256sum -c -
+            tar -xzf "$PIPER_TAR" -C "$TTS_DIR"
+            rm -f "$PIPER_TAR"
+          fi
+          if [ ! -f "$MODEL_ONNX" ]; then
+            curl -fsSL -o "$MODEL_ONNX" "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx"
+          fi
+          if [ ! -f "$MODEL_JSON" ]; then
+            curl -fsSL -o "$MODEL_JSON" "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx.json"
+          fi
+          echo "$MODEL_ONNX_SHA  $MODEL_ONNX" | sha256sum -c -
+          echo "$MODEL_JSON_SHA  $MODEL_JSON" | sha256sum -c -
+          chmod +x "$TTS_DIR/piper/piper"
+          echo "PIPER_BIN=$TTS_DIR/piper/piper" >> "$GITHUB_ENV"
+          echo "PIPER_MODEL_PATH=$MODEL_ONNX" >> "$GITHUB_ENV"
+
+      - name: Install FFmpeg and Verify TTS Dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+          "$PIPER_BIN" --help >/dev/null 2>&1
+          test -f "$PIPER_MODEL_PATH"
 
       - name: Execute Off-Laptop Media Job
         env:
@@ -69,6 +117,8 @@ jobs:
           CALLBACK_URL: ${{ inputs.callback_url }}
           JOB_TYPE: ${{ inputs.job_type }}
           SHOT_ASSET_KEYS_JSON: ${{ inputs.shot_asset_keys_json }}
+          EPISODE_TITLE: ${{ inputs.episode_title }}
+          NARRATION_LINES_JSON: ${{ inputs.narration_lines_json }}
           RENDER_CALLBACK_SECRET: ${{ secrets.RENDER_CALLBACK_SECRET }}
         run: node ./scripts/run_offlaptop_media_job.mjs
 

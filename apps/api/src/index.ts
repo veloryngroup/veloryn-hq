@@ -160,6 +160,7 @@ import {
 	processCloudProductionQueueMessage,
 	processMediaRunnerCallback,
 	type QueueProducerBinding,
+	recoverStaleEpisodeAssemblyJobsInD1,
 	retryProductionStage,
 } from "./cloud_runtime.js";
 import {
@@ -174,9 +175,12 @@ import {
 	handleFounderEpisodeShotAction,
 	importMayurixEp001WithHistory,
 	processShotPilotQueueMessage,
+	produceSkandoraCampaignInD1,
 	readCanonicalMediaAsset,
 	recoverStaleShotPilotJobs,
+	saveSkandoraProductInputInD1,
 	upsertCanonicalMediaAssetChunk,
+	verifySkandoraDossierInD1,
 	type CanonicalEpisodeImportPayload,
 	type ShotPilotQueuePayload,
 } from "./founder_console.js";
@@ -188,6 +192,7 @@ import {
 	recordSystemIncident,
 	requestEpisodeAssembly,
 	runMayurixAutonomousLoopTick,
+	runWeeklyGovernanceAuditInD1,
 	submitEpisodeFounderDecision,
 	upsertOperatingPolicy,
 } from "./autonomous_operations.js";
@@ -427,6 +432,10 @@ export default {
 					byteSize?: number;
 					durationSec?: number;
 					audioPresent?: boolean;
+					narrationPresent?: boolean;
+					titleOrCaptionsPresent?: boolean;
+					narrationEvidence?: string;
+					titleCaptionEvidence?: string;
 					resolution?: string;
 					ffprobeVerified?: boolean;
 				};
@@ -438,6 +447,10 @@ export default {
 						durationSec: Number(parsed.durationSec || 24),
 						byteLength: Number(parsed.byteSize || 0),
 						audioPresent: parsed.audioPresent !== false,
+						narrationPresent: parsed.narrationPresent === true,
+						titleOrCaptionsPresent: parsed.titleOrCaptionsPresent === true,
+						narrationEvidence: typeof parsed.narrationEvidence === "string" ? parsed.narrationEvidence : undefined,
+						titleCaptionEvidence: typeof parsed.titleCaptionEvidence === "string" ? parsed.titleCaptionEvidence : undefined,
 						resolution: parsed.resolution || "1080x1920",
 						ffprobeVerified: parsed.ffprobeVerified !== false,
 					});
@@ -2368,6 +2381,72 @@ export default {
 			return new Response(JSON.stringify(snap), { status: 200, headers });
 		}
 
+		if (path === "/api/v1/founder/skandora/product-input" && method === "POST") {
+			if (
+				!auth.valid ||
+				auth.role !== "founder" ||
+				auth.claims?.type !== "veloryn_app_session" ||
+				!auth.actorId
+			) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as {
+				listingUrl?: string;
+				priceMyr?: string | number;
+				affiliateLink?: string;
+				productName?: string;
+				listingId?: string;
+			} | null;
+			const res = await saveSkandoraProductInputInD1(env.DB as D1Database, {
+				listingUrl: String(body?.listingUrl || ""),
+				priceMyr: body?.priceMyr ?? "",
+				affiliateLink: String(body?.affiliateLink || ""),
+				productName: body?.productName,
+				listingId: body?.listingId,
+				founderActorId: auth.actorId,
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path.startsWith("/api/v1/founder/skandora/dossiers/") && path.endsWith("/verify") && method === "POST") {
+			if (!auth.valid || auth.role !== "founder" || auth.claims?.type !== "veloryn_app_session" || !auth.actorId) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const dossierId = path.split("/")[6] || "";
+			const body = (await request.json().catch(() => null)) as {
+				sellerRef?: string;
+				stockAvailable?: boolean;
+				commissionRateBps?: number;
+				claims?: string[];
+				affiliateLinkId?: string;
+			} | null;
+			const res = await verifySkandoraDossierInD1(env.DB as D1Database, {
+				dossierId,
+				sellerRef: String(body?.sellerRef || ""),
+				stockAvailable: body?.stockAvailable === true,
+				commissionRateBps: Number(body?.commissionRateBps || 0),
+				claims: Array.isArray(body?.claims) ? body.claims.map(String) : [],
+				affiliateLinkId: String(body?.affiliateLinkId || ""),
+				actorId: auth.actorId,
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
+		if (path.startsWith("/api/v1/founder/skandora/dossiers/") && path.endsWith("/produce") && method === "POST") {
+			if (!auth.valid || auth.role !== "founder" || auth.claims?.type !== "veloryn_app_session" || !auth.actorId) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const dossierId = path.split("/")[6] || "";
+			const res = await produceSkandoraCampaignInD1(env.DB as D1Database, {
+				dossierId,
+				founderActorId: auth.actorId,
+			});
+			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
+		}
+
 		if (path === "/api/v1/founder/episodes/import-ep001" && method === "POST") {
 			if (
 				!auth.valid ||
@@ -3333,6 +3412,17 @@ export default {
 		},
 		env: Env,
 	): Promise<void> {
+		let d1KillSwitch = false;
+		if (env.DB) {
+			try {
+				const emergency = await getEmergencyControlsFromD1(env.DB as D1Database);
+				d1KillSwitch = Boolean(emergency.killSwitchActive);
+			} catch {
+				d1KillSwitch = true; // Fail closed if emergency control state cannot be read
+			}
+		}
+		const effectiveKillSwitch = d1KillSwitch || killSwitchActive;
+
 		for (const message of batch.messages) {
 			try {
 				const body = message.body as QueueMessagePayload & { kind?: string; businessUnitId?: "MAYURIX" | "SKANDORA" };
@@ -3341,16 +3431,20 @@ export default {
 				if (body && (body.kind === "shot_pilot_generation" || body.kind === "shot_pilot_poll")) {
 					if (env.DB) {
 						const payload = body as unknown as ShotPilotQueuePayload;
-						await processShotPilotQueueMessage(
+						const res = await processShotPilotQueueMessage(
 							env.DB as D1Database,
 							{
 								FAL_KEY: env.FAL_KEY,
 								VELORYN_JOBS: env.VELORYN_JOBS as { send(msg: unknown, options?: { delaySeconds?: number }): Promise<void> } | null,
-								KILL_SWITCH_ACTIVE: killSwitchActive,
+								KILL_SWITCH_ACTIVE: effectiveKillSwitch,
 								PUBLISHING_ENABLED: env.PUBLISHING_ENABLED,
 							},
 							payload,
 						);
+						if (!res.success && !res.deduplicated && res.status !== "FAILED" && res.status !== "PROVIDER_PROCESSING") {
+							message.retry();
+							continue;
+						}
 					}
 					message.ack();
 					continue;
@@ -3365,17 +3459,23 @@ export default {
 							businessUnitId: "MAYURIX" | "SKANDORA";
 							episodeId?: string;
 							correlationId?: string;
+							episodeTitle?: string;
+							narrationLines?: string[];
 						};
-						await processCloudProductionQueueMessage(
+						const res = await processCloudProductionQueueMessage(
 							env.DB as D1Database,
 							payload,
 							{
-								killSwitchActive,
+								killSwitchActive: effectiveKillSwitch,
 								githubToken: env.GITHUB_DISPATCH_TOKEN,
 								githubRepo: env.GITHUB_REPO || "veloryngroup/veloryn-hq",
 								callbackUrl: `${env.WORKER_PUBLIC_URL || "https://veloryn-api.veloryn-hq.workers.dev"}/api/v1/cloud/runner/callback`,
 							},
 						);
+						if (!res.processed && res.retryable) {
+							message.retry();
+							continue;
+						}
 					}
 					message.ack();
 					continue;
@@ -3614,13 +3714,16 @@ export default {
 				if (infRecovery.recoveredCount > 0) {
 					console.log(`[CRON_RECOVERY] Recovered ${infRecovery.recoveredCount} abandoned inference reservations`);
 				}
-				// Recover stalled MVP-2A render jobs
+				// Recover stalled MVP-2A render jobs and stale EPISODE_ASSEMBLE jobs
 				const renderRecovery = await recoverStalledRenderJobsInD1(env.DB as D1Database);
 				if (renderRecovery.retryableCount > 0 || renderRecovery.failedCount > 0) {
 					console.log(
 						`[CRON_RENDER_RECOVERY] Retryable: ${renderRecovery.retryableCount}, Terminal Failed: ${renderRecovery.failedCount}`,
 					);
 				}
+				await recoverStaleEpisodeAssemblyJobsInD1(env.DB as D1Database, {
+					queue: env.VELORYN_JOBS as { send(msg: unknown): Promise<void> } | null,
+				});
 				await runMayurixAutonomousLoopTick(env.DB as D1Database, {
 					triggerSource: "CRON",
 					killSwitchActive: emergency.killSwitchActive,
@@ -3628,6 +3731,9 @@ export default {
 					queue: env.VELORYN_JOBS as { send(msg: unknown): Promise<void> } | null,
 					falKey: env.FAL_KEY,
 				});
+				if (controller.cron === "0 0 * * 1") {
+					await runWeeklyGovernanceAuditInD1(env.DB as D1Database);
+				}
 			} catch (err) {
 				console.warn("[CRON_DB_WARN]", err);
 			}

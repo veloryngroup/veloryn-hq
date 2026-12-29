@@ -79,6 +79,8 @@ export function App() {
 	const [episodeModalOpen, setEpisodeModalOpen] = useState(false);
 	const [showProductionDetails, setShowProductionDetails] = useState(false);
 	const [selectedAgent, setSelectedAgent] = useState<any>(null);
+	const [teamDeptFilter, setTeamDeptFilter] = useState<string>("ALL");
+	const [analyticsData, setAnalyticsData] = useState<any>(null);
 	const [expandedIncidentId, setExpandedIncidentId] = useState<string | null>(null);
 	const [revisionNotes, setRevisionNotes] = useState("");
 	const [diagFilter, setDiagFilter] = useState({ severity: "", episodeId: "", agentId: "" });
@@ -87,6 +89,7 @@ export function App() {
 	const [skandoraUrl, setSkandoraUrl] = useState("");
 	const [skandoraAffLink, setSkandoraAffLink] = useState("");
 	const [skandoraPrice, setSkandoraPrice] = useState("");
+	const [skandoraName, setSkandoraName] = useState("");
 
 	// Atomic reservation form (Finance tab)
 	const [resBu, setResBu] = useState("HQ");
@@ -128,6 +131,13 @@ export function App() {
 				}).catch(() => null);
 				if (diagRes?.ok) {
 					setDiagnosticsData(await diagRes.json());
+				}
+				const anRes = await fetch(`${API_BASE}/api/v1/g5/analytics/summary`, {
+					credentials: "include",
+					headers: authHeaders(),
+				}).catch(() => null);
+				if (anRes?.ok) {
+					setAnalyticsData(await anRes.json());
 				}
 			}
 		} catch (e) {
@@ -426,9 +436,92 @@ export function App() {
 	const backlog: any[] = consoleData?.backlog || [];
 	const openIncidentsCount = consoleData?.diagnosticsSummary?.openIncidentCount || 0;
 
-	const workingCount = workforce.filter((a) => a.currentAssignment && a.currentAssignment !== "Standby").length;
-	const monitoringCount = workforce.filter((a) => a.agent_id === "AG-AUD-001" || a.agent_id === "AG-IT-001" || a.agent_id === "AG-QA-001").length;
-	const waitingCount = Math.max(0, workforce.length - workingCount - monitoringCount);
+	const workingCount = workforce.filter((a) => ["RUNNING", "ASSIGNED"].includes(String(a.taskStatus || ""))).length;
+	const failedAgentCount = workforce.filter((a) => String(a.taskStatus || "") === "FAILED").length;
+	const blockedAgentCount = workforce.filter((a) => ["BLOCKED", "ESCALATED", "REVISION_REQUIRED"].includes(String(a.taskStatus || ""))).length;
+	const standbyCount = Math.max(0, workforce.length - workingCount - failedAgentCount - blockedAgentCount);
+	const skandoraState = consoleData?.skandora || { dossiers: [], affiliateLinks: [], verifiedCount: 0, pendingCount: 0, rejectedCount: 0 };
+
+	const handleSaveSkandoraProduct = async () => {
+		if (!skandoraUrl.trim() || !skandoraPrice.trim() || !skandoraAffLink.trim()) {
+			setActionFeedback({ tone: "red", text: "Enter Product URL, Visible Price (MYR), and Affiliate Link before saving." });
+			return;
+		}
+		setBusyAction("SKANDORA_SAVE");
+		setActionFeedback(null);
+		try {
+			const res = await fetch(`${API_BASE}/api/v1/founder/skandora/product-input`, {
+				method: "POST",
+				credentials: "include",
+				headers: authHeaders({ "Content-Type": "application/json" }),
+				body: JSON.stringify({
+					listingUrl: skandoraUrl.trim(),
+					priceMyr: skandoraPrice.trim(),
+					affiliateLink: skandoraAffLink.trim(),
+					productName: skandoraName.trim() || undefined,
+				}),
+			});
+			const data = (await res.json()) as { success?: boolean; dossierId?: string; verificationStatus?: string; error?: string };
+			if (res.ok && data.success) {
+				setActionFeedback({
+					tone: "green",
+					text: `Saved Skandora dossier ${data.dossierId} (${data.verificationStatus || "pending"} verification). Campaign remains blocked until verified.`,
+				});
+				setSkandoraUrl("");
+				setSkandoraPrice("");
+				setSkandoraAffLink("");
+				setSkandoraName("");
+				await refreshAll();
+			} else {
+				setActionFeedback({ tone: "red", text: data.error || "Failed to save Skandora product input." });
+			}
+		} catch (e) {
+			setActionFeedback({ tone: "red", text: e instanceof Error ? e.message : "Network error saving Skandora input" });
+		} finally {
+			setBusyAction(null);
+		}
+	};
+
+	const handleProduceSkandora = async (dossierId: string) => {
+		setBusyAction(`SKANDORA_PROD_${dossierId}`);
+		setActionFeedback(null);
+		try {
+			const res = await fetch(`${API_BASE}/api/v1/founder/skandora/dossiers/${encodeURIComponent(dossierId)}/produce`, {
+				method: "POST",
+				credentials: "include",
+				headers: authHeaders({ "Content-Type": "application/json" }),
+			});
+			const data = (await res.json()) as { success?: boolean; campaignId?: string; error?: string };
+			if (res.ok && data.success) {
+				setActionFeedback({ tone: "green", text: `Skandora campaign ${data.campaignId} prepared for media assembly.` });
+				await refreshAll();
+			} else {
+				setActionFeedback({ tone: "red", text: data.error || "Cannot produce unverified Skandora dossier." });
+			}
+		} finally {
+			setBusyAction(null);
+		}
+	};
+
+	const handleDryRunPublishCheck = async (packageId: string) => {
+		setBusyAction(`DRYRUN_${packageId}`);
+		setActionFeedback(null);
+		try {
+			const res = await fetch(`${API_BASE}/api/v1/publications`, {
+				method: "POST",
+				credentials: "include",
+				headers: authHeaders({ "Content-Type": "application/json" }),
+				body: JSON.stringify({ distributionPackageId: packageId, dryRun: true }),
+			});
+			const data = (await res.json()) as { error?: string; status?: string };
+			setActionFeedback({
+				tone: "amber",
+				text: `Safe Blocked-Publish Check (${packageId}): HTTP ${res.status} — ${data.error || data.status || "Public publishing remains disabled."}`,
+			});
+		} finally {
+			setBusyAction(null);
+		}
+	};
 
 	const companyStatusTone =
 		pulse.companyStatus === "Paused" ? "red" : pulse.companyStatus === "Attention Required" ? "amber" : "green";
@@ -590,8 +683,12 @@ export function App() {
 										<button type="button" className="vl-btn vl-btn-primary" onClick={() => setActiveTab("approvals")}>
 											Review {approvals.length} {approvals.length === 1 ? "Item" : "Items"}
 										</button>
-									) : (
+									) : pulse.companyStatus === "Healthy" && openIncidentsCount === 0 && !consoleData?.killSwitchActive ? (
 										<span className="vl-badge vl-badge-green">No action required — Veloryn is operating normally</span>
+									) : (
+										<span className={`vl-badge vl-badge-${companyStatusTone}`}>
+											{consoleData?.killSwitchActive ? "Emergency Stop Active" : pulse.nextAction || "Attention Required"}
+										</span>
 									)}
 								</div>
 							</div>
@@ -623,7 +720,7 @@ export function App() {
 									<div className="vl-kpi-label">AI Team (15 Agents)</div>
 									<div className="vl-kpi-val">{workforce.length || 15}</div>
 									<div style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: 4 }}>
-										{workingCount} working · {waitingCount} waiting · {monitoringCount || 3} monitoring
+										{workingCount} working · {failedAgentCount} failed · {blockedAgentCount} blocked · {standbyCount} standby
 									</div>
 								</div>
 							</div>
@@ -633,7 +730,9 @@ export function App() {
 								<div className="vl-card vl-card-hover">
 									<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
 										<div>
-											<div className="vl-kpi-label">Mayurix Worlds</div>
+											<div className="vl-kpi-label">
+												Mayurix Worlds {mayurix.isTeaserCompilation ? "· Intro Teaser / Trailer" : ""}
+											</div>
 											<h2 style={{ fontSize: 17, fontWeight: 700, marginTop: 2 }}>
 												{mayurix.title || "No Active Episode"}
 											</h2>
@@ -707,11 +806,16 @@ export function App() {
 								{epDetail && (
 									<div className="vl-card vl-card-hover" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 12 }}>
 										<div>
-											<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+											<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, gap: 6, flexWrap: "wrap" }}>
 												<span className="vl-kpi-label">{epDetail.episodeId}</span>
-												<span className={`vl-badge vl-badge-${humanizeStatus(epDetail.canonicalStage).tone}`}>
-													{epDetail.humanStage}
-												</span>
+												<div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+													<span className={`vl-badge vl-badge-${consoleData?.businessUnits?.mayurix?.isTeaserCompilation ? "amber" : "indigo"}`}>
+														{consoleData?.businessUnits?.mayurix?.isTeaserCompilation ? "Intro Teaser" : "Full Episode"}
+													</span>
+													<span className={`vl-badge vl-badge-${humanizeStatus(epDetail.canonicalStage).tone}`}>
+														{epDetail.humanStage}
+													</span>
+												</div>
 											</div>
 											<h2 style={{ fontSize: 18, fontWeight: 800, marginBottom: 6 }}>{epDetail.title}</h2>
 											<p style={{ fontSize: 13, color: "var(--text-secondary)", marginBottom: 10 }}>
@@ -766,6 +870,11 @@ export function App() {
 											</div>
 											<h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>{item.title}</h3>
 											<p style={{ fontSize: 13, color: "var(--text-secondary)" }}>{item.synopsis}</p>
+											{item.selection_rationale && (
+												<p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 6 }}>
+													<strong>COO Rationale:</strong> {item.selection_rationale}
+												</p>
+											)}
 										</div>
 										<div style={{ fontSize: 12.5, color: "var(--text-muted)", borderTop: "1px solid var(--border)", paddingTop: 10 }}>
 											{item.genre} · Est. {formatMyr(item.estimated_cost_sen)}
@@ -773,31 +882,67 @@ export function App() {
 									</div>
 								))}
 							</div>
+
+							{(consoleData?.distributionPackages || []).length > 0 && (
+								<div className="vl-card">
+									<div className="vl-card-title" style={{ marginBottom: 10 }}>Prepared Distribution Packages (Manual Handoff)</div>
+									<div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+										{(consoleData.distributionPackages || []).map((pkg: any) => (
+											<div key={pkg.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, padding: "10px 12px", background: "var(--surface-muted)", borderRadius: 8 }}>
+												<div style={{ fontSize: 13 }}>
+													<strong>{pkg.content_id}</strong> · <code>{pkg.id}</code> · {pkg.target_channel_type} ({pkg.status})
+												</div>
+												<button
+													type="button"
+													className="vl-btn vl-btn-secondary"
+													style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}
+													disabled={Boolean(busyAction)}
+													onClick={() => handleDryRunPublishCheck(pkg.id)}
+												>
+													Test Blocked Publish (Dry-Run)
+												</button>
+											</div>
+										))}
+									</div>
+								</div>
+							)}
 						</div>
 					)}
 
 					{/* 3. SKANDORA PAGE */}
 					{activeTab === "skandora" && (
-						<div className="vl-card" style={{ maxWidth: 720 }}>
+						<div className="vl-card" style={{ maxWidth: 760 }}>
 							<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
 								<div>
 									<h1 style={{ fontSize: 20, fontWeight: 800 }}>Skandora Picks</h1>
 									<p style={{ fontSize: 13.5, color: "var(--text-secondary)" }}>Affiliate Commerce & Product Reviews</p>
 								</div>
-								<span className="vl-badge vl-badge-amber">Waiting for product</span>
+								<span className={`vl-badge vl-badge-${skandoraState.verifiedCount > 0 ? "green" : "amber"}`}>
+									{skandoraState.verifiedCount > 0
+										? `${skandoraState.verifiedCount} Verified Ready`
+										: skandoraState.pendingCount > 0
+											? `${skandoraState.pendingCount} Pending Verification`
+											: "Waiting for product"}
+								</span>
 							</div>
 							<p style={{ fontSize: 14, color: "var(--text-secondary)", marginBottom: 16 }}>
-								Skandora needs a real product to get started. Provide a verified Shopee Malaysia or Lazada Malaysia product URL, visible price, and your affiliate link so Veloryn can prepare a compliant campaign.
+								Skandora needs a real product to get started. Provide a Shopee Malaysia or Lazada Malaysia product URL, visible price, and your affiliate link. Submissions are saved as pending verification and never auto-verified.
 							</p>
 							<div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-								<div>
-									<label htmlFor="skandora-url" style={{ fontSize: 12.5, fontWeight: 600, display: "block", marginBottom: 4 }}>Product URL (Shopee MY / Lazada MY)</label>
-									<input id="skandora-url" className="vl-input" placeholder="https://shopee.com.my/..." value={skandoraUrl} onChange={(e) => setSkandoraUrl(e.target.value)} />
+								<div className="vl-grid-2">
+									<div>
+										<label htmlFor="skandora-name" style={{ fontSize: 12.5, fontWeight: 600, display: "block", marginBottom: 4 }}>Product Name (Optional)</label>
+										<input id="skandora-name" className="vl-input" placeholder="e.g. UGREEN Nexode 65W Charger" value={skandoraName} onChange={(e) => setSkandoraName(e.target.value)} />
+									</div>
+									<div>
+										<label htmlFor="skandora-url" style={{ fontSize: 12.5, fontWeight: 600, display: "block", marginBottom: 4 }}>Product URL (Shopee MY / Lazada MY)</label>
+										<input id="skandora-url" className="vl-input" placeholder="https://shopee.com.my/..." value={skandoraUrl} onChange={(e) => setSkandoraUrl(e.target.value)} />
+									</div>
 								</div>
 								<div className="vl-grid-2">
 									<div>
 										<label htmlFor="skandora-price" style={{ fontSize: 12.5, fontWeight: 600, display: "block", marginBottom: 4 }}>Visible Price (MYR)</label>
-										<input id="skandora-price" className="vl-input" placeholder="e.g. RM 59.90" value={skandoraPrice} onChange={(e) => setSkandoraPrice(e.target.value)} />
+										<input id="skandora-price" className="vl-input" placeholder="e.g. 59.90" value={skandoraPrice} onChange={(e) => setSkandoraPrice(e.target.value)} />
 									</div>
 									<div>
 										<label htmlFor="skandora-aff" style={{ fontSize: 12.5, fontWeight: 600, display: "block", marginBottom: 4 }}>Your Affiliate Link / SubID</label>
@@ -807,26 +952,75 @@ export function App() {
 								<div>
 									<button
 										type="button"
-										className="vl-btn vl-btn-secondary"
-										onClick={() => setActionFeedback({ tone: "amber", text: "Skandora autonomous activation is staged for the next launch cycle after Mayurix acceptance." })}
+										className="vl-btn vl-btn-primary"
+										disabled={Boolean(busyAction)}
+										onClick={handleSaveSkandoraProduct}
 									>
-										Save Product Input (Staged)
+										{busyAction === "SKANDORA_SAVE" ? "Saving..." : "Save Product Input"}
 									</button>
 								</div>
 							</div>
+							{skandoraState.dossiers && skandoraState.dossiers.length > 0 && (
+								<div style={{ marginTop: 18, borderTop: "1px solid var(--border)", paddingTop: 14 }}>
+									<div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>Saved Skandora Product Dossiers</div>
+									<div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+										{skandoraState.dossiers.map((d: any) => (
+											<div key={d.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "8px 10px", background: "var(--surface-muted)", borderRadius: 8, fontSize: 12.5 }}>
+												<div>
+													<strong>{d.product_name}</strong> · {formatMyr(d.price_snapshot_myr_sen)} · Seller: {d.seller_ref}
+												</div>
+												<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+													<span className={`vl-badge vl-badge-${d.rights_status === "verified" ? "green" : d.rights_status === "rejected" ? "red" : "amber"}`}>
+														{String(d.rights_status || "pending").toUpperCase()}
+													</span>
+													{d.rights_status === "verified" && (
+														<button
+															type="button"
+															className="vl-btn vl-btn-primary"
+															style={{ minHeight: 28, padding: "4px 10px", fontSize: 12 }}
+															disabled={Boolean(busyAction)}
+															onClick={() => handleProduceSkandora(d.id)}
+														>
+															Produce Campaign
+														</button>
+													)}
+												</div>
+											</div>
+										))}
+									</div>
+								</div>
+							)}
 						</div>
 					)}
 
 					{/* 4. TEAM PAGE (15-Agent Company) */}
 					{activeTab === "team" && (
 						<div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-							<div>
-								<h1 style={{ fontSize: 20, fontWeight: 800 }}>AI Team ({workforce.length || 15} Agents)</h1>
-								<p style={{ fontSize: 13.5, color: "var(--text-secondary)" }}>Click any team member to inspect role details and recent activity.</p>
+							<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+								<div>
+									<h1 style={{ fontSize: 20, fontWeight: 800 }}>AI Team ({workforce.length || 15} Agents)</h1>
+									<p style={{ fontSize: 13.5, color: "var(--text-secondary)" }}>Click any team member to inspect role details and recent activity.</p>
+								</div>
+								<div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+									{["ALL", ...Array.from(new Set(workforce.map((a) => String(a.department))))].map((dept) => (
+										<button
+											key={dept}
+											type="button"
+											className={`vl-btn ${teamDeptFilter === dept ? "vl-btn-primary" : "vl-btn-secondary"}`}
+											style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}
+											onClick={() => setTeamDeptFilter(dept)}
+										>
+											{dept === "ALL" ? "All (15)" : dept}
+										</button>
+									))}
+								</div>
 							</div>
 							<div className="vl-grid-3">
-								{workforce.map((ag) => {
+								{workforce
+									.filter((ag) => teamDeptFilter === "ALL" || String(ag.department) === teamDeptFilter)
+									.map((ag) => {
 									const isBusy = ag.currentAssignment && ag.currentAssignment !== "Standby";
+									const isIndependentAssurance = ag.agent_id === "AG-QA-001" || ag.agent_id === "AG-AUD-001";
 									return (
 										<button
 											key={ag.agent_id}
@@ -835,11 +1029,14 @@ export function App() {
 											className="vl-card vl-card-hover"
 											style={{ textAlign: "left", cursor: "pointer", display: "flex", flexDirection: "column", gap: 8 }}
 										>
-											<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%" }}>
+											<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", gap: 6 }}>
 												<span style={{ fontSize: 12, fontWeight: 700, color: "var(--primary)", textTransform: "uppercase" }}>{ag.department}</span>
-												<span className={`vl-badge vl-badge-${isBusy ? "indigo" : "slate"}`}>
-													{isBusy ? "Active" : "Standby"}
-												</span>
+												<div style={{ display: "flex", gap: 4 }}>
+													{isIndependentAssurance && <span className="vl-badge vl-badge-amber">Independent</span>}
+													<span className={`vl-badge vl-badge-${isBusy ? "indigo" : "slate"}`}>
+														{isBusy ? "Active" : "Standby"}
+													</span>
+												</div>
 											</div>
 											<div style={{ fontSize: 16, fontWeight: 700, color: "var(--text)" }}>{ag.role_name}</div>
 											<div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
@@ -877,11 +1074,21 @@ export function App() {
 									<div key={`${item.approvalType}-${item.episodeId}-${item.shotId}`} className="vl-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
 										<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
 											<div>
-												<span className="vl-badge vl-badge-amber">
-													{item.approvalType === "EPISODE_FINAL_REVIEW" ? "Ready for Review" : "Decision Required"}
-												</span>
+												<div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+													<span className="vl-badge vl-badge-amber">
+														{item.approvalType === "EPISODE_FINAL_REVIEW" ? "Ready for Review" : "Decision Required"}
+													</span>
+													{item.assetClassification && (
+														<span className={`vl-badge vl-badge-${item.assetClassification === "TEASER_COMPILATION" ? "amber" : "indigo"}`}>
+															{item.assetClassification === "TEASER_COMPILATION" ? "Intro Teaser" : "Full Episode"}
+														</span>
+													)}
+													{item.revisionVersion > 1 && (
+														<span className="vl-badge vl-badge-indigo">Revision v{item.revisionVersion}</span>
+													)}
+												</div>
 												<h2 style={{ fontSize: 18, fontWeight: 800, marginTop: 6 }}>
-													{item.episodeId} {item.shotId && item.shotId !== "FINAL" ? `· ${item.shotId}` : "· Complete Episode"}
+													{item.title || item.episodeId} {item.shotId && item.shotId !== "FINAL" ? `· ${item.shotId}` : "· Complete Review Package"}
 												</h2>
 											</div>
 											<div style={{ textAlign: "right", fontSize: 13, color: "var(--text-secondary)" }}>
@@ -913,16 +1120,44 @@ export function App() {
 											</div>
 										</div>
 
-										{item.videoAssetKey && (
-											<video
-												controls
-												preload="metadata"
-												style={{ width: "100%", maxWidth: 320, maxHeight: 420, borderRadius: 10, background: "#0F172A" }}
-												src={`${API_BASE}/api/v1/media/assets/${encodeURIComponent(item.videoAssetKey)}`}
-											>
-												<track kind="captions" label="English" />
-											</video>
+										{item.revisionDiffSummary && (
+											<div style={{ padding: "8px 12px", borderRadius: 8, background: "#FEF3C7", color: "#92400E", fontSize: 12.5 }}>
+												<strong>Revision Changes:</strong> {item.revisionDiffSummary}
+											</div>
 										)}
+
+										{item.finalQaDetails?.checks && (
+											<div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+												{Object.entries(item.finalQaDetails.checks).map(([k, v]) => (
+													<span key={k} className={`vl-badge vl-badge-${v ? "green" : "red"}`}>
+														{k.replace(/([A-Z])/g, " $1")}: {v ? "PASS" : "FAIL"}
+													</span>
+												))}
+											</div>
+										)}
+
+										<div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-start" }}>
+											{item.videoAssetKey && (
+												<video
+													controls
+													preload="metadata"
+													style={{ width: "100%", maxWidth: 300, maxHeight: 420, borderRadius: 10, background: "#0F172A" }}
+													src={`${API_BASE}/api/v1/media/assets/${encodeURIComponent(item.videoAssetKey)}`}
+												>
+													<track kind="captions" label="English" />
+												</video>
+											)}
+											{Array.isArray(item.script) && item.script.length > 0 && (
+												<div style={{ flex: 1, minWidth: 240, background: "var(--surface-muted)", borderRadius: 10, padding: 12, fontSize: 12.5 }}>
+													<div style={{ fontWeight: 700, marginBottom: 6 }}>Script & Narration Lines</div>
+													{item.script.map((sc: any, idx: number) => (
+														<div key={String(sc.beatId || sc.scene || sc.narration || sc.dialogue || "line")} style={{ padding: "4px 0", borderBottom: "1px solid var(--border)" }}>
+															<strong>Scene {sc.scene || idx + 1}:</strong> {sc.narration || sc.dialogue || JSON.stringify(sc)}
+														</div>
+													))}
+												</div>
+											)}
+										</div>
 
 										{item.approvalType === "EPISODE_FINAL_REVIEW" && (
 											<div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -971,10 +1206,10 @@ export function App() {
 						<div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
 							<h1 style={{ fontSize: 20, fontWeight: 800 }}>Analytics & Strategy Feedback</h1>
 							<div className="vl-grid-4">
-								<div className="vl-card"><div className="vl-kpi-label">Published Content</div><div className="vl-kpi-val">0</div></div>
-								<div className="vl-card"><div className="vl-kpi-label">Total Views</div><div className="vl-kpi-val">0</div></div>
-								<div className="vl-card"><div className="vl-kpi-label">Avg Retention</div><div className="vl-kpi-val">—</div></div>
-								<div className="vl-card"><div className="vl-kpi-label">Affiliate Clicks</div><div className="vl-kpi-val">0</div></div>
+								<div className="vl-card"><div className="vl-kpi-label">Published Snapshots</div><div className="vl-kpi-val">{analyticsData?.mayurix?.totalSnapshots ?? 0}</div></div>
+								<div className="vl-card"><div className="vl-kpi-label">Total Views</div><div className="vl-kpi-val">{analyticsData?.mayurix?.totalViews ?? 0}</div></div>
+								<div className="vl-card"><div className="vl-kpi-label">Avg Retention</div><div className="vl-kpi-val">{analyticsData?.mayurix?.avgRetentionPct ? `${Number(analyticsData.mayurix.avgRetentionPct).toFixed(1)}%` : "—"}</div></div>
+								<div className="vl-card"><div className="vl-kpi-label">Affiliate Clicks</div><div className="vl-kpi-val">{analyticsData?.skandora?.totalClicks ?? 0}</div></div>
 							</div>
 							<div className="vl-card">
 								<div className="vl-card-title">Analytics Feedback Loop Ready</div>

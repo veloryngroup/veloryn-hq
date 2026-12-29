@@ -13,6 +13,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { probeMediaWithFfprobe, renderCinematicEpisodeFromTimeline, resolveMediaBinary } from './ffmpeg_renderer.mjs';
 import { renderProceduralCardPng } from './render_assets.mjs';
+import { PiperTtsAdapter, inspectWavFile } from './tts_engine.mjs';
 
 export function generateSuspenseAudioWav(durationSec, outputPath) {
   const sampleRate = 44100;
@@ -66,12 +67,53 @@ export function generateSuspenseAudioWav(durationSec, outputPath) {
   return outputPath;
 }
 
-export function assembleEpisodeOffLaptop({ episodeId, shotFiles, expectedHashes = [], outputPath, workDir }) {
+export function assembleEpisodeOffLaptop({
+  episodeId,
+  episodeTitle = '',
+  narrationLines = [],
+  narrationWavPath = '',
+  shotFiles,
+  expectedHashes = [],
+  outputPath,
+  workDir,
+  allowTeaserWithoutNarration = false,
+}) {
   if (!Array.isArray(shotFiles) || shotFiles.length === 0) {
     throw new Error('EPISODE_ASSEMBLY_NO_SHOT_FILES');
   }
+  const cleanTitle = String(episodeTitle || '').trim();
+  const cleanLines = Array.isArray(narrationLines) ? narrationLines.map((l) => String(l || '').trim()).filter(Boolean) : [];
+  if (!allowTeaserWithoutNarration && !narrationWavPath && cleanLines.length === 0) {
+    throw new Error('EPISODE_NARRATION_SCRIPT_MISSING: Approved narration lines required for full episode assembly.');
+  }
+  if (!allowTeaserWithoutNarration && !cleanTitle) {
+    throw new Error('EPISODE_TITLE_MISSING: Episode title required for full episode assembly.');
+  }
+
   const ffmpegBin = resolveMediaBinary('ffmpeg');
   const ffprobeBin = resolveMediaBinary('ffprobe');
+
+  let resolvedNarrationWav = '';
+  let narrationEvidence = 'NONE';
+  if (narrationWavPath) {
+    const info = inspectWavFile(narrationWavPath);
+    resolvedNarrationWav = narrationWavPath;
+    narrationEvidence = `Pre-synthesized narration WAV (${info.durationSec}s, ${info.sampleRate}Hz)`;
+  } else if (cleanLines.length > 0) {
+    const ttsWavOut = path.join(workDir, `${episodeId}_narration.wav`);
+    const piper = new PiperTtsAdapter();
+    try {
+      const ttsRes = piper.synthesizeToWav({
+        text: cleanLines.join(' '),
+        profileKey: 'mayurix_narrative',
+        outputPath: ttsWavOut,
+      });
+      resolvedNarrationWav = ttsWavOut;
+      narrationEvidence = `Piper TTS (${ttsRes.modelUsed}, ${ttsRes.durationSec}s)`;
+    } catch (err) {
+      throw new Error(`TTS_ENGINE_OR_MODEL_MISSING: ${(err && err.message) || 'Piper TTS unavailable'}`);
+    }
+  }
 
   let totalDuration = 0;
   const normalizedShots = [];
@@ -89,6 +131,26 @@ export function assembleEpisodeOffLaptop({ episodeId, shotFiles, expectedHashes 
     totalDuration += Number(probe.durationSec || 6);
 
     const normPath = path.join(workDir, `norm_${i}.mp4`);
+    let vf = 'scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24';
+    if (i === 0 && cleanTitle) {
+      const titleAssPath = path.join(workDir, `${episodeId}_title.ass`);
+      const safeAssTitle = cleanTitle.replace(/[\r\n{}]/g, ' ');
+      const assContent = [
+        '[Script Info]',
+        'ScriptType: v4.00+',
+        'PlayResX: 1080',
+        'PlayResY: 1920',
+        '[V4+ Styles]',
+        'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+        'Style: Title,Arial,58,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,3,2,0,5,40,40,120,1',
+        '[Events]',
+        'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+        `Dialogue: 0,0:00:00.00,0:00:03.50,Title,,0,0,0,,{\\an5\\pos(540,280)}${safeAssTitle}`,
+      ].join('\n');
+      fs.writeFileSync(titleAssPath, assContent, 'utf8');
+      const escAssPath = titleAssPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+      vf += `,ass='${escAssPath}'`;
+    }
     execFileSync(
       ffmpegBin,
       [
@@ -96,7 +158,7 @@ export function assembleEpisodeOffLaptop({ episodeId, shotFiles, expectedHashes 
         '-i',
         filePath,
         '-vf',
-        'scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24',
+        vf,
         '-c:v',
         'libx264',
         '-preset',
@@ -121,35 +183,71 @@ export function assembleEpisodeOffLaptop({ episodeId, shotFiles, expectedHashes 
   const suspenseWav = path.join(workDir, `${episodeId}_suspense.wav`);
   generateSuspenseAudioWav(Math.max(10, totalDuration), suspenseWav);
 
-  execFileSync(
-    ffmpegBin,
-    [
-      '-y',
-      '-f',
-      'concat',
-      '-safe',
-      '0',
-      '-i',
-      concatListPath,
-      '-i',
-      suspenseWav,
-      '-map',
-      '0:v:0',
-      '-map',
-      '1:a:0',
-      '-c:v',
-      'copy',
-      '-c:a',
-      'aac',
-      '-b:a',
-      '128k',
-      '-shortest',
-      '-movflags',
-      '+faststart',
-      outputPath,
-    ],
-    { stdio: 'pipe', shell: false }
-  );
+  if (resolvedNarrationWav) {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        concatListPath,
+        '-i',
+        resolvedNarrationWav,
+        '-i',
+        suspenseWav,
+        '-filter_complex',
+        '[1:a]aresample=44100,volume=1.0[narr];[2:a]aresample=44100,volume=0.22[bgm];[narr][bgm]amix=inputs=2:duration=longest:dropout_transition=2[aout]',
+        '-map',
+        '0:v:0',
+        '-map',
+        '[aout]',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-shortest',
+        '-movflags',
+        '+faststart',
+        outputPath,
+      ],
+      { stdio: 'pipe', shell: false }
+    );
+  } else {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        concatListPath,
+        '-i',
+        suspenseWav,
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-shortest',
+        '-movflags',
+        '+faststart',
+        outputPath,
+      ],
+      { stdio: 'pipe', shell: false }
+    );
+  }
 
   const finalProbe = probeMediaWithFfprobe(outputPath, ffprobeBin);
   const finalBytes = fs.readFileSync(outputPath);
@@ -163,6 +261,10 @@ export function assembleEpisodeOffLaptop({ episodeId, shotFiles, expectedHashes 
     byteSize: finalBytes.length,
     durationSec: Number(finalProbe.durationMs ? finalProbe.durationMs / 1000 : totalDuration),
     audioPresent: Boolean(finalProbe.hasAudio || finalProbe.codecAudio),
+    narrationPresent: Boolean(resolvedNarrationWav),
+    titleOrCaptionsPresent: Boolean(cleanTitle),
+    narrationEvidence,
+    titleCaptionEvidence: cleanTitle ? `FFmpeg drawtext opening title: "${cleanTitle}"` : 'NONE',
     resolution: `${finalProbe.widthPx || finalProbe.width || 1080}x${finalProbe.heightPx || finalProbe.height || 1920}`,
     ffprobe: finalProbe,
   };
@@ -179,6 +281,49 @@ function signHmacHeaders(secret, method, urlPath, jobId, rawBody = '') {
     'X-Veloryn-Nonce': nonce,
     'X-Veloryn-Signature': sig,
   };
+}
+
+export function parseAndValidateAssemblyInputs({ episodeTitle, narrationLinesJson }) {
+  const cleanTitle = typeof episodeTitle === 'string' ? episodeTitle.trim() : '';
+  if (!cleanTitle) {
+    throw new Error('EPISODE_TITLE_MISSING: EPISODE_TITLE input is required for EPISODE_ASSEMBLE.');
+  }
+  if (cleanTitle.length > 120) {
+    throw new Error('EPISODE_TITLE_TOO_LONG: EPISODE_TITLE exceeds 120 characters.');
+  }
+  if (typeof narrationLinesJson !== 'string' || !narrationLinesJson.trim()) {
+    throw new Error('EPISODE_NARRATION_SCRIPT_MISSING: NARRATION_LINES_JSON input is required for EPISODE_ASSEMBLE.');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(narrationLinesJson);
+  } catch {
+    throw new Error('INVALID_NARRATION_LINES_JSON: NARRATION_LINES_JSON must be valid JSON.');
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new Error('EPISODE_NARRATION_SCRIPT_MISSING: NARRATION_LINES_JSON must be a non-empty array of strings.');
+  }
+  if (parsed.length > 20) {
+    throw new Error('NARRATION_INPUT_SIZE_EXCEEDED: At most 20 narration lines allowed.');
+  }
+  const cleanLines = parsed.map((item) => {
+    if (typeof item !== 'string') {
+      throw new Error('INVALID_NARRATION_LINES_JSON: Each narration line must be a string.');
+    }
+    const trimmed = item.trim();
+    if (!trimmed) {
+      throw new Error('EMPTY_NARRATION_LINE: Narration lines must be non-empty.');
+    }
+    if (trimmed.length > 1200) {
+      throw new Error('NARRATION_INPUT_SIZE_EXCEEDED: Individual narration line exceeds 1200 characters.');
+    }
+    return trimmed;
+  });
+  const totalChars = cleanLines.reduce((acc, l) => acc + l.length, 0);
+  if (totalChars > 4000) {
+    throw new Error('NARRATION_INPUT_SIZE_EXCEEDED: Total narration length exceeds 4000 characters.');
+  }
+  return { episodeTitle: cleanTitle, narrationLines: cleanLines };
 }
 
 async function main() {
@@ -199,6 +344,10 @@ async function main() {
   try {
     let payload;
     if (jobType === 'EPISODE_ASSEMBLE' && apiBase && callbackSecret && shotAssetKeys.length > 0) {
+      const validatedInputs = parseAndValidateAssemblyInputs({
+        episodeTitle: process.env.EPISODE_TITLE,
+        narrationLinesJson: process.env.NARRATION_LINES_JSON,
+      });
       const downloadedShots = [];
       const expectedHashes = [];
       for (const assetKey of shotAssetKeys) {
@@ -218,6 +367,8 @@ async function main() {
       const finalFile = path.join(artifactOutDir, `${episodeId}_FINAL.mp4`);
       const assembled = assembleEpisodeOffLaptop({
         episodeId,
+        episodeTitle: validatedInputs.episodeTitle,
+        narrationLines: validatedInputs.narrationLines,
         shotFiles: downloadedShots,
         expectedHashes,
         outputPath: finalFile,
@@ -263,6 +414,10 @@ async function main() {
         byteSize: assembled.byteSize,
         durationSec: assembled.durationSec,
         audioPresent: assembled.audioPresent,
+        narrationPresent: assembled.narrationPresent,
+        titleOrCaptionsPresent: assembled.titleOrCaptionsPresent,
+        narrationEvidence: assembled.narrationEvidence,
+        titleCaptionEvidence: assembled.titleCaptionEvidence,
         resolution: assembled.resolution,
         ffprobeVerified: true,
       };

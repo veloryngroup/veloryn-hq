@@ -15,18 +15,18 @@ export const VOICE_PROFILES = {
   mayurix_narrative: {
     profileId: 'mayurix_narrative',
     businessUnitId: 'MAYURIX',
-    defaultModel: 'en_GB-alan-medium',
+    defaultModel: 'en_US-libritts_r-medium',
     lengthScale: 1.06,
     sentenceSilence: 0.25,
-    description: 'Cinematic narrative pacing for Mayurix Worlds storytelling',
+    description: 'Cinematic narrative pacing for Mayurix Worlds storytelling (LibriTTS-R CC BY 4.0)',
   },
   skandora_commerce: {
     profileId: 'skandora_commerce',
     businessUnitId: 'SKANDORA',
-    defaultModel: 'en_US-amy-medium',
+    defaultModel: 'en_US-libritts_r-medium',
     lengthScale: 0.94,
     sentenceSilence: 0.15,
-    description: 'Clear, brisk conversational pacing for Skandora Picks commerce',
+    description: 'Clear, brisk conversational pacing for Skandora Picks commerce (LibriTTS-R CC BY 4.0)',
   },
 };
 

@@ -28,6 +28,8 @@ export interface HealthStatus {
 		d1Database: SubsystemStatus;
 		r2Storage: SubsystemStatus;
 		queues: SubsystemStatus;
+		scheduledRecovery: SubsystemStatus;
+		mediaRunnerCallback: SubsystemStatus;
 	};
 	details?: Record<string, string>;
 }
@@ -37,6 +39,8 @@ export interface MonitoringEnv {
 	DB?: unknown;
 	ASSETS?: unknown;
 	VELORYN_JOBS?: unknown;
+	GITHUB_DISPATCH_TOKEN?: string;
+	RENDER_CALLBACK_SECRET?: string;
 }
 
 export function redactSecrets(input: string): string {
@@ -172,16 +176,50 @@ export async function generateHealthReport(
 		details.queues = "binding_absent_or_unprovisioned";
 	}
 
-	// Derive Overall System Status
-	const statuses = [workerApiStatus, d1Status, r2Status, queueStatus];
+	// 5. Scheduled Recovery & Media Runner Callback Status
+	const scheduledRecoveryStatus: SubsystemStatus =
+		d1Status === "healthy" && queueStatus === "unverified"
+			? "healthy"
+			: isLocalTest
+				? "simulated"
+				: "degraded";
+	details.scheduledRecovery =
+		scheduledRecoveryStatus === "healthy"
+			? "cron_recovery_bound_to_d1_and_queues"
+			: isLocalTest
+				? "local_test_simulated"
+				: "d1_or_queue_binding_missing";
+
+	const hasDispatch = Boolean(env?.GITHUB_DISPATCH_TOKEN?.trim());
+	const hasCallback = Boolean(env?.RENDER_CALLBACK_SECRET?.trim());
+	const mediaRunnerCallbackStatus: SubsystemStatus = isLocalTest
+		? "simulated"
+		: hasDispatch && hasCallback
+			? "healthy"
+			: "not_configured";
+	details.mediaRunnerCallback = isLocalTest
+		? "local_test_simulated"
+		: hasDispatch && hasCallback
+			? "dispatch_and_hmac_callback_configured"
+			: "github_dispatch_or_callback_secret_missing";
+
+	// Derive Overall System Status (never report healthy when any required subsystem is unconfigured/unverified)
+	const statuses = [
+		workerApiStatus,
+		d1Status,
+		r2Status,
+		queueStatus,
+		scheduledRecoveryStatus,
+		mediaRunnerCallbackStatus,
+	];
 	let overall: OverallSystemStatus;
 
 	if (statuses.includes("unavailable")) {
 		overall = "unavailable";
 	} else if (statuses.includes("degraded")) {
 		overall = "degraded";
-	} else if (statuses.includes("not_configured") && !isLocalTest) {
-		overall = "not_configured";
+	} else if ((statuses.includes("not_configured") || statuses.includes("unverified")) && !isLocalTest) {
+		overall = statuses.includes("not_configured") ? "not_configured" : "degraded";
 	} else {
 		overall = "healthy";
 	}
@@ -198,6 +236,8 @@ export async function generateHealthReport(
 			d1Database: d1Status,
 			r2Storage: r2Status,
 			queues: queueStatus,
+			scheduledRecovery: scheduledRecoveryStatus,
+			mediaRunnerCallback: mediaRunnerCallbackStatus,
 		},
 		details,
 	};

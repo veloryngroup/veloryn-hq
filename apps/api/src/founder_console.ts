@@ -361,6 +361,12 @@ export async function getFounderOperatingConsoleSnapshot(
 		auditRows,
 		backlogRows,
 		finalAssetRows,
+		emergencyRow,
+		cloudJobRows,
+		skandoraDossierRows,
+		skandoraLinkRows,
+		distributionPackageRows,
+		storyBibleRows,
 		finance,
 		operatingPolicy,
 		diagnostics,
@@ -375,6 +381,12 @@ export async function getFounderOperatingConsoleSnapshot(
 		db.prepare('SELECT event_type, actor_id, business_unit_id, outcome, timestamp_utc FROM audit_events ORDER BY id DESC LIMIT 15').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM mayurix_content_backlog ORDER BY priority ASC, created_at_utc ASC').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM episode_final_assets ORDER BY updated_at_utc DESC').all<Record<string, unknown>>().catch(() => ({ results: [] })),
+		db.prepare('SELECT kill_switch_active FROM emergency_controls WHERE id = 1').first<{ kill_switch_active?: number }>().catch(() => null),
+		db.prepare("SELECT * FROM cloud_production_jobs WHERE job_type = 'EPISODE_ASSEMBLE' ORDER BY updated_at DESC LIMIT 20").all<Record<string, unknown>>().catch(() => ({ results: [] })),
+		db.prepare("SELECT * FROM product_dossiers WHERE business_unit_id = 'SKANDORA' ORDER BY created_at_utc DESC LIMIT 20").all<Record<string, unknown>>().catch(() => ({ results: [] })),
+		db.prepare("SELECT * FROM affiliate_links WHERE business_unit_id = 'SKANDORA' ORDER BY created_at_utc DESC LIMIT 20").all<Record<string, unknown>>().catch(() => ({ results: [] })),
+		db.prepare('SELECT id, content_id, business_unit_id, target_channel_type, status, manifest_json, created_at_utc FROM distribution_packages ORDER BY created_at_utc DESC LIMIT 15').all<Record<string, unknown>>().catch(() => ({ results: [] })),
+		db.prepare('SELECT id, working_title, genre, tone, visual_style, status, updated_at_utc FROM mayurix_story_bibles ORDER BY updated_at_utc DESC LIMIT 10').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		getCanonicalFinanceProjection(db),
 		getOperatingPolicy(db, 'MAYURIX'),
 		getDiagnosticsSnapshot(db, { FAL_KEY: env.FAL_KEY, KILL_SWITCH_ACTIVE: env.KILL_SWITCH_ACTIVE }),
@@ -410,16 +422,53 @@ export async function getFounderOperatingConsoleSnapshot(
 			: null;
 	const falAccount = prepaidAccounts.find((p) => String(p.provider_gateway) === 'fal') || null;
 
-	// Agent workforce live activity summary
+	const d1KillSwitch = Boolean(Number(emergencyRow?.kill_switch_active || 0) === 1) || Boolean(env.KILL_SWITCH_ACTIVE);
+	const cloudJobs = cloudJobRows.results || [];
+	const skandoraDossiers = skandoraDossierRows.results || [];
+	const skandoraLinks = skandoraLinkRows.results || [];
+
+	const activeAssemblyJob = activeEpisode
+		? cloudJobs.find(
+				(j) =>
+					String(j.episode_id) === String(activeEpisode.episode_id) &&
+					['QUEUED', 'CLAIMED', 'RUNNING', 'WAITING_PROVIDER', 'RETRY_SCHEDULED'].includes(String(j.status))
+			) || null
+		: null;
+	const latestAssemblyJob = activeEpisode
+		? cloudJobs.find((j) => String(j.episode_id) === String(activeEpisode.episode_id)) || null
+		: null;
+
+	const parseFinalQaTeaser = (fa: Record<string, unknown> | null): boolean => {
+		if (!fa) return false;
+		try {
+			const details = fa.final_qa_details_json ? (JSON.parse(String(fa.final_qa_details_json)) as { checks?: Record<string, unknown> }) : null;
+			return !(details?.checks?.narrationPresent === true && details?.checks?.titleOrCaptionsPresent === true);
+		} catch {
+			return true;
+		}
+	};
+	const activeFinalIsTeaser = parseFinalQaTeaser(activeFinalAsset);
+
+	// Agent workforce live activity summary (count ONLY genuinely active RUNNING/ASSIGNED tasks as working)
 	const workforceActivity = Object.values(AGENT_REGISTRY).map((ag) => {
 		const agExecs = executions.filter((e) => String(e.agent_id) === ag.agent_id);
 		const agTasks = tasks.filter((t) => String(t.assigned_agent_id) === ag.agent_id);
+		const activeTask = agTasks.find((t) => ['RUNNING', 'ASSIGNED'].includes(String(t.status))) || null;
+		const failedOrBlockedTask = agTasks.find((t) => ['FAILED', 'ESCALATED', 'REVISION_REQUIRED', 'BLOCKED'].includes(String(t.status))) || null;
 		const latestExec = agExecs[0] || null;
 		const latestTask = agTasks[0] || null;
+		const taskStatus = activeTask
+			? String(activeTask.status)
+			: failedOrBlockedTask
+				? String(failedOrBlockedTask.status)
+				: latestTask
+					? String(latestTask.status)
+					: 'STANDBY';
 		return {
 			...ag,
-			currentAssignment: latestTask ? String(latestTask.task_type) : 'Standby',
-			currentObjectiveId: latestTask ? String(latestTask.objective_id) : null,
+			currentAssignment: activeTask ? String(activeTask.task_type) : 'Standby',
+			taskStatus,
+			currentObjectiveId: activeTask ? String(activeTask.objective_id) : latestTask ? String(latestTask.objective_id) : null,
 			latestCompletedTask: latestExec ? `${String(latestExec.action_type)} (${String(latestExec.decision)})` : 'None yet',
 			handoffTarget: latestExec?.handoff_to ? String(latestExec.handoff_to) : ag.escalation_target,
 			modelUsed: latestExec?.model ? String(latestExec.model) : ag.allowed_models[0],
@@ -434,34 +483,74 @@ export async function getFounderOperatingConsoleSnapshot(
 	const estimatedRemainingClips = estCost6sUsd > 0 ? Math.floor(remainingUsd / estCost6sUsd) : 0;
 	const visualReviewShots = epShots.filter((s) => String(s.status) === 'FOUNDER_VISUAL_QA_REQUIRED');
 	const readyEpisodes = finalAssets.filter((f) => String(f.founder_decision) === 'EPISODE_READY_FOR_FOUNDER_REVIEW');
+	const hasBlockedOrFailedEpisode = Boolean(
+		epProjection && ['FAILED', 'BLOCKED', 'REVISION_REQUIRED'].includes(epProjection.canonicalStage) && !activeAssemblyJob
+	);
+	const effectiveStage =
+		epProjection && (epProjection.canonicalStage === 'REVISION_REQUIRED' || epProjection.canonicalStage === 'AUDIO_AND_EDITING') && !activeAssemblyJob
+			? latestAssemblyJob && String(latestAssemblyJob.status) === 'FAILED'
+				? 'FAILED'
+				: 'BLOCKED'
+			: epProjection
+				? epProjection.canonicalStage
+				: activeEpisode
+					? String(activeEpisode.current_stage)
+					: 'IDLE';
+	const effectiveHumanStage =
+		effectiveStage === 'FAILED'
+			? 'Assembly failed — attention required'
+			: effectiveStage === 'BLOCKED'
+				? 'Revision / assembly paused (no active job)'
+				: epProjection
+					? epProjection.humanStage
+					: 'Idle';
+	const effectiveNextAction =
+		effectiveStage === 'FAILED' || effectiveStage === 'BLOCKED'
+			? latestAssemblyJob?.error_summary
+				? String(latestAssemblyJob.error_summary)
+				: 'No active assembly job running. Inspect System Health or re-run assembly with approved narration & title.'
+			: readyEpisodes.length > 0
+				? `Review ${String(readyEpisodes[0]!.episode_id)} in Approvals.`
+				: epProjection
+					? epProjection.nextActionSummary
+					: 'Enable Mayurix Autonomous Production in Settings or review Approvals.';
 
 	return {
 		roadmapStage: 'MVP-4 CONTROLLED ACCEPTANCE',
 		productStage: 'VELORYN AUTONOMOUS OPERATING SYSTEM',
 		mvpOperational: false,
 		publishingEnabled: env.PUBLISHING_ENABLED === 'true',
-		killSwitchActive: Boolean(env.KILL_SWITCH_ACTIVE),
+		killSwitchActive: d1KillSwitch,
 		g6Status: 'FROZEN',
 		operatingPolicy,
 		backlog,
-		finalAssets,
+		finalAssets: finalAssets.map((f) => ({ ...f, isTeaserCompilation: parseFinalQaTeaser(f) })),
+		skandora: {
+			dossiers: skandoraDossiers,
+			affiliateLinks: skandoraLinks,
+			verifiedCount: skandoraDossiers.filter((d) => String(d.rights_status) === 'verified').length,
+			pendingCount: skandoraDossiers.filter((d) => String(d.rights_status) === 'pending').length,
+			rejectedCount: skandoraDossiers.filter((d) => String(d.rights_status) === 'rejected').length,
+		},
 		diagnosticsSummary: {
 			overallHealth: diagnostics.overallHealth,
 			openIncidentCount: diagnostics.openIncidentCount,
 		},
 		companyPulse: {
-			companyStatus: env.KILL_SWITCH_ACTIVE
+			companyStatus: d1KillSwitch
 				? 'Paused'
-				: diagnostics.openIncidentCount > 0 || readyEpisodes.length > 0
+				: diagnostics.openIncidentCount > 0 || readyEpisodes.length > 0 || hasBlockedOrFailedEpisode || visualReviewShots.length > 0
 					? 'Attention Required'
 					: 'Healthy',
 			whatVelorynIsDoing: activeEpisode && epProjection
-				? `${String(activeEpisode.episode_id)} ("${String(activeEpisode.title)}") — ${epProjection.humanStage}`
+				? `${String(activeEpisode.episode_id)} ("${String(activeEpisode.title)}") — ${effectiveHumanStage}`
 				: 'Idle — submit a Founder Objective or enable Mayurix Autonomous Production.',
 			requiresAttentionCount:
 				readyEpisodes.length +
 				visualReviewShots.length +
 				(nextWaitingShot ? 1 : 0) +
+				(hasBlockedOrFailedEpisode ? 1 : 0) +
+				(diagnostics.openIncidentCount > 0 ? 1 : 0) +
 				escalations.filter((e) => String(e.status) === 'FOUNDER_DECISION_REQUIRED').length,
 			blockers: [
 				...(nextWaitingShot
@@ -469,25 +558,21 @@ export async function getFounderOperatingConsoleSnapshot(
 					: firstNonApprovedShot
 						? [`${String(firstNonApprovedShot.shot_id)}: ${humanizeStatus(String(firstNonApprovedShot.status))}`]
 						: []),
-				...(activeEpisode && epProjection?.allShotsApproved && !activeFinalAsset
-					? ['All scenes approved — ready for audio, editing, and Final QA']
-					: []),
-				'Skandora needs a product to get started',
+				...(hasBlockedOrFailedEpisode ? [effectiveNextAction] : []),
+				...(activeFinalIsTeaser ? ['MAYURIX-EP001 compilation is an Intro Teaser / Trailer (no narration/title)'] : []),
+				...(skandoraDossiers.length === 0 ? ['Skandora needs a product to get started'] : []),
 			],
-			nextAction:
-				readyEpisodes.length > 0
-					? `Review completed episode ${String(readyEpisodes[0]!.episode_id)} in Approvals.`
-					: epProjection
-						? epProjection.nextActionSummary
-						: 'Enable Mayurix Autonomous Production in Settings or review Approvals.',
+			nextAction: effectiveNextAction,
 		},
 		businessUnits: {
 			mayurix: {
 				activeEpisodeId: activeEpisode ? String(activeEpisode.episode_id) : null,
 				title: activeEpisode ? String(activeEpisode.title) : null,
 				objective: activeEpisode ? String(activeEpisode.founder_objective) : null,
-				currentStage: epProjection ? epProjection.canonicalStage : activeEpisode ? String(activeEpisode.current_stage) : 'IDLE',
-				humanStage: epProjection ? epProjection.humanStage : 'Idle',
+				currentStage: effectiveStage,
+				humanStage: effectiveHumanStage,
+				activeAssemblyJobId: activeAssemblyJob ? String(activeAssemblyJob.job_id) : null,
+				isTeaserCompilation: activeFinalIsTeaser,
 				progressPct: activeEpisode
 					? epProjection?.founderDecision === 'APPROVED'
 						? 100
@@ -536,21 +621,36 @@ export async function getFounderOperatingConsoleSnapshot(
 			  }
 			: null,
 		approvalInbox: [
-			...readyEpisodes.map((ep) => ({
-				approvalType: 'EPISODE_FINAL_REVIEW',
-				episodeId: String(ep.episode_id),
-				shotId: 'FINAL',
-				agentRecommendation: 'Episode assembly and Final Quality Review passed. Ready for Founder episode decision.',
-				provider: 'fal / MiniMax H3 Max Turbo + FFmpeg',
-				videoAssetKey: String(ep.final_asset_key),
-				videoSha256: String(ep.final_sha256),
-				durationSec: Number(ep.duration_sec),
-				technicalQaStatus: String(ep.technical_qa_status),
-				finalQaScore: Number(ep.final_qa_score),
-				estimatedCostUsd: Number(ep.total_cost_usd),
-				estimatedCostMyrSen: Number(ep.total_cost_sen),
-				actions: ['APPROVE_EPISODE', 'REQUEST_REVISION', 'REJECT_EPISODE'],
-			})),
+			...readyEpisodes.map((ep) => {
+				const matchedEp = activeEpisode && String(activeEpisode.episode_id) === String(ep.episode_id) ? activeEpisode : null;
+				let parsedQa: Record<string, unknown> | null = null;
+				try {
+					parsedQa = ep.final_qa_details_json ? (JSON.parse(String(ep.final_qa_details_json)) as Record<string, unknown>) : null;
+				} catch {
+					parsedQa = null;
+				}
+				return {
+					approvalType: 'EPISODE_FINAL_REVIEW',
+					episodeId: String(ep.episode_id),
+					title: matchedEp ? String(matchedEp.title) : String(ep.episode_id),
+					shotId: 'FINAL',
+					agentRecommendation: 'Episode assembly and Final Quality Review passed. Ready for Founder episode decision.',
+					provider: 'fal / MiniMax H3 Max Turbo + FFmpeg + Piper TTS',
+					videoAssetKey: String(ep.final_asset_key),
+					videoSha256: String(ep.final_sha256),
+					durationSec: Number(ep.duration_sec),
+					technicalQaStatus: String(ep.technical_qa_status),
+					finalQaScore: Number(ep.final_qa_score),
+					finalQaDetails: parsedQa,
+					assetClassification: String(ep.asset_classification || (parseFinalQaTeaser(ep) ? 'TEASER_COMPILATION' : 'FULL_EPISODE')),
+					revisionVersion: Number(ep.revision_version || 1),
+					revisionDiffSummary: ep.revision_diff_summary ? String(ep.revision_diff_summary) : null,
+					script: matchedEp?.script_json ? JSON.parse(String(matchedEp.script_json)) : null,
+					estimatedCostUsd: Number(ep.total_cost_usd),
+					estimatedCostMyrSen: Number(ep.total_cost_sen),
+					actions: ['APPROVE_EPISODE', 'REQUEST_REVISION', 'REJECT_EPISODE'],
+				};
+			}),
 			...visualReviewShots.map((vr) => ({
 				approvalType: 'SHOT_VISUAL_REVIEW',
 				episodeId: String(vr.episode_id),
@@ -599,10 +699,260 @@ export async function getFounderOperatingConsoleSnapshot(
 		},
 		workforceActivity,
 		handoffs,
-		objectives: objectives.map((o) => ({ ...o, classification: 'PRODUCTION' })),
-		tasks: tasks.map((t) => ({ ...t, classification: 'PRODUCTION' })),
+		objectives: objectives.map((o) => ({ ...o })),
+		tasks: tasks.map((t) => ({ ...t })),
 		escalations,
 		recentAudit: auditRows.results || [],
+		distributionPackages: distributionPackageRows.results || [],
+		storyBibles: storyBibleRows.results || [],
+	};
+}
+
+export async function saveSkandoraProductInputInD1(
+	db: D1Database,
+	params: {
+		listingUrl: string;
+		priceMyr: string | number;
+		affiliateLink: string;
+		productName?: string;
+		listingId?: string;
+		founderActorId: string;
+	}
+): Promise<{
+	success: boolean;
+	httpStatus: number;
+	dossierId?: string;
+	affiliateLinkId?: string;
+	verificationStatus?: 'pending';
+	error?: string;
+}> {
+	const rawUrl = String(params.listingUrl || '').trim();
+	const rawAff = String(params.affiliateLink || '').trim();
+	let parsedUrl: URL;
+	let parsedAff: URL;
+	try {
+		parsedUrl = new URL(rawUrl);
+		parsedAff = new URL(rawAff);
+	} catch {
+		return { success: false, httpStatus: 400, error: 'INVALID_PRODUCT_OR_AFFILIATE_URL' };
+	}
+	const host = parsedUrl.hostname.toLowerCase();
+	if (parsedUrl.protocol !== 'https:' || (!host.endsWith('shopee.com.my') && !host.endsWith('lazada.com.my'))) {
+		return { success: false, httpStatus: 400, error: 'UNSUPPORTED_MARKETPLACE_DOMAIN' };
+	}
+	if (parsedAff.protocol !== 'https:') {
+		return { success: false, httpStatus: 400, error: 'INVALID_AFFILIATE_LINK_HTTPS_REQUIRED' };
+	}
+
+	const priceNum = Number(String(params.priceMyr || '').replace(/[^0-9.]/g, ''));
+	if (!Number.isFinite(priceNum) || priceNum <= 0) {
+		return { success: false, httpStatus: 400, error: 'INVALID_PRODUCT_PRICE_MYR' };
+	}
+	const priceSen = Math.round(priceNum * 100);
+	const derivedListingId =
+		String(params.listingId || '').trim() ||
+		parsedUrl.pathname.split('/').filter(Boolean).slice(-2).join('-') ||
+		`LIST-${Date.now().toString(36).toUpperCase()}`;
+	const productName =
+		String(params.productName || '').trim() ||
+		`Founder Submitted Listing (${derivedListingId})`;
+
+	const now = new Date().toISOString();
+	const dossierId = `DOS-SKD-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+	const affiliateLinkId = `AFF-SKD-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+	const platform = host.endsWith('lazada.com.my') ? 'lazada_my' : 'shopee_my';
+
+	// Persist as PENDING verification only — never fabricate seller/claims or auto-verify
+	await db
+		.prepare(
+			`INSERT INTO product_dossiers (
+				id, business_unit_id, category, product_name, listing_id, listing_url, seller_ref,
+				price_snapshot_myr_sen, commission_rate_bps, snapshot_at_utc, risks_and_refunds_json, claims_manifest_json,
+				rights_status, verified_by_agent_id, created_at_utc, updated_at_utc
+			) VALUES (?, 'SKANDORA', 'desk_tech', ?, ?, ?, 'FOUNDER_SUBMITTED_PENDING_VERIFICATION', ?, 0, ?, '{}', '[]', 'pending', NULL, ?, ?)`
+		)
+		.bind(dossierId, productName, derivedListingId, rawUrl, priceSen, now, now, now)
+		.run();
+
+	await db
+		.prepare(
+			`INSERT INTO affiliate_links (
+				id, business_unit_id, product_dossier_id, program_type, destination_url,
+				disclosure_required, disclosure_text, status, created_by_agent_id, created_at_utc, updated_at_utc
+			) VALUES (?, 'SKANDORA', ?, ?, ?, 1, 'Affiliate disclosure required before publishing.', 'prepared', 'AG-AFF-001', ?, ?)`
+		)
+		.bind(affiliateLinkId, dossierId, platform, rawAff, now, now)
+		.run();
+
+	return {
+		success: true,
+		httpStatus: 201,
+		dossierId,
+		affiliateLinkId,
+		verificationStatus: 'pending',
+	};
+}
+
+export async function verifySkandoraDossierInD1(
+	db: D1Database,
+	params: {
+		dossierId: string;
+		sellerRef: string;
+		stockAvailable: boolean;
+		commissionRateBps: number;
+		claims: string[];
+		affiliateLinkId: string;
+		actorId?: string;
+	}
+): Promise<{
+	success: boolean;
+	httpStatus: number;
+	dossierId: string;
+	rightsStatus?: string;
+	error?: string;
+}> {
+	const dossier = await db
+		.prepare('SELECT * FROM product_dossiers WHERE id = ? AND business_unit_id = ?')
+		.bind(params.dossierId, 'SKANDORA')
+		.first<Record<string, unknown>>()
+		.catch(() => null);
+	if (!dossier) {
+		return { success: false, httpStatus: 404, dossierId: params.dossierId, error: 'SKANDORA_DOSSIER_NOT_FOUND' };
+	}
+
+	const seller = String(params.sellerRef || '').trim();
+	const cleanClaims = Array.isArray(params.claims) ? params.claims.map((c) => String(c || '').trim()).filter(Boolean) : [];
+	if (!seller || seller === 'FOUNDER_SUBMITTED_PENDING_VERIFICATION') {
+		return { success: false, httpStatus: 422, dossierId: params.dossierId, rightsStatus: 'pending', error: 'VERIFIED_SELLER_EVIDENCE_REQUIRED' };
+	}
+	if (!params.stockAvailable) {
+		return { success: false, httpStatus: 422, dossierId: params.dossierId, rightsStatus: 'pending', error: 'STOCK_AVAILABILITY_REQUIRED' };
+	}
+	if (!Number.isFinite(params.commissionRateBps) || params.commissionRateBps <= 0) {
+		return { success: false, httpStatus: 422, dossierId: params.dossierId, rightsStatus: 'pending', error: 'COMMISSION_RATE_BPS_REQUIRED' };
+	}
+	if (cleanClaims.length === 0) {
+		return { success: false, httpStatus: 422, dossierId: params.dossierId, rightsStatus: 'pending', error: 'VERIFIED_CLAIMS_EVIDENCE_REQUIRED' };
+	}
+
+	const aff = await db
+		.prepare('SELECT id, destination_url, disclosure_required, disclosure_text, status FROM affiliate_links WHERE id = ? AND product_dossier_id = ?')
+		.bind(params.affiliateLinkId, params.dossierId)
+		.first<Record<string, unknown>>()
+		.catch(() => null);
+	if (!aff || String(aff.status) === 'revoked' || Number(aff.disclosure_required) !== 1 || !String(aff.disclosure_text || '').trim()) {
+		return { success: false, httpStatus: 422, dossierId: params.dossierId, rightsStatus: 'pending', error: 'VALID_AFFILIATE_LINK_AND_DISCLOSURE_REQUIRED' };
+	}
+
+	const now = new Date().toISOString();
+	const evidenceJson = JSON.stringify({
+		verifiedBy: params.actorId || 'AG-AFF-001',
+		qaVerifiedBy: 'AG-QA-001',
+		sellerRef: seller,
+		stockAvailable: true,
+		commissionRateBps: Math.round(params.commissionRateBps),
+		affiliateLinkId: params.affiliateLinkId,
+		claimsCount: cleanClaims.length,
+		verifiedAtUtc: now,
+	});
+
+	await db
+		.prepare(
+			`UPDATE product_dossiers
+			 SET seller_ref = ?,
+			     commission_rate_bps = ?,
+			     claims_manifest_json = ?,
+			     rights_status = 'verified',
+			     verified_by_agent_id = 'AG-AFF-001',
+			     verification_evidence_json = ?,
+			     updated_at_utc = ?
+			 WHERE id = ?`
+		)
+		.bind(seller, Math.round(params.commissionRateBps), JSON.stringify(cleanClaims), evidenceJson, now, params.dossierId)
+		.run()
+		.catch(async () => {
+			await db
+				.prepare(
+					`UPDATE product_dossiers
+					 SET seller_ref = ?, commission_rate_bps = ?, claims_manifest_json = ?, rights_status = 'verified', verified_by_agent_id = 'AG-AFF-001', updated_at_utc = ?
+					 WHERE id = ?`
+				)
+				.bind(seller, Math.round(params.commissionRateBps), JSON.stringify(cleanClaims), now, params.dossierId)
+				.run();
+		});
+
+	await db
+		.prepare("UPDATE affiliate_links SET status = 'verified', updated_at_utc = ? WHERE id = ?")
+		.bind(now, params.affiliateLinkId)
+		.run()
+		.catch(() => null);
+
+	return { success: true, httpStatus: 200, dossierId: params.dossierId, rightsStatus: 'verified' };
+}
+
+export async function produceSkandoraCampaignInD1(
+	db: D1Database,
+	params: {
+		dossierId: string;
+		founderActorId: string;
+	}
+): Promise<{
+	success: boolean;
+	httpStatus: number;
+	campaignId?: string;
+	contentItemId?: string;
+	error?: string;
+}> {
+	const dossier = await db
+		.prepare('SELECT * FROM product_dossiers WHERE id = ? AND business_unit_id = ?')
+		.bind(params.dossierId, 'SKANDORA')
+		.first<Record<string, unknown>>()
+		.catch(() => null);
+	if (!dossier) {
+		return { success: false, httpStatus: 404, error: 'SKANDORA_DOSSIER_NOT_FOUND' };
+	}
+	if (String(dossier.rights_status) !== 'verified') {
+		return { success: false, httpStatus: 422, error: 'SKANDORA_DOSSIER_NOT_VERIFIED' };
+	}
+
+	const now = new Date().toISOString();
+	const campaignId = `SKD-CAMP-${Date.now().toString(36).toUpperCase()}`;
+	const productName = String(dossier.product_name);
+	const priceMyr = (Number(dossier.price_snapshot_myr_sen || 0) / 100).toFixed(2);
+	const claims = JSON.parse(String(dossier.claims_manifest_json || '[]')) as string[];
+	const narrationLines = [
+		`Discover ${productName}, currently listed at RM${priceMyr}.`,
+		...claims.slice(0, 3).map((c) => `Verified feature: ${c}.`),
+		'Check the verified affiliate link in the description. Affiliate disclosure applies.',
+	];
+
+	await db
+		.prepare(
+			`INSERT OR REPLACE INTO episode_production_state (
+				episode_id, business_unit_id, title, founder_objective, current_stage, progress_pct,
+				responsible_agent_id, last_completed_activity, next_activity, blockers_json,
+				provider_gateway, model_id, distribution_readiness, story_json, script_json,
+				workflow_stages_json, voice_state, assembly_state, record_classification, updated_at_utc
+			) VALUES (?, 'SKANDORA', ?, ?, 'READY_FOR_AUDIO_AND_EDITING', 65, 'AG-PROD-001', ?, ?, '[]', 'piper_tts', 'en_US-libritts_r-medium', 'NOT_STARTED', ?, ?, ?, 'READY', 'PENDING_ASSEMBLY', 'PRODUCTION', ?)`
+		)
+		.bind(
+			campaignId,
+			`Skandora Pick: ${productName}`,
+			`Produce compliant affiliate review for verified dossier ${params.dossierId}`,
+			`AG-CREAT-001 & AG-QA-001 prepared verified script for ${productName}`,
+			'Run off-laptop Piper TTS (skandora_commerce) and compliance assembly.',
+			JSON.stringify({ dossierId: params.dossierId, productName, priceMyr, claims }),
+			JSON.stringify(narrationLines.map((line, i) => ({ scene: i + 1, narration: line }))),
+			JSON.stringify(['PRODUCT_VERIFIED', 'SCRIPT_WRITTEN', 'CLAIMS_QA_PASSED', 'MEDIA_ASSEMBLY', 'FOUNDER_APPROVAL']),
+			now
+		)
+		.run();
+
+	return {
+		success: true,
+		httpStatus: 201,
+		campaignId,
+		contentItemId: campaignId,
 	};
 }
 
