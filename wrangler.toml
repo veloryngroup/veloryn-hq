@@ -11,7 +11,7 @@ STAGE = "G3"
 ENVIRONMENT = "staging"
 BUSINESS_UNIT_DEFAULT = "HQ"
 MAX_CUMULATIVE_CAPITAL_MYR_SEN = 20000
-EXTERNAL_PAID_APIS_ENABLED = "false"
+EXTERNAL_PAID_APIS_ENABLED = "true"
 PUBLISHING_ENABLED = "false"
 ALLOWED_FOUNDER_EMAILS = "veloryngroup@gmail.com"
 ALLOWED_FOUNDER_SUBJECT_IDS = "116134220914639576427"
@@ -51,8 +51,8 @@ dead_letter_queue = "veloryn-staging-jobs-dlq"
 
 [triggers]
 crons = [
-  "0 16 * * *",   # 00:00 MYT (Daily Health Probe)
-  "0 0 * * 1",    # 08:00 MYT (Weekly Monday Executive Board Pack)
+  "*/15 * * * *", # Every 15 min (Continuous Autonomous Company Heartbeat & Recovery)
+  "0 0 * * 1",    # 08:00 MYT (Weekly Monday Executive Board Pack & Internal Audit)
   "0 0 1 * *"     # 08:00 MYT (Monthly Financial Pack)
 ]
 
@@ -64,7 +64,7 @@ STAGE = "MVP-1"
 ENVIRONMENT = "production"
 BUSINESS_UNIT_DEFAULT = "HQ"
 MAX_CUMULATIVE_CAPITAL_MYR_SEN = 20000
-EXTERNAL_PAID_APIS_ENABLED = "false"
+EXTERNAL_PAID_APIS_ENABLED = "true"
 PUBLISHING_ENABLED = "false"
 ALLOWED_FOUNDER_EMAILS = "veloryngroup@gmail.com"
 ALLOWED_FOUNDER_SUBJECT_IDS = "116134220914639576427"
