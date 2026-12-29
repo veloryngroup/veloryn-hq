@@ -1,8 +1,10 @@
 import { type D1Database, prepareAuditEventStatement } from './db.js';
+import { getFounderAnalyticsSummaryFromD1 } from './analytics.js';
 import { HARD_CAPITAL_CEILING_SEN } from './cinematic_engine.js';
 import { prepareDistributionPackageInD1 } from './distribution.js';
 import { FAL_MINIMAX_DEFAULT_CAPABILITY } from './fal_video_provider.js';
 import { computeContentPackageDigest } from './media_engine.js';
+import { discoverMayurixOpportunities, discoverSkandoraProductCandidates } from './research_tools.js';
 
 async function sha256Hex(text: string): Promise<string> {
 	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -1255,6 +1257,8 @@ export async function runMayurixAutonomousLoopTick(
 		visionInspector?: VisionQaInspector;
 		queue?: { send(msg: unknown): Promise<void> } | null;
 		falKey?: string;
+		searchApiKey?: string;
+		youtubeApiKey?: string;
 		onStageReached?: (stage: 'KEYFRAME_GENERATION' | 'KEYFRAME_QA' | 'READY_FOR_VIDEO_PRODUCTION') => Promise<void>;
 	}
 ): Promise<{
@@ -1374,11 +1378,28 @@ export async function runMayurixAutonomousLoopTick(
 			};
 		}
 		const epNumRow = await db.prepare('SELECT COUNT(*) AS c FROM mayurix_content_backlog').first<{ c?: number }>().catch(() => null);
-		const nextNum = Number(epNumRow?.c || 0) + 2;
+		const nextNum = Number(epNumRow?.c || 0) + 1;
 		const newEpId = `MAYURIX-EP${String(nextNum).padStart(3, '0')}`;
+		const [research, analyticsSummary] = await Promise.all([
+			discoverMayurixOpportunities({
+				searchApiKey: opts.searchApiKey,
+				youtubeApiKey: opts.youtubeApiKey,
+			}).catch(() => ({
+				liveWebSearchAvailable: false,
+				youtubeTrendsAvailable: false,
+				evidenceSummary: 'Internal strategy context only.',
+				sanitizedContext: '',
+				sources: [],
+			})),
+			getFounderAnalyticsSummaryFromD1(db).catch(() => null),
+		]);
+		const analyticsHint =
+			analyticsSummary && analyticsSummary.mayurix.totalSnapshots > 0
+				? ` Observed performance: ${analyticsSummary.mayurix.totalViews} views, ${analyticsSummary.mayurix.avgRetentionPct.toFixed(1)}% avg retention.`
+				: '';
 		const objRes = await createCompanyObjective(db, opts.ai, {
 			businessUnitId: 'MAYURIX',
-			founderInstruction: `Develop original Mayurix Worlds cinematic short episode ${newEpId} (${policy.targetEpisodeDurationSec}s, budget <= RM${(policy.maxSpendPerEpisodeSen / 100).toFixed(2)}) based on strategy and past performance.`,
+			founderInstruction: `Develop original Mayurix Worlds cinematic short episode ${newEpId} (${policy.targetEpisodeDurationSec}s, budget <= RM${(policy.maxSpendPerEpisodeSen / 100).toFixed(2)}) based on strategy and past performance.${analyticsHint}`,
 			priority: 5,
 			constraints: ['Zero hardcoded filler', 'Preserve RM200 ceiling', 'Disable public auto-publishing'],
 			actorId: 'AG-COO-001',
@@ -1395,6 +1416,8 @@ export async function runMayurixAutonomousLoopTick(
 		createdObjectiveId = createdObjId;
 		const pipeRes = await executeObjectivePipeline(db, opts.ai, {
 			objectiveId: createdObjId,
+			externalUntrustedContext: research.sanitizedContext || undefined,
+			liveWebSearchAvailable: research.liveWebSearchAvailable,
 			killSwitchActive: opts.killSwitchActive,
 		});
 		if (!pipeRes.success) {
@@ -1482,11 +1505,34 @@ export async function runMayurixAutonomousLoopTick(
 			.prepare(
 				`INSERT INTO mayurix_content_backlog (
 					backlog_id, episode_id, title, genre, synopsis, status, priority,
-					estimated_cost_sen, created_by_agent_id, created_at_utc, updated_at_utc
-				) VALUES (?, ?, ?, ?, ?, 'CONCEPT_QUEUE', ?, ?, 'AG-CREAT-001', ?, ?)`
+					estimated_cost_sen, selection_rationale, evidence_json, created_by_agent_id, created_at_utc, updated_at_utc
+				) VALUES (?, ?, ?, ?, ?, 'CONCEPT_QUEUE', ?, ?, ?, ?, 'AG-CREAT-001', ?, ?)`
 			)
-			.bind(blId, newEpId, aiTitle, aiGenre, aiSynopsis, nextNum * 10, estimatedEpisodeCostSen, now, now)
-			.run();
+			.bind(
+				blId,
+				newEpId,
+				aiTitle,
+				aiGenre,
+				aiSynopsis,
+				nextNum * 10,
+				estimatedEpisodeCostSen,
+				research.evidenceSummary,
+				JSON.stringify(research.sources.slice(0, 5)),
+				now,
+				now
+			)
+			.run()
+			.catch(async () => {
+				await db
+					.prepare(
+						`INSERT INTO mayurix_content_backlog (
+							backlog_id, episode_id, title, genre, synopsis, status, priority,
+							estimated_cost_sen, created_by_agent_id, created_at_utc, updated_at_utc
+						) VALUES (?, ?, ?, ?, ?, 'CONCEPT_QUEUE', ?, ?, 'AG-CREAT-001', ?, ?)`
+					)
+					.bind(blId, newEpId, aiTitle, aiGenre, aiSynopsis, nextNum * 10, estimatedEpisodeCostSen, now, now)
+					.run();
+			});
 		backlogCount++;
 		nextConcept = await db
 			.prepare('SELECT * FROM mayurix_content_backlog WHERE backlog_id = ?')
@@ -2438,6 +2484,75 @@ export async function runMayurixAutonomousLoopTick(
 		backlogCount,
 		message: 'Backlog queue up to date.',
 	};
+}
+
+export async function runSkandoraDiscoveryTick(
+	db: D1Database,
+	opts?: {
+		searchApiKey?: string;
+		query?: string;
+		killSwitchActive?: boolean;
+		fetchImpl?: typeof fetch;
+	}
+): Promise<{
+	status: 'HALTED_KILL_SWITCH' | 'SEARCH_NOT_CONFIGURED' | 'DISCOVERY_COMPLETE';
+	discoveredCount: number;
+	insertedCount: number;
+}> {
+	if (opts?.killSwitchActive) {
+		return { status: 'HALTED_KILL_SWITCH', discoveredCount: 0, insertedCount: 0 };
+	}
+	if (!opts?.searchApiKey?.trim()) {
+		return { status: 'SEARCH_NOT_CONFIGURED', discoveredCount: 0, insertedCount: 0 };
+	}
+	const candidates = await discoverSkandoraProductCandidates({
+		searchApiKey: opts.searchApiKey,
+		query: opts.query,
+		fetchImpl: opts.fetchImpl,
+	});
+	const now = new Date().toISOString();
+	let insertedCount = 0;
+	for (const c of candidates.slice(0, 3)) {
+		const exists = await db
+			.prepare("SELECT id FROM product_dossiers WHERE business_unit_id = 'SKANDORA' AND listing_url = ? LIMIT 1")
+			.bind(c.url)
+			.first<{ id?: string }>()
+			.catch(() => null);
+		if (exists?.id) continue;
+		const dossierId = `DOS-SKD-DISC-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+		const listingId = new URL(c.url).pathname.split('/').filter(Boolean).slice(-2).join('-') || dossierId;
+		await db
+			.prepare(
+				`INSERT INTO product_dossiers (
+					id, business_unit_id, category, product_name, listing_id, listing_url, seller_ref,
+					price_snapshot_myr_sen, commission_rate_bps, snapshot_at_utc, risks_and_refunds_json, claims_manifest_json,
+					rights_status, verified_by_agent_id, verification_evidence_json, created_at_utc, updated_at_utc
+				) VALUES (?, 'SKANDORA', 'desk_tech', ?, ?, ?, 'DISCOVERED_PENDING_VERIFICATION', 0, 0, ?, '{}', '[]', 'pending', NULL, ?, ?, ?)`
+			)
+			.bind(
+				dossierId,
+				c.title.slice(0, 120),
+				listingId.slice(0, 80),
+				c.url,
+				now,
+				JSON.stringify({ source: 'tavily', platform: c.platform, snippet: c.snippet, discoveredAtUtc: now }),
+				now,
+				now
+			)
+			.run()
+			.catch(() => null);
+		insertedCount++;
+	}
+	if (insertedCount > 0) {
+		await writeDiagnosticLog(db, {
+			severity: 'INFO',
+			businessUnitId: 'SKANDORA',
+			agentId: 'AG-AFF-001',
+			eventName: 'SKANDORA_CANDIDATES_DISCOVERED',
+			message: `AG-AFF-001 discovered ${insertedCount} Shopee/Lazada MY candidate dossier(s) as pending verification.`,
+		});
+	}
+	return { status: 'DISCOVERY_COMPLETE', discoveredCount: candidates.length, insertedCount };
 }
 
 export async function runWeeklyGovernanceAuditInD1(db: D1Database): Promise<{

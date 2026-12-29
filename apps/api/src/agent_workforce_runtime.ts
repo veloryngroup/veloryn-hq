@@ -1352,6 +1352,7 @@ export async function executeObjectivePipeline(
 		simulateQaRevisionOnce?: boolean;
 		initialDraftOverride?: Record<string, string>;
 		externalUntrustedContext?: string;
+		liveWebSearchAvailable?: boolean;
 		killSwitchActive?: boolean;
 	}
 ): Promise<{
@@ -1468,7 +1469,7 @@ export async function executeObjectivePipeline(
 				provider: modelRes.provider,
 				neuronsConsumed: modelRes.neuronsConsumed,
 				content: modelRes.text,
-				liveWebSearchAvailable: false,
+				liveWebSearchAvailable: Boolean(params.liveWebSearchAvailable),
 			};
 			if (agentId === 'AG-CREAT-001' || agentId === 'AG-HIST-001' || taskType.includes('script') || taskType.includes('creative')) {
 				lastCreativeTaskType = taskType;

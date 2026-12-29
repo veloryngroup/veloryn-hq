@@ -482,6 +482,31 @@ export function App() {
 		}
 	};
 
+	const handleDiscoverSkandora = async () => {
+		setBusyAction("SKANDORA_DISCOVER");
+		setActionFeedback(null);
+		try {
+			const res = await fetch(`${API_BASE}/api/v1/founder/skandora/discover`, {
+				method: "POST",
+				credentials: "include",
+				headers: authHeaders({ "Content-Type": "application/json" }),
+				body: JSON.stringify({}),
+			});
+			const data = (await res.json()) as { status?: string; discoveredCount?: number; insertedCount?: number };
+			if (res.ok && data.status === "DISCOVERY_COMPLETE") {
+				setActionFeedback({
+					tone: "green",
+					text: `AG-AFF-001 discovered ${data.discoveredCount || 0} Shopee/Lazada MY candidate(s) (${data.insertedCount || 0} new saved as pending verification).`,
+				});
+				await refreshAll();
+			} else {
+				setActionFeedback({ tone: "amber", text: `Skandora discovery status: ${data.status || "unavailable"}` });
+			}
+		} finally {
+			setBusyAction(null);
+		}
+	};
+
 	const handleProduceSkandora = async (dossierId: string) => {
 		setBusyAction(`SKANDORA_PROD_${dossierId}`);
 		setActionFeedback(null);
@@ -953,7 +978,7 @@ export function App() {
 										<input id="skandora-aff" className="vl-input" placeholder="https://s.shopee.com.my/..." value={skandoraAffLink} onChange={(e) => setSkandoraAffLink(e.target.value)} />
 									</div>
 								</div>
-								<div>
+								<div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
 									<button
 										type="button"
 										className="vl-btn vl-btn-primary"
@@ -961,6 +986,14 @@ export function App() {
 										onClick={handleSaveSkandoraProduct}
 									>
 										{busyAction === "SKANDORA_SAVE" ? "Saving..." : "Save Product Input"}
+									</button>
+									<button
+										type="button"
+										className="vl-btn vl-btn-secondary"
+										disabled={Boolean(busyAction)}
+										onClick={handleDiscoverSkandora}
+									>
+										{busyAction === "SKANDORA_DISCOVER" ? "Discovering..." : "Run Agent Discovery (Shopee & Lazada MY)"}
 									</button>
 								</div>
 							</div>

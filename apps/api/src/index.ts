@@ -192,6 +192,7 @@ import {
 	recordSystemIncident,
 	requestEpisodeAssembly,
 	runMayurixAutonomousLoopTick,
+	runSkandoraDiscoveryTick,
 	runWeeklyGovernanceAuditInD1,
 	submitEpisodeFounderDecision,
 	upsertOperatingPolicy,
@@ -223,6 +224,8 @@ export interface Env extends AuthEnv, MonitoringEnv {
 	RENDER_CALLBACK_SECRET?: string;
 	GITHUB_DISPATCH_TOKEN?: string;
 	GITHUB_REPO?: string;
+	SEARCH_API_KEY?: string;
+	YOUTUBE_API_KEY?: string;
 	WORKER_PUBLIC_URL?: string;
 	PUBLISHING_ENABLED?: string;
 	DB: unknown;
@@ -2409,6 +2412,21 @@ export default {
 			return new Response(JSON.stringify(res), { status: res.httpStatus, headers });
 		}
 
+		if (path === "/api/v1/founder/skandora/discover" && method === "POST") {
+			if (!auth.valid || auth.role !== "founder" || auth.claims?.type !== "veloryn_app_session" || !auth.actorId) {
+				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
+			}
+			if (!env.DB) return new Response(JSON.stringify({ error: "D1_REQUIRED" }), { status: 500, headers });
+			const body = (await request.json().catch(() => null)) as { query?: string } | null;
+			const emergency = await getEmergencyControlsFromD1(env.DB as D1Database);
+			const res = await runSkandoraDiscoveryTick(env.DB as D1Database, {
+				searchApiKey: env.SEARCH_API_KEY,
+				query: body?.query,
+				killSwitchActive: emergency.killSwitchActive || killSwitchActive,
+			});
+			return new Response(JSON.stringify(res), { status: 200, headers });
+		}
+
 		if (path.startsWith("/api/v1/founder/skandora/dossiers/") && path.endsWith("/verify") && method === "POST") {
 			if (!auth.valid || auth.role !== "founder" || auth.claims?.type !== "veloryn_app_session" || !auth.actorId) {
 				return new Response(JSON.stringify({ error: "FOUNDER_AUTHORITY_REQUIRED" }), { status: 403, headers });
@@ -2709,6 +2727,8 @@ export default {
 				ai: env.AI as WorkerAiBinding | undefined,
 				queue: env.VELORYN_JOBS as { send(msg: unknown): Promise<void> } | null,
 				falKey: env.FAL_KEY,
+				searchApiKey: env.SEARCH_API_KEY,
+				youtubeApiKey: env.YOUTUBE_API_KEY,
 			});
 			return new Response(JSON.stringify({ success: true, ...res }), { status: 200, headers });
 		}
@@ -3730,6 +3750,12 @@ export default {
 					ai: env.AI as WorkerAiBinding | undefined,
 					queue: env.VELORYN_JOBS as { send(msg: unknown): Promise<void> } | null,
 					falKey: env.FAL_KEY,
+					searchApiKey: env.SEARCH_API_KEY,
+					youtubeApiKey: env.YOUTUBE_API_KEY,
+				});
+				await runSkandoraDiscoveryTick(env.DB as D1Database, {
+					searchApiKey: env.SEARCH_API_KEY,
+					killSwitchActive: emergency.killSwitchActive,
 				});
 				if (controller.cron === "0 0 * * 1") {
 					await runWeeklyGovernanceAuditInD1(env.DB as D1Database);
