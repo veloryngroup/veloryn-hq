@@ -844,14 +844,18 @@ export function App() {
 											>
 												{finalAsset ? "Watch & Inspect Episode" : "View Episode Journey"}
 											</button>
-											{!finalAsset && epDetail.canonicalStage === "READY_FOR_AUDIO_AND_EDITING" && (
+											{((!finalAsset && epDetail.canonicalStage === "READY_FOR_AUDIO_AND_EDITING") || epDetail.canonicalStage === "REVISION_REQUIRED") && (
 												<button
 													type="button"
 													className="vl-btn vl-btn-success"
-													disabled={Boolean(busyAction)}
+													disabled={Boolean(busyAction) || Boolean(consoleData?.businessUnits?.mayurix?.activeAssemblyJobId)}
 													onClick={() => handleRequestAssembly(epDetail.episodeId)}
 												>
-													Assemble Episode
+													{consoleData?.businessUnits?.mayurix?.activeAssemblyJobId
+														? "Assembling..."
+														: epDetail.canonicalStage === "REVISION_REQUIRED"
+															? "Re-Assemble with Piper TTS"
+															: "Assemble Episode"}
 												</button>
 											)}
 										</div>

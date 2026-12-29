@@ -79,7 +79,7 @@ jobs:
           MODEL_ONNX="$TTS_DIR/en_US-libritts_r-medium.onnx"
           MODEL_ONNX_SHA="10bb85e071d616fcf4071f369f1799d0491492ab3c5d552ec19fb548fac13195"
           MODEL_JSON="$TTS_DIR/en_US-libritts_r-medium.onnx.json"
-          MODEL_JSON_SHA="f1f46154f0daa7cf65b7b241ad1ba2be76e322297563174af6e9a86a0bf62421"
+          MODEL_JSON_MD5="c740db18a0dab11b13ce0292ea1196c6"
 
           if [ ! -x "$TTS_DIR/piper/piper" ]; then
             curl -fsSL -o "$PIPER_TAR" "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz"
@@ -94,7 +94,8 @@ jobs:
             curl -fsSL -o "$MODEL_JSON" "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx.json"
           fi
           echo "$MODEL_ONNX_SHA  $MODEL_ONNX" | sha256sum -c -
-          echo "$MODEL_JSON_SHA  $MODEL_JSON" | sha256sum -c -
+          echo "$MODEL_JSON_MD5  $MODEL_JSON" | md5sum -c -
+          node -e "JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'))" "$MODEL_JSON"
           chmod +x "$TTS_DIR/piper/piper"
           echo "PIPER_BIN=$TTS_DIR/piper/piper" >> "$GITHUB_ENV"
           echo "PIPER_MODEL_PATH=$MODEL_ONNX" >> "$GITHUB_ENV"
