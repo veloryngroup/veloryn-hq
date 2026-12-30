@@ -359,12 +359,13 @@ export async function executeModelInference(
 		let aiRes: Record<string, unknown> | string | null = null;
 		const candidates = [
 			actualModelId,
+			'@cf/meta/llama-3.1-8b-instruct-fp8',
+			'@cf/meta/llama-3.3-70b-instruct-fp8-fast',
 			'@cf/meta/llama-3.2-3b-instruct',
 			'@cf/meta/llama-3.2-1b-instruct',
-			'@cf/meta/llama-3-8b-instruct',
-			'@cf/qwen/qwen1.5-7b-chat'
 		];
 		const uniqueCandidates = [...new Set(candidates.filter(Boolean))];
+		const candidateErrors: string[] = [];
 
 		for (const cand of uniqueCandidates) {
 			// Reserve quota separately for each attempted candidate using candidate-specific rates
@@ -394,6 +395,7 @@ export async function executeModelInference(
 				}
 			} catch (candErr) {
 				lastErr = candErr;
+				candidateErrors.push(`${cand}: ${candErr instanceof Error ? candErr.message : String(candErr)}`);
 				console.warn(`[WORKERS_AI_CANDIDATE_FAILED] ${cand}:`, candErr);
 				// Do not refund uncertain provider consumption after timeouts or failed responses!
 				// Only decrement active_inferences in D1, retaining reserved neurons in quota totals.
@@ -408,7 +410,7 @@ export async function executeModelInference(
 		}
 
 		if (!aiRes) {
-			throw lastErr || new Error('ALL_WORKERS_AI_CANDIDATES_FAILED');
+			throw new Error(candidateErrors.length > 0 ? candidateErrors.join(' | ') : (lastErr instanceof Error ? lastErr.message : 'ALL_WORKERS_AI_CANDIDATES_FAILED'));
 		}
 
 		if (typeof aiRes === 'string') {

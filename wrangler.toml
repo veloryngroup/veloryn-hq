@@ -23,7 +23,7 @@ AI_DAILY_NEURON_LIMIT = 10000
 WORKERS_AI_MODEL_DEFAULT = "@cf/meta/llama-3.2-3b-instruct"
 WORKERS_AI_MODEL_CREATIVE = "@cf/mistral/mistral-7b-instruct-v0.1"
 WORKERS_AI_MODEL_FAST = "@cf/meta/llama-3.2-3b-instruct"
-WORKERS_AI_MODEL_MULTILINGUAL = "@cf/qwen/qwen1.5-7b-chat"
+WORKERS_AI_MODEL_MULTILINGUAL = "@cf/meta/llama-3.1-8b-instruct-fp8"
 
 [ai]
 binding = "AI"
@@ -78,7 +78,7 @@ AI_DAILY_NEURON_LIMIT = 10000
 WORKERS_AI_MODEL_DEFAULT = "@cf/meta/llama-3.2-3b-instruct"
 WORKERS_AI_MODEL_CREATIVE = "@cf/mistral/mistral-7b-instruct-v0.1"
 WORKERS_AI_MODEL_FAST = "@cf/meta/llama-3.2-3b-instruct"
-WORKERS_AI_MODEL_MULTILINGUAL = "@cf/qwen/qwen1.5-7b-chat"
+WORKERS_AI_MODEL_MULTILINGUAL = "@cf/meta/llama-3.1-8b-instruct-fp8"
 
 [env.production.ai]
 binding = "AI"

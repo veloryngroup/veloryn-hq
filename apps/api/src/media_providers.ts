@@ -320,7 +320,7 @@ export class CloudflareWorkersAiImageProvider implements MediaGenerationProvider
 				raw = await this.aiRunner.run(this.model, {
 					multipart: {
 						body: formRes.body,
-						headers: { 'content-type': formRes.headers.get('content-type') || 'multipart/form-data' },
+						contentType: formRes.headers.get('content-type') || 'multipart/form-data',
 					},
 				});
 			} else {

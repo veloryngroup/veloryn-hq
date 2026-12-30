@@ -170,9 +170,9 @@ export async function discoverSkandoraProductCandidates(opts: {
 }): Promise<SkandoraCandidateDiscovery[]> {
 	const results = await searchTavily(
 		opts.searchApiKey,
-		opts.query || 'popular desk tech gadgets home organizer wireless charger shopee lazada malaysia',
+		opts.query || 'site:shopee.com.my OR site:lazada.com.my/products wireless charger desk organizer',
 		{
-			maxResults: 6,
+			maxResults: 8,
 			includeDomains: ['shopee.com.my', 'lazada.com.my'],
 			fetchImpl: opts.fetchImpl,
 		}
@@ -183,6 +183,10 @@ export async function discoverSkandoraProductCandidates(opts: {
 			const parsed = new URL(r.url);
 			const host = parsed.hostname.toLowerCase();
 			if (parsed.protocol !== 'https:') continue;
+			const isProductPage =
+				(host.endsWith('shopee.com.my') && /-i\.\d+\.\d+/i.test(parsed.pathname)) ||
+				(host.endsWith('lazada.com.my') && parsed.pathname.toLowerCase().includes('/products/'));
+			if (!isProductPage) continue;
 			if (host.endsWith('shopee.com.my')) {
 				out.push({ title: r.title, url: r.url, platform: 'shopee_my', snippet: r.snippet });
 			} else if (host.endsWith('lazada.com.my')) {
