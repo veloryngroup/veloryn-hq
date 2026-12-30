@@ -1293,13 +1293,16 @@ export function App() {
 									: Array.isArray(epDetail?.script)
 										? epDetail.script
 										: [];
+								const cacheBust = item.videoSha256
+									? `?v=${encodeURIComponent(String(item.videoSha256).slice(0, 12))}`
+									: "";
 								const videoSrc = item.videoAssetKey
-									? `${API_BASE}/api/v1/media/assets/${encodeURIComponent(String(item.videoAssetKey))}`
+									? `${API_BASE}/api/v1/media/assets/${encodeURIComponent(String(item.videoAssetKey))}${cacheBust}`
 									: finalAsset?.streamUrl
-										? `${API_BASE}${finalAsset.streamUrl}`
+										? `${API_BASE}${finalAsset.streamUrl}${cacheBust}`
 										: "";
 								const posterSrc = item.thumbnailAssetKey
-									? `${API_BASE}/api/v1/media/assets/${encodeURIComponent(String(item.thumbnailAssetKey))}`
+									? `${API_BASE}/api/v1/media/assets/${encodeURIComponent(String(item.thumbnailAssetKey))}${cacheBust}`
 									: undefined;
 								return (
 									<div
@@ -1334,6 +1337,7 @@ export function App() {
 
 										{videoSrc && (
 											<video
+												key={videoSrc}
 												controls
 												poster={posterSrc}
 												src={videoSrc}
