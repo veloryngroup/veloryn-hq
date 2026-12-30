@@ -82,7 +82,17 @@ export function assembleEpisodeOffLaptop({
     throw new Error('EPISODE_ASSEMBLY_NO_SHOT_FILES');
   }
   const cleanTitle = String(episodeTitle || '').trim();
-  const cleanLines = Array.isArray(narrationLines) ? narrationLines.map((l) => String(l || '').trim()).filter(Boolean) : [];
+  const cleanLines = Array.isArray(narrationLines)
+    ? narrationLines
+        .map((l) => {
+          if (l && typeof l === 'object' && typeof l.text === 'string') {
+            return { text: l.text.trim(), speakerId: typeof l.speakerId === 'number' ? l.speakerId : undefined };
+          }
+          const t = String(l || '').trim();
+          return t ? { text: t, speakerId: undefined } : null;
+        })
+        .filter(Boolean)
+    : [];
   if (!allowTeaserWithoutNarration && !narrationWavPath && cleanLines.length === 0) {
     throw new Error('EPISODE_NARRATION_SCRIPT_MISSING: Approved narration lines required for full episode assembly.');
   }
@@ -93,29 +103,9 @@ export function assembleEpisodeOffLaptop({
   const ffmpegBin = resolveMediaBinary('ffmpeg');
   const ffprobeBin = resolveMediaBinary('ffprobe');
 
-  let resolvedNarrationWav = '';
-  let narrationEvidence = 'NONE';
-  if (narrationWavPath) {
-    const info = inspectWavFile(narrationWavPath);
-    resolvedNarrationWav = narrationWavPath;
-    narrationEvidence = `Pre-synthesized narration WAV (${info.durationSec}s, ${info.sampleRate}Hz)`;
-  } else if (cleanLines.length > 0) {
-    const ttsWavOut = path.join(workDir, `${episodeId}_narration.wav`);
-    const piper = new PiperTtsAdapter();
-    try {
-      const ttsRes = piper.synthesizeToWav({
-        text: cleanLines.join(' '),
-        profileKey: 'mayurix_narrative',
-        outputPath: ttsWavOut,
-      });
-      resolvedNarrationWav = ttsWavOut;
-      narrationEvidence = `Piper TTS (${ttsRes.modelUsed}, ${ttsRes.durationSec}s)`;
-    } catch (err) {
-      throw new Error(`TTS_ENGINE_OR_MODEL_MISSING: ${(err && err.message) || 'Piper TTS unavailable'}`);
-    }
-  }
-
   let totalDuration = 0;
+  const shotDurations = [];
+  const shotStartMs = [];
   const normalizedShots = [];
   for (let i = 0; i < shotFiles.length; i++) {
     const filePath = shotFiles[i];
@@ -128,27 +118,43 @@ export function assembleEpisodeOffLaptop({
       throw new Error(`SHOT_SHA256_MISMATCH at index ${i}: expected ${expectedHashes[i]}, got ${sha256}`);
     }
     const probe = probeMediaWithFfprobe(filePath, ffprobeBin);
-    totalDuration += Number(probe.durationSec || 6);
+    const durSec = Number(probe.durationSec || 6);
+    shotStartMs.push(Math.round(totalDuration * 1000));
+    shotDurations.push(durSec);
+    totalDuration += durSec;
 
     const normPath = path.join(workDir, `norm_${i}.mp4`);
     let vf = 'scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24';
-    if (i === 0 && cleanTitle) {
-      const titleAssPath = path.join(workDir, `${episodeId}_title.ass`);
-      const safeAssTitle = cleanTitle.replace(/[\r\n{}]/g, ' ');
+    const sceneLine = cleanLines[i]?.text || '';
+    if ((i === 0 && cleanTitle) || sceneLine) {
+      const assPath = path.join(workDir, `${episodeId}_shot_${i}.ass`);
+      const events = [];
+      if (i === 0 && cleanTitle) {
+        const safeAssTitle = cleanTitle.replace(/[\r\n{}]/g, ' ');
+        events.push(`Dialogue: 0,0:00:00.00,0:00:03.20,Title,,0,0,0,,{\\an5\\pos(540,260)}${safeAssTitle}`);
+      }
+      if (sceneLine) {
+        const safeCaption = sceneLine.replace(/[\r\n{}]/g, ' ');
+        const endSec = Math.max(1.0, durSec - 0.15).toFixed(2);
+        const endFormatted = `0:00:${Number(endSec) < 10 ? '0' : ''}${endSec}`;
+        events.push(`Dialogue: 0,0:00:00.15,${endFormatted},Caption,,0,0,0,,{\\an2\\pos(540,1620)}${safeCaption}`);
+      }
       const assContent = [
         '[Script Info]',
         'ScriptType: v4.00+',
         'PlayResX: 1080',
         'PlayResY: 1920',
+        'WrapStyle: 1',
         '[V4+ Styles]',
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
         'Style: Title,Arial,58,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,3,2,0,5,40,40,120,1',
+        'Style: Caption,Arial,44,&H00FFFFFF,&H0000FFFF,&H00000000,&HB0000000,-1,0,0,0,100,100,0,0,3,3,0,2,60,60,120,1',
         '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
-        `Dialogue: 0,0:00:00.00,0:00:03.50,Title,,0,0,0,,{\\an5\\pos(540,280)}${safeAssTitle}`,
+        ...events,
       ].join('\n');
-      fs.writeFileSync(titleAssPath, assContent, 'utf8');
-      const escAssPath = titleAssPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+      fs.writeFileSync(assPath, assContent, 'utf8');
+      const escAssPath = assPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
       vf += `,ass='${escAssPath}'`;
     }
     execFileSync(
@@ -171,6 +177,60 @@ export function assembleEpisodeOffLaptop({
       { stdio: 'pipe', shell: false }
     );
     normalizedShots.push(normPath);
+  }
+
+  let resolvedNarrationWav = '';
+  let narrationEvidence = 'NONE';
+  if (narrationWavPath) {
+    const info = inspectWavFile(narrationWavPath);
+    resolvedNarrationWav = narrationWavPath;
+    narrationEvidence = `Pre-synthesized narration WAV (${info.durationSec}s, ${info.sampleRate}Hz)`;
+  } else if (cleanLines.length > 0) {
+    const piper = new PiperTtsAdapter();
+    try {
+      const alignedInputs = [];
+      const filterParts = [];
+      let totalVoiceSec = 0;
+      let modelUsed = 'en_US-libritts_r-medium.onnx';
+      for (let i = 0; i < cleanLines.length; i++) {
+        const lineObj = cleanLines[i];
+        const sceneWav = path.join(workDir, `${episodeId}_scene_${i}.wav`);
+        const ttsRes = piper.synthesizeToWav({
+          text: lineObj.text,
+          profileKey: 'mayurix_narrative',
+          speakerId: lineObj.speakerId ?? (i % 2 === 0 ? 0 : 12),
+          outputPath: sceneWav,
+        });
+        modelUsed = ttsRes.modelUsed;
+        totalVoiceSec += Number(ttsRes.durationSec || 0);
+        const delayMs = shotStartMs[i] ?? Math.round(i * 6000);
+        alignedInputs.push('-i', sceneWav);
+        filterParts.push(`[${i}:a]aresample=44100,adelay=${delayMs}|${delayMs},volume=1.0[v${i}]`);
+      }
+      const ttsWavOut = path.join(workDir, `${episodeId}_narration.wav`);
+      if (cleanLines.length === 1) {
+        fs.copyFileSync(path.join(workDir, `${episodeId}_scene_0.wav`), ttsWavOut);
+      } else {
+        const mixInputs = cleanLines.map((_, i) => `[v${i}]`).join('');
+        execFileSync(
+          ffmpegBin,
+          [
+            '-y',
+            ...alignedInputs,
+            '-filter_complex',
+            `${filterParts.join(';')};${mixInputs}amix=inputs=${cleanLines.length}:duration=longest:normalize=0[vout]`,
+            '-map',
+            '[vout]',
+            ttsWavOut,
+          ],
+          { stdio: 'pipe', shell: false }
+        );
+      }
+      resolvedNarrationWav = ttsWavOut;
+      narrationEvidence = `Piper Multi-Speaker TTS (${modelUsed}, ${cleanLines.length} synced scenes, ${totalVoiceSec.toFixed(1)}s)`;
+    } catch (err) {
+      throw new Error(`TTS_ENGINE_OR_MODEL_MISSING: ${(err && err.message) || 'Piper TTS unavailable'}`);
+    }
   }
 
   const concatListPath = path.join(workDir, 'concat.txt');
@@ -199,7 +259,7 @@ export function assembleEpisodeOffLaptop({
         '-i',
         suspenseWav,
         '-filter_complex',
-        '[1:a]aresample=44100,volume=1.0[narr];[2:a]aresample=44100,volume=0.22[bgm];[narr][bgm]amix=inputs=2:duration=longest:dropout_transition=2[aout]',
+        '[1:a]aresample=44100,volume=1.0[narr];[2:a]aresample=44100,volume=0.18[bgm];[narr][bgm]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]',
         '-map',
         '0:v:0',
         '-map',
@@ -307,19 +367,32 @@ export function parseAndValidateAssemblyInputs({ episodeTitle, narrationLinesJso
     throw new Error('NARRATION_INPUT_SIZE_EXCEEDED: At most 20 narration lines allowed.');
   }
   const cleanLines = parsed.map((item) => {
-    if (typeof item !== 'string') {
-      throw new Error('INVALID_NARRATION_LINES_JSON: Each narration line must be a string.');
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (!trimmed) {
+        throw new Error('EMPTY_NARRATION_LINE: Narration lines must be non-empty.');
+      }
+      if (trimmed.length > 1200) {
+        throw new Error('NARRATION_INPUT_SIZE_EXCEEDED: Individual narration line exceeds 1200 characters.');
+      }
+      return trimmed;
     }
-    const trimmed = item.trim();
-    if (!trimmed) {
-      throw new Error('EMPTY_NARRATION_LINE: Narration lines must be non-empty.');
+    if (item && typeof item === 'object' && typeof item.text === 'string') {
+      const trimmed = item.text.trim();
+      if (!trimmed) {
+        throw new Error('EMPTY_NARRATION_LINE: Narration lines must be non-empty.');
+      }
+      if (trimmed.length > 1200) {
+        throw new Error('NARRATION_INPUT_SIZE_EXCEEDED: Individual narration line exceeds 1200 characters.');
+      }
+      return {
+        text: trimmed,
+        speakerId: typeof item.speakerId === 'number' && Number.isFinite(item.speakerId) ? item.speakerId : 0,
+      };
     }
-    if (trimmed.length > 1200) {
-      throw new Error('NARRATION_INPUT_SIZE_EXCEEDED: Individual narration line exceeds 1200 characters.');
-    }
-    return trimmed;
+    throw new Error('INVALID_NARRATION_LINES_JSON: Each narration line must be a string or { text, speakerId }.');
   });
-  const totalChars = cleanLines.reduce((acc, l) => acc + l.length, 0);
+  const totalChars = cleanLines.reduce((acc, l) => acc + (typeof l === 'string' ? l.length : l.text.length), 0);
   if (totalChars > 4000) {
     throw new Error('NARRATION_INPUT_SIZE_EXCEEDED: Total narration length exceeds 4000 characters.');
   }

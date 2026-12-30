@@ -81,6 +81,7 @@ export function App() {
 	const [selectedAgent, setSelectedAgent] = useState<any>(null);
 	const [teamDeptFilter, setTeamDeptFilter] = useState<string>("ALL");
 	const [analyticsData, setAnalyticsData] = useState<any>(null);
+	const [socialData, setSocialData] = useState<{ youtube: any; tiktok: any; accounts: any[] } | null>(null);
 	const [expandedIncidentId, setExpandedIncidentId] = useState<string | null>(null);
 	const [revisionNotes, setRevisionNotes] = useState("");
 	const [diagFilter, setDiagFilter] = useState({ severity: "", episodeId: "", agentId: "" });
@@ -90,6 +91,8 @@ export function App() {
 	const [skandoraAffLink, setSkandoraAffLink] = useState("");
 	const [skandoraPrice, setSkandoraPrice] = useState("");
 	const [skandoraName, setSkandoraName] = useState("");
+	const [verifyDossierId, setVerifyDossierId] = useState<string | null>(null);
+	const [verifyForm, setVerifyForm] = useState({ sellerRef: "", commissionBps: "500", claims: "", affiliateUrl: "", priceMyr: "" });
 
 	// Atomic reservation form (Finance tab)
 	const [resBu, setResBu] = useState("HQ");
@@ -139,6 +142,16 @@ export function App() {
 				if (anRes?.ok) {
 					setAnalyticsData(await anRes.json());
 				}
+				const [ytRes, ttRes, accRes] = await Promise.all([
+					fetch(`${API_BASE}/api/v1/g5/youtube/status`, { credentials: "include", headers: authHeaders() }).catch(() => null),
+					fetch(`${API_BASE}/api/v1/g5/tiktok/status`, { credentials: "include", headers: authHeaders() }).catch(() => null),
+					fetch(`${API_BASE}/api/v1/g5/social-accounts`, { credentials: "include", headers: authHeaders() }).catch(() => null),
+				]);
+				setSocialData({
+					youtube: ytRes?.ok ? await ytRes.json() : null,
+					tiktok: ttRes?.ok ? await ttRes.json() : null,
+					accounts: accRes?.ok ? ((await accRes.json()) as { socialAccounts?: any[] }).socialAccounts || [] : [],
+				});
 			}
 		} catch (e) {
 			console.error("Refresh failed:", e);
@@ -501,6 +514,55 @@ export function App() {
 				await refreshAll();
 			} else {
 				setActionFeedback({ tone: "amber", text: `Skandora discovery status: ${data.status || "unavailable"}` });
+			}
+		} finally {
+			setBusyAction(null);
+		}
+	};
+
+	const handleVerifySkandora = async (dossierId: string) => {
+		if (!verifyForm.sellerRef.trim() || !verifyForm.claims.trim()) {
+			setActionFeedback({ tone: "red", text: "Enter verified seller name and at least one verified product claim." });
+			return;
+		}
+		setBusyAction(`SKANDORA_VERIFY_${dossierId}`);
+		setActionFeedback(null);
+		try {
+			const linked = (skandoraState.affiliateLinks || []).find((l: any) => String(l.product_dossier_id) === dossierId);
+			let affiliateLinkId = linked?.id ? String(linked.id) : "";
+			if (!affiliateLinkId && verifyForm.affiliateUrl.trim()) {
+				const linkRes = await fetch(`${API_BASE}/api/v1/g5/affiliate-links`, {
+					method: "POST",
+					credentials: "include",
+					headers: authHeaders({ "Content-Type": "application/json" }),
+					body: JSON.stringify({
+						productDossierId: dossierId,
+						programType: "shopee_my",
+						destinationUrl: verifyForm.affiliateUrl.trim(),
+					}),
+				});
+				const linkData = (await linkRes.json()) as { affiliateLinkId?: string; id?: string };
+				affiliateLinkId = String(linkData.affiliateLinkId || linkData.id || "");
+			}
+			const res = await fetch(`${API_BASE}/api/v1/founder/skandora/dossiers/${encodeURIComponent(dossierId)}/verify`, {
+				method: "POST",
+				credentials: "include",
+				headers: authHeaders({ "Content-Type": "application/json" }),
+				body: JSON.stringify({
+					sellerRef: verifyForm.sellerRef.trim(),
+					stockAvailable: true,
+					commissionRateBps: Number(verifyForm.commissionBps || 500),
+					claims: verifyForm.claims.split(";").map((s) => s.trim()).filter(Boolean),
+					affiliateLinkId,
+				}),
+			});
+			const data = (await res.json()) as { success?: boolean; error?: string };
+			if (res.ok && data.success) {
+				setActionFeedback({ tone: "green", text: `Dossier ${dossierId} verified with evidence. Ready for Produce Campaign.` });
+				setVerifyDossierId(null);
+				await refreshAll();
+			} else {
+				setActionFeedback({ tone: "red", text: data.error || "Verification failed; dossier remains pending." });
 			}
 		} finally {
 			setBusyAction(null);
@@ -1002,26 +1064,57 @@ export function App() {
 									<div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>Saved Skandora Product Dossiers</div>
 									<div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
 										{skandoraState.dossiers.map((d: any) => (
-											<div key={d.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "8px 10px", background: "var(--surface-muted)", borderRadius: 8, fontSize: 12.5 }}>
-												<div>
-													<strong>{d.product_name}</strong> · {formatMyr(d.price_snapshot_myr_sen)} · Seller: {d.seller_ref}
+											<div key={d.id} style={{ display: "flex", flexDirection: "column", gap: 8, padding: "8px 10px", background: "var(--surface-muted)", borderRadius: 8, fontSize: 12.5 }}>
+												<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+													<div>
+														<strong>{d.product_name}</strong> · {formatMyr(d.price_snapshot_myr_sen)} · Seller: {d.seller_ref}
+														{d.listing_url && (
+															<>
+																{" · "}
+																<a href={d.listing_url} target="_blank" rel="noreferrer" style={{ color: "var(--primary)", textDecoration: "underline" }}>
+																	View Listing
+																</a>
+															</>
+														)}
+													</div>
+													<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+														<span className={`vl-badge vl-badge-${d.rights_status === "verified" ? "green" : d.rights_status === "rejected" ? "red" : "amber"}`}>
+															{String(d.rights_status || "pending").toUpperCase()}
+														</span>
+														{d.rights_status === "pending" && (
+															<button
+																type="button"
+																className="vl-btn vl-btn-secondary"
+																style={{ minHeight: 28, padding: "4px 10px", fontSize: 12 }}
+																onClick={() => setVerifyDossierId(verifyDossierId === d.id ? null : d.id)}
+															>
+																{verifyDossierId === d.id ? "Cancel" : "Verify Evidence"}
+															</button>
+														)}
+														{d.rights_status === "verified" && (
+															<button
+																type="button"
+																className="vl-btn vl-btn-primary"
+																style={{ minHeight: 28, padding: "4px 10px", fontSize: 12 }}
+																disabled={Boolean(busyAction)}
+																onClick={() => handleProduceSkandora(d.id)}
+															>
+																Produce Campaign
+															</button>
+														)}
+													</div>
 												</div>
-												<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-													<span className={`vl-badge vl-badge-${d.rights_status === "verified" ? "green" : d.rights_status === "rejected" ? "red" : "amber"}`}>
-														{String(d.rights_status || "pending").toUpperCase()}
-													</span>
-													{d.rights_status === "verified" && (
-														<button
-															type="button"
-															className="vl-btn vl-btn-primary"
-															style={{ minHeight: 28, padding: "4px 10px", fontSize: 12 }}
-															disabled={Boolean(busyAction)}
-															onClick={() => handleProduceSkandora(d.id)}
-														>
-															Produce Campaign
+												{verifyDossierId === d.id && (
+													<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, paddingTop: 6, borderTop: "1px solid var(--border)" }}>
+														<input className="vl-input" placeholder="Verified Seller Name" value={verifyForm.sellerRef} onChange={(e) => setVerifyForm({ ...verifyForm, sellerRef: e.target.value })} />
+														<input className="vl-input" placeholder="Commission (bps, e.g. 500 = 5%)" value={verifyForm.commissionBps} onChange={(e) => setVerifyForm({ ...verifyForm, commissionBps: e.target.value })} />
+														<input className="vl-input" placeholder="Verified Claims (; separated)" value={verifyForm.claims} onChange={(e) => setVerifyForm({ ...verifyForm, claims: e.target.value })} />
+														<input className="vl-input" placeholder="Your Affiliate Link (if not yet linked)" value={verifyForm.affiliateUrl} onChange={(e) => setVerifyForm({ ...verifyForm, affiliateUrl: e.target.value })} />
+														<button type="button" className="vl-btn vl-btn-success" disabled={Boolean(busyAction)} onClick={() => handleVerifySkandora(d.id)}>
+															Confirm Evidence &amp; Verify
 														</button>
-													)}
-												</div>
+													</div>
+												)}
 											</div>
 										))}
 									</div>
@@ -1407,6 +1500,100 @@ export function App() {
 										>
 											{consoleData?.killSwitchActive ? "Resume Operations" : "Activate Emergency Stop"}
 										</button>
+									</div>
+
+									<div className="vl-card">
+										<div className="vl-card-title">YouTube Shorts Channel (OAuth PKCE)</div>
+										<p style={{ fontSize: 13.5, color: "var(--text-secondary)", marginBottom: 10 }}>
+											Connect Mayurix Worlds or Skandora Picks YouTube channels. Public upload remains gated by Founder approval &amp; PUBLISHING_ENABLED.
+										</p>
+										<div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
+											<span className={`vl-badge vl-badge-${socialData?.youtube?.configured ? "green" : "amber"}`}>
+												{socialData?.youtube?.configured ? "OAuth App Configured" : "Needs YOUTUBE_CLIENT_ID / SECRET"}
+											</span>
+											<span className="vl-badge vl-badge-slate">
+												Connected: {(socialData?.accounts || []).filter((a: any) => a.platform === "youtube" && a.status === "ACTIVE").length}
+											</span>
+										</div>
+										<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+											{(["MAYURIX", "SKANDORA"] as const).map((bu) => (
+												<button
+													key={`yt-${bu}`}
+													type="button"
+													className="vl-btn vl-btn-ghost"
+													disabled={Boolean(busyAction) || !socialData?.youtube?.configured}
+													onClick={async () => {
+														setBusyAction(`oauth-yt-${bu}`);
+														setActionFeedback(null);
+														try {
+															const r = await fetch(`${API_BASE}/api/v1/g5/oauth/pkce/start`, {
+																method: "POST",
+																credentials: "include",
+																headers: authHeaders({ "Content-Type": "application/json" }),
+																body: JSON.stringify({ businessUnitId: bu, platform: "youtube", redirectUri: window.location.origin }),
+															});
+															const d = (await r.json()) as { authorizeUrl?: string; error?: string };
+															if (r.ok && d.authorizeUrl) {
+																window.open(d.authorizeUrl, "_blank", "noopener,noreferrer");
+															} else {
+																setActionFeedback({ tone: "red", text: d.error || "Unable to start YouTube OAuth" });
+															}
+														} finally {
+															setBusyAction(null);
+														}
+													}}
+												>
+													Connect {bu === "MAYURIX" ? "Mayurix" : "Skandora"} YouTube
+												</button>
+											))}
+										</div>
+									</div>
+
+									<div className="vl-card">
+										<div className="vl-card-title">TikTok Channel (OAuth PKCE)</div>
+										<p style={{ fontSize: 13.5, color: "var(--text-secondary)", marginBottom: 10 }}>
+											Connect Mayurix Worlds or Skandora Picks TikTok accounts (inbox draft / upload). Publishing stays disabled until Founder enables it.
+										</p>
+										<div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
+											<span className={`vl-badge vl-badge-${socialData?.tiktok?.configured ? "green" : "amber"}`}>
+												{socialData?.tiktok?.configured ? "OAuth App Configured" : "Needs TIKTOK_CLIENT_KEY / SECRET"}
+											</span>
+											<span className="vl-badge vl-badge-slate">
+												Connected: {(socialData?.accounts || []).filter((a: any) => a.platform === "tiktok" && a.status === "ACTIVE").length}
+											</span>
+										</div>
+										<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+											{(["MAYURIX", "SKANDORA"] as const).map((bu) => (
+												<button
+													key={`tt-${bu}`}
+													type="button"
+													className="vl-btn vl-btn-ghost"
+													disabled={Boolean(busyAction) || !socialData?.tiktok?.configured}
+													onClick={async () => {
+														setBusyAction(`oauth-tt-${bu}`);
+														setActionFeedback(null);
+														try {
+															const r = await fetch(`${API_BASE}/api/v1/g5/oauth/pkce/start`, {
+																method: "POST",
+																credentials: "include",
+																headers: authHeaders({ "Content-Type": "application/json" }),
+																body: JSON.stringify({ businessUnitId: bu, platform: "tiktok", redirectUri: window.location.origin }),
+															});
+															const d = (await r.json()) as { authorizeUrl?: string; error?: string };
+															if (r.ok && d.authorizeUrl) {
+																window.open(d.authorizeUrl, "_blank", "noopener,noreferrer");
+															} else {
+																setActionFeedback({ tone: "red", text: d.error || "Unable to start TikTok OAuth" });
+															}
+														} finally {
+															setBusyAction(null);
+														}
+													}}
+												>
+													Connect {bu === "MAYURIX" ? "Mayurix" : "Skandora"} TikTok
+												</button>
+											))}
+										</div>
 									</div>
 								</div>
 							)}

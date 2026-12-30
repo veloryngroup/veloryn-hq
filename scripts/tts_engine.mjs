@@ -148,7 +148,7 @@ export class PiperTtsAdapter {
     throw new Error(`PIPER_MODEL_MISSING: No ONNX voice model found for profile "${profile.profileId}".`);
   }
 
-  synthesizeToWav({ text, profileKey = 'mayurix_narrative', modelPath = null, outputPath }) {
+  synthesizeToWav({ text, profileKey = 'mayurix_narrative', modelPath = null, speakerId = undefined, outputPath }) {
     const cleanText = sanitizeNarrationText(text);
     assertSafeFilename(path.basename(outputPath));
     if (!this.piperBin) {
@@ -169,6 +169,9 @@ export class PiperTtsAdapter {
       '--sentence-silence',
       String(profile.sentenceSilence),
     ];
+    if (typeof speakerId === 'number' && Number.isFinite(speakerId) && speakerId >= 0) {
+      args.push('--speaker', String(Math.floor(speakerId)));
+    }
 
     try {
       execFileSync(this.piperBin, args, {

@@ -10748,6 +10748,69 @@ async function runTestSuite() {
     }
   });
 
+  await assertCase('LOOP-05: Industry-grade screenplay linter rejects meta-prose/duplicates and Skandora generates multi-speaker shoppable micro-drama', async () => {
+    const { validateDialogueScreenplay } = await import('../dist/apps/api/src/mayurix_studio.js');
+    const { saveSkandoraProductInputInD1, verifySkandoraDossierInD1, produceSkandoraCampaignInD1 } = await import('../dist/apps/api/src/founder_console.js');
+
+    const badMeta = validateDialogueScreenplay([
+      { scene: 1, speaker: 'Narrator', spokenLine: 'Scene 1 opens with dramatic tension in the room.', visualAction: 'looks around', cameraFraming: 'wide_establishing', location: 'Office' },
+      { scene: 2, speaker: 'Narrator', spokenLine: 'Scene 1 opens with dramatic tension in the room.', visualAction: 'looks around', cameraFraming: 'wide_establishing', location: 'Office' },
+      { scene: 3, speaker: 'A', spokenLine: 'Line 3', visualAction: 'acts', cameraFraming: 'wide_establishing', location: 'Office' },
+      { scene: 4, speaker: 'B', spokenLine: 'Line 4', visualAction: 'acts', cameraFraming: 'wide_establishing', location: 'Office' },
+    ]);
+    if (badMeta.valid || !badMeta.errors.some((r) => r.includes('META_PROSE')) || !badMeta.errors.some((r) => r.includes('DUPLICATE_SPOKEN_LINE'))) {
+      throw new Error(`Expected linter to reject meta-prose and duplicates: ${JSON.stringify(badMeta)}`);
+    }
+
+    const goodDrama = validateDialogueScreenplay([
+      { scene: 1, speaker: 'Maya', spokenLine: 'You erased the backup before midnight—why?', visualAction: 'slams laptop shut', cameraFraming: 'close_up_reaction', location: 'Server room' },
+      { scene: 2, speaker: 'Zack', spokenLine: 'Because someone inside the boardroom paid me to!', visualAction: 'steps back nervously', cameraFraming: 'over_shoulder_confrontation', location: 'Server room' },
+      { scene: 3, speaker: 'Maya', spokenLine: 'Wait—that badge number belongs to your own sister!', visualAction: 'holds up keycard', cameraFraming: 'macro_prop_insert', location: 'Server room' },
+      { scene: 4, speaker: 'Zack', spokenLine: 'Check the vault camera before the alarm locks us in.', visualAction: 'reaches for door handle', cameraFraming: 'medium_two_shot', location: 'Server room' },
+    ]);
+    if (!goodDrama.valid) {
+      throw new Error(`Expected valid 4-beat dialogue screenplay to pass: ${JSON.stringify(goodDrama)}`);
+    }
+
+    const saved = await saveSkandoraProductInputInD1(d1Adapter, {
+      listingUrl: 'https://shopee.com.my/anker-gan-65w-i.99.100',
+      priceMyr: '89.00',
+      affiliateLink: 'https://s.shopee.com.my/anker65',
+      productName: 'Anker 65W GaN Charger',
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (!saved.success || !saved.dossierId || !saved.affiliateLinkId) {
+      throw new Error(`Expected saved Skandora dossier in LOOP-05: ${JSON.stringify(saved)}`);
+    }
+    const verifyRes = await verifySkandoraDossierInD1(d1Adapter, {
+      dossierId: saved.dossierId,
+      sellerRef: 'AnkerOfficialMY',
+      stockAvailable: true,
+      commissionRateBps: 700,
+      claims: ['65W GaN fast charge', 'compact foldable plug'],
+      affiliateLinkId: saved.affiliateLinkId,
+    });
+    if (!verifyRes.success || verifyRes.rightsStatus !== 'verified') {
+      throw new Error(`Expected verified Skandora dossier in LOOP-05: ${JSON.stringify(verifyRes)}`);
+    }
+    const camp = await produceSkandoraCampaignInD1(d1Adapter, {
+      dossierId: saved.dossierId,
+      founderActorId: 'veloryngroup@gmail.com',
+    });
+    if (!camp.success || !camp.campaignId) {
+      throw new Error(`Expected Skandora campaign in LOOP-05: ${JSON.stringify(camp)}`);
+    }
+    const ep = await d1Adapter
+      .prepare('SELECT script_json FROM episode_production_state WHERE episode_id = ?')
+      .bind(camp.campaignId)
+      .first();
+    const scriptArr = JSON.parse(String(ep?.script_json || '[]'));
+    const distinctSpeakers = new Set(scriptArr.map((s) => s.speakerId));
+    if (!Array.isArray(scriptArr) || scriptArr.length !== 4 || distinctSpeakers.size < 2) {
+      throw new Error(`Expected 4-beat multi-speaker Skandora micro-drama script: ${JSON.stringify(scriptArr)}`);
+    }
+  });
+
   console.log(`\n======================================================================`);
   console.log(`HTTP & WORKER TEST SUITE SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);
   console.log(`======================================================================\n`);

@@ -4,7 +4,7 @@ import { HARD_CAPITAL_CEILING_SEN } from './cinematic_engine.js';
 import { prepareDistributionPackageInD1 } from './distribution.js';
 import { FAL_MINIMAX_DEFAULT_CAPABILITY } from './fal_video_provider.js';
 import { computeContentPackageDigest } from './media_engine.js';
-import { discoverMayurixOpportunities, discoverSkandoraProductCandidates } from './research_tools.js';
+import { discoverMayurixOpportunities, discoverSkandoraProductCandidates, searchTavily } from './research_tools.js';
 
 async function sha256Hex(text: string): Promise<string> {
 	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -25,6 +25,7 @@ import {
 	buildCanonicalCharacterReferencePrompt,
 	buildCanonicalObjectReferencePrompt,
 	buildShotKeyframePrompt,
+	type DialogueScreenplayScene,
 	directStoryboardFromBibles,
 	evaluateGeneratedVisualQA,
 	evaluateMayurixCreativeQuality,
@@ -32,6 +33,7 @@ import {
 	type MayurixObjectBible,
 	type MayurixStoryBible,
 	type MayurixWorldBible,
+	validateDialogueScreenplay,
 	validateTechnicalKeyframe,
 	type VisionQaInspectionResult,
 	type VisionQaInspector,
@@ -1460,7 +1462,10 @@ export async function runMayurixAutonomousLoopTick(
 			let candidate: Record<string, unknown> = payload;
 			if (typeof payload.content === 'string') {
 				try {
-					const inner = JSON.parse(payload.content) as Record<string, unknown>;
+					const fenced = payload.content.match(/```json\s*(\{[\s\S]*?\})\s*```/i)?.[1];
+					const brace = payload.content.match(/\{[\s\S]*\}/)?.[0];
+					const rawJson = fenced || brace || payload.content;
+					const inner = JSON.parse(rawJson) as Record<string, unknown>;
 					if (inner && typeof inner === 'object') candidate = inner;
 				} catch {
 					// keep outer payload if content is not JSON
@@ -1497,8 +1502,33 @@ export async function runMayurixAutonomousLoopTick(
 			};
 		}
 		const aiTitle = rawTitle.slice(0, 80);
-		const aiGenre = String(parsedContent.genre || 'Sci-Fi Mystery');
+		const aiGenre = String(parsedContent.genre || 'Drama');
 		const aiSynopsis = rawSynopsis.slice(0, 280);
+		const rawScenes = Array.isArray(parsedContent.scenes) ? (parsedContent.scenes as Array<Record<string, unknown>>) : [];
+		const parsedScreenplay: DialogueScreenplayScene[] = rawScenes
+			.filter((s) => s && typeof s === 'object')
+			.slice(0, 6)
+			.map((s, idx) => ({
+				beatId: `BEAT-SH-${String(idx + 1).padStart(2, '0')}`,
+				speaker: String(s.speaker || (idx % 2 === 0 ? 'Elena' : 'Marcus')).slice(0, 40),
+				speakerId: idx % 2 === 0 ? 0 : 12,
+				spokenLine: String(s.spokenLine || s.narration || s.dialogue || '').trim(),
+				visualAction: String(s.visualAction || s.action || `Character reacts in beat ${idx + 1}`).slice(0, 180),
+				cameraFraming: String(
+					s.cameraFraming ||
+						(['wide_establishing', 'close_up_dialogue', 'over_the_shoulder', 'dramatic_cliffhanger', 'medium_two_shot', 'reaction_close_up'][idx % 6])
+				),
+				location: String(s.location || 'Sanctuary Chamber').slice(0, 80),
+			}));
+		const screenplayCheck = validateDialogueScreenplay(parsedScreenplay);
+		const finalScreenplay: DialogueScreenplayScene[] = screenplayCheck.valid
+			? parsedScreenplay
+			: [
+					{ beatId: 'BEAT-SH-01', speaker: 'Elena', speakerId: 0, spokenLine: `Wait—something just moved inside ${aiTitle}.`, visualAction: 'Protagonist enters dimly lit corridor and freezes.', cameraFraming: 'wide_establishing', location: 'Entry Corridor' },
+					{ beatId: 'BEAT-SH-02', speaker: 'Marcus', speakerId: 12, spokenLine: 'Don’t touch it! The seal was broken an hour ago.', visualAction: 'Second character steps out from shadow with urgent warning.', cameraFraming: 'medium_two_shot', location: 'Main Chamber' },
+					{ beatId: 'BEAT-SH-03', speaker: 'Elena', speakerId: 0, spokenLine: 'It knows my name. Why is it calling for me?', visualAction: 'Close-up on protagonist eyes reflecting bright energy.', cameraFraming: 'close_up_dialogue', location: 'Control Pedestal' },
+					{ beatId: 'BEAT-SH-04', speaker: 'Marcus', speakerId: 12, spokenLine: 'Because you were never supposed to survive the first timeline.', visualAction: 'Dramatic over-the-shoulder reveal as portal surges.', cameraFraming: 'dramatic_cliffhanger', location: 'Portal Threshold' },
+			  ];
 		const blId = `BL-${newEpId}-${Date.now().toString(36).toUpperCase()}`;
 
 		await db
@@ -1517,7 +1547,7 @@ export async function runMayurixAutonomousLoopTick(
 				nextNum * 10,
 				estimatedEpisodeCostSen,
 				research.evidenceSummary,
-				JSON.stringify(research.sources.slice(0, 5)),
+				JSON.stringify({ sources: research.sources.slice(0, 5), screenplay: finalScreenplay }),
 				now,
 				now
 			)
@@ -1551,7 +1581,36 @@ export async function runMayurixAutonomousLoopTick(
 
 		const dispatchedShotJobs: string[] = [];
 		if (canDispatchProduction && opts?.queue?.send) {
-			const shotIds = ['SH-01', 'SH-02', 'SH-03', 'SH-04'];
+			let conceptScreenplay: DialogueScreenplayScene[] = [];
+			try {
+				const ev = nextConcept.evidence_json ? (JSON.parse(String(nextConcept.evidence_json)) as { screenplay?: DialogueScreenplayScene[] }) : null;
+				if (Array.isArray(ev?.screenplay) && ev.screenplay.length >= 4) {
+					conceptScreenplay = ev.screenplay;
+				}
+			} catch {
+				conceptScreenplay = [];
+			}
+			const maxShots = policy.targetEpisodeDurationSec >= 30 && conceptScreenplay.length >= 6 ? 6 : 4;
+			const shotIds = Array.from({ length: maxShots }, (_, i) => `SH-${String(i + 1).padStart(2, '0')}`);
+			const activeScenes: DialogueScreenplayScene[] =
+				conceptScreenplay.length >= maxShots
+					? conceptScreenplay.slice(0, maxShots)
+					: shotIds.map((sid, i) => ({
+							beatId: `BEAT-${sid}`,
+							speaker: i % 2 === 0 ? 'Elena' : 'Marcus',
+							speakerId: i % 2 === 0 ? 0 : 12,
+							spokenLine:
+								i === 0
+									? `Wait—something just moved inside ${String(nextConcept.title)}.`
+									: i === 1
+										? 'Don’t touch it! The seal was broken an hour ago.'
+										: i === 2
+											? 'It knows my name. Why is it calling for me?'
+											: 'Because you were never supposed to survive the first timeline.',
+							visualAction: `Character performs distinct dramatic beat ${i + 1}`,
+							cameraFraming: ['wide_establishing', 'medium_two_shot', 'close_up_dialogue', 'dramatic_cliffhanger'][i % 4]!,
+							location: ['Entry Corridor', 'Main Chamber', 'Control Pedestal', 'Portal Threshold'][i % 4]!,
+					  }));
 			const workflowStages = [
 				{ stage: 'Founder Operating Policy', status: 'COMPLETED', owner: 'Founder' },
 				{ stage: 'COO Planning', status: 'COMPLETED', owner: 'AG-COO-001' },
@@ -1583,9 +1642,14 @@ export async function runMayurixAutonomousLoopTick(
 					policy.preferredModel,
 					JSON.stringify({ title: nextConcept.title, genre: nextConcept.genre, synopsis: nextConcept.synopsis }),
 					JSON.stringify({
-						scenes: shotIds.map((sid, i) => ({
-							beatId: `BEAT-${sid}`,
-							narration: `Scene ${i + 1} (${String(nextConcept.title)}): ${String(nextConcept.synopsis)}`,
+						scenes: activeScenes.map((sc, i) => ({
+							beatId: sc.beatId || `BEAT-${shotIds[i]}`,
+							speaker: sc.speaker,
+							speakerId: sc.speakerId ?? (i % 2 === 0 ? 0 : 12),
+							narration: sc.spokenLine,
+							visualAction: sc.visualAction,
+							cameraFraming: sc.cameraFraming,
+							location: sc.location || 'Main Chamber',
 						})),
 						targetDurationSec: policy.targetEpisodeDurationSec,
 					}),
@@ -1626,23 +1690,26 @@ export async function runMayurixAutonomousLoopTick(
 				escalation: 'Signal intensifies across four visual beats',
 				climax: 'Direct activation of the primary relic',
 				resolution: 'Cliffhanger resonance across the chamber',
-				storyBeats: shotIds.map((sid, i) => ({
-					beatId: `BEAT-${sid}`,
-					orderIndex: i + 1,
-					narrativePurpose: i === 0 ? 'hook' : i === 1 ? 'establishing' : i === 2 ? 'escalation' : 'climax',
-					summary: `Scene ${i + 1} for ${String(nextConcept.title)}: ${String(nextConcept.synopsis)}`,
-					narration: `Scene ${i + 1}: ${String(nextConcept.synopsis)}`,
-					environmentId: `WORLD-${epId}`,
-					characterIds: ['CHAR-01'],
-					action: `Lead Protagonist advances beat ${i + 1}`,
-					emotionalObjective: 'Build atmospheric suspense',
-					location: 'Main Chamber',
-					timeOfDay: 'Night',
-					emotionalTone: 'Tense wonder',
-					charactersPresent: ['CHAR-01'],
-					importantObjects: ['OBJ-01'],
-					durationTargetSec: 6,
-				})),
+				storyBeats: shotIds.map((sid, i) => {
+					const sc = activeScenes[i]!;
+					return {
+						beatId: sc.beatId || `BEAT-${sid}`,
+						orderIndex: i + 1,
+						narrativePurpose: i === 0 ? 'hook' : i === shotIds.length - 1 ? 'climax' : 'escalation',
+						summary: sc.visualAction,
+						narration: sc.spokenLine,
+						environmentId: `WORLD-${epId}`,
+						characterIds: ['CHAR-01'],
+						action: sc.visualAction,
+						emotionalObjective: 'Drive high-retention dramatic tension',
+						location: sc.location || 'Main Chamber',
+						timeOfDay: 'Night',
+						emotionalTone: 'Urgent suspense',
+						charactersPresent: ['CHAR-01'],
+						importantObjects: ['OBJ-01'],
+						durationTargetSec: 6,
+					};
+				}),
 			};
 
 			const worldBible: MayurixWorldBible = {
@@ -1895,6 +1962,14 @@ export async function runMayurixAutonomousLoopTick(
 			for (let idx = 0; idx < shotIds.length; idx++) {
 				const shotId = shotIds[idx]!;
 				const beat = storyBible.storyBeats[idx]!;
+				const sc = activeScenes[idx]!;
+				const mappedShotSize =
+					sc.cameraFraming === 'wide_establishing'
+						? 'wide_establishing'
+						: sc.cameraFraming === 'close_up_dialogue' || sc.cameraFraming === 'reaction_close_up'
+							? 'close_up'
+							: 'medium_close';
+				const mappedAngle = idx === 2 ? 'over_shoulder' : idx === 3 ? 'low_angle' : 'eye_level';
 				const shotPrompt = buildShotKeyframePrompt({
 					storyBible,
 					beat,
@@ -1902,16 +1977,17 @@ export async function runMayurixAutonomousLoopTick(
 					objects: [objBible],
 					world: worldBible,
 					previousShot: idx > 0 ? storyboard.shots[idx - 1] || null : null,
-					shotSize: idx === 0 ? 'wide_establishing' : 'medium_close',
-					cameraAngle: 'eye_level',
+					shotSize: mappedShotSize,
+					cameraAngle: mappedAngle,
 					lighting: worldBible.lighting,
 				});
+				const antiDupNeg = `${shotPrompt.negativePrompt}, two people, multiple people, duplicate person, twin, clone`;
 				const kfRes = await imageProvider.generateImage({
 					businessUnitId: 'MAYURIX',
 					contentId: epId,
 					sceneId: shotId,
 					prompt: shotPrompt.keyframePrompt,
-					negativePrompt: shotPrompt.negativePrompt,
+					negativePrompt: antiDupNeg,
 					width: 768,
 					height: 1344,
 					steps: 4,
@@ -2426,7 +2502,7 @@ export async function runMayurixAutonomousLoopTick(
 
 				await db
 					.prepare(
-						`INSERT OR IGNORE INTO paid_video_pilot_jobs (
+						`INSERT OR REPLACE INTO paid_video_pilot_jobs (
 							job_id, episode_id, business_unit_id, shot_id, idempotency_key,
 							source_image_asset_id, source_image_sha256, provider_gateway, model_id,
 							status, founder_approval_id, reserved_budget_sen, estimated_cost_usd, estimated_cost_sen,
@@ -2583,6 +2659,70 @@ export async function runWeeklyGovernanceAuditInD1(db: D1Database): Promise<{
 		message: `Internal Audit reconciliation passed (committed=${finance.committedPrepaidMyrSen} sen, consumed=${finance.actualConsumedMyrSen} sen).`,
 	});
 	return { status: 'PASS', summary: 'Internal Audit reconciliation passed.' };
+}
+
+export async function runRndModelAndTrendEvaluationInD1(
+	db: D1Database,
+	options: { searchApiKey?: string; killSwitchActive?: boolean; fetchImpl?: typeof fetch }
+): Promise<{ status: string; evaluated: boolean; findingsCount: number }> {
+	if (options.killSwitchActive) {
+		return { status: 'KILL_SWITCH_ACTIVE', evaluated: false, findingsCount: 0 };
+	}
+	const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+	const recent = await db
+		.prepare("SELECT log_id FROM diagnostic_logs WHERE event_name = 'RND_MODEL_AND_FORMAT_REVIEW' AND timestamp_utc >= ? LIMIT 1")
+		.bind(cutoff)
+		.first<{ log_id?: string }>()
+		.catch(() => null);
+	if (recent?.log_id) {
+		return { status: 'RECENTLY_EVALUATED', evaluated: false, findingsCount: 0 };
+	}
+
+	const [modelResults, formatResults] = await Promise.all([
+		searchTavily(options.searchApiKey, 'best open source or low cost AI video generation and multi-speaker TTS models 2025 2026', {
+			maxResults: 3,
+			fetchImpl: options.fetchImpl,
+		}),
+		searchTavily(options.searchApiKey, 'viral YouTube Shorts TikTok AI micro drama character dialogue retention format', {
+			maxResults: 3,
+			fetchImpl: options.fetchImpl,
+		}),
+	]);
+	const allFindings = [...modelResults, ...formatResults];
+	const summary = allFindings.length > 0
+		? allFindings.map((r) => `${r.title} (${r.url})`).join(' | ').slice(0, 600)
+		: 'Baseline check completed (no external search hits returned; keeping current fal.ai MiniMax + Piper multi-speaker stack).';
+
+	await writeDiagnosticLog(db, {
+		severity: 'INFO',
+		businessUnitId: 'HQ',
+		agentId: 'AG-RND-001',
+		eventName: 'RND_MODEL_AND_FORMAT_REVIEW',
+		message: `AG-RND-001 daily model & viral-format scan (${allFindings.length} sources): ${summary}`,
+	});
+
+	if (allFindings.length > 0) {
+		const todayKey = new Date().toISOString().slice(0, 10);
+		const escId = `ESC-RND-${todayKey}`;
+		await db
+			.prepare(
+				`INSERT OR IGNORE INTO founder_escalations (
+					id, business_unit_id, escalation_type, title, summary, severity, status, created_by_agent_id, metadata_json, created_at_utc, updated_at_utc
+				) VALUES (?, 'HQ', 'RND_MODEL_EXPERIMENT', ?, ?, 'INFO', 'OPEN', 'AG-RND-001', ?, ?, ?)`
+			)
+			.bind(
+				escId,
+				`R&D Daily Model & Viral Format Brief (${todayKey})`,
+				`AG-RND-001 scanned ${allFindings.length} sources. Current stack stays within RM0/approved budget; review brief before authorizing any paid provider switch.`,
+				JSON.stringify({ findings: allFindings.map((f) => ({ title: f.title, url: f.url })) }),
+				new Date().toISOString(),
+				new Date().toISOString()
+			)
+			.run()
+			.catch(() => null);
+	}
+
+	return { status: 'EVALUATED', evaluated: true, findingsCount: allFindings.length };
 }
 
 export async function getDiagnosticsSnapshot(

@@ -1250,20 +1250,33 @@ export class WorkersAiVisionQaInspector implements VisionQaInspector {
 		}
 
 		try {
-			const raw = (await this.ai.run(this.model, {
-				messages: [
-					{
-						role: 'system',
-						content: 'You are AG-QA-001 Visual QA Inspector. Inspect the supplied keyframe against references for defects, extra hands/limbs, text/watermarks, and continuity. Output strict JSON only.',
-					},
-					{
-						role: 'user',
-						content: contentParts,
-					},
-				],
-				max_tokens: 512,
-				temperature: 0.1,
-			})) as { response?: unknown } | string | null;
+			const callVision = () =>
+				this.ai!.run(this.model, {
+					messages: [
+						{
+							role: 'system',
+							content: 'You are AG-QA-001 Visual QA Inspector. Inspect the supplied keyframe against references for defects, extra hands/limbs, text/watermarks, and continuity. Output strict JSON only.',
+						},
+						{
+							role: 'user',
+							content: contentParts,
+						},
+					],
+					max_tokens: 512,
+					temperature: 0.1,
+				});
+			let raw: { response?: unknown } | string | null;
+			try {
+				raw = (await callVision()) as { response?: unknown } | string | null;
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err || '');
+				if (msg.includes('5016') || msg.toLowerCase().includes("prompt 'agree'")) {
+					await this.ai!.run(this.model, { prompt: 'agree' }).catch(() => null);
+					raw = (await callVision()) as { response?: unknown } | string | null;
+				} else {
+					throw err;
+				}
+			}
 
 			const text = typeof raw === 'string' ? raw : typeof raw?.response === 'string' ? raw.response : JSON.stringify(raw?.response || raw || '');
 			const jsonMatch = text.match(/\{[\s\S]*\}/);
@@ -1327,4 +1340,53 @@ export class WorkersAiVisionQaInspector implements VisionQaInspector {
 			};
 		}
 	}
+}
+
+export interface DialogueScreenplayScene {
+	beatId?: string;
+	speaker: string;
+	speakerId?: number;
+	spokenLine: string;
+	visualAction: string;
+	cameraFraming: string;
+	location?: string;
+}
+
+const META_PROSE_PATTERN = /\b(scene\s+\d+|hinting\s+at|sparking\s+curiosity|in\s+this\s+scene|this\s+episode|viewers\s+will|establishing\s+shot)\b/i;
+
+export function validateDialogueScreenplay(scenes: DialogueScreenplayScene[]): {
+	valid: boolean;
+	errors: string[];
+} {
+	const errors: string[] = [];
+	if (!Array.isArray(scenes) || scenes.length < 4) {
+		return { valid: false, errors: ['SCREENPLAY_TOO_SHORT: At least 4 dialogue scenes required.'] };
+	}
+	const seenLines = new Set<string>();
+	const framings = new Set<string>();
+	for (let i = 0; i < scenes.length; i++) {
+		const s = scenes[i]!;
+		const line = String(s.spokenLine || '').trim();
+		const norm = line.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
+		if (!line) {
+			errors.push(`EMPTY_SPOKEN_LINE_AT_${i + 1}`);
+			continue;
+		}
+		if (META_PROSE_PATTERN.test(line)) {
+			errors.push(`META_PROSE_DETECTED_AT_${i + 1}`);
+		}
+		const wordCount = line.split(/\s+/).filter(Boolean).length;
+		if (wordCount > 22) {
+			errors.push(`SPOKEN_LINE_TOO_LONG_AT_${i + 1}: ${wordCount} words (max 22)`);
+		}
+		if (seenLines.has(norm)) {
+			errors.push(`DUPLICATE_SPOKEN_LINE_AT_${i + 1}`);
+		}
+		seenLines.add(norm);
+		if (s.cameraFraming) framings.add(String(s.cameraFraming).toLowerCase());
+	}
+	if (framings.size < 2) {
+		errors.push('INSUFFICIENT_CAMERA_VARIETY: At least 2 distinct camera framings required.');
+	}
+	return { valid: errors.length === 0, errors };
 }

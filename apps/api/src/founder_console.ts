@@ -365,13 +365,14 @@ export async function getFounderOperatingConsoleSnapshot(
 		cloudJobRows,
 		skandoraDossierRows,
 		skandoraLinkRows,
+		skandoraCampaignRows,
 		distributionPackageRows,
 		storyBibleRows,
 		finance,
 		operatingPolicy,
 		diagnostics,
 	] = await Promise.all([
-		db.prepare('SELECT * FROM episode_production_state ORDER BY updated_at_utc DESC LIMIT 10').all<Record<string, unknown>>().catch(() => ({ results: [] })),
+		db.prepare("SELECT * FROM episode_production_state WHERE business_unit_id = 'MAYURIX' ORDER BY updated_at_utc DESC LIMIT 10").all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM episode_shot_pipeline ORDER BY episode_id ASC, shot_id ASC').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM company_objectives ORDER BY created_at_utc DESC LIMIT 20').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT * FROM agent_tasks ORDER BY created_at_utc DESC LIMIT 40').all<Record<string, unknown>>().catch(() => ({ results: [] })),
@@ -385,6 +386,7 @@ export async function getFounderOperatingConsoleSnapshot(
 		db.prepare("SELECT * FROM cloud_production_jobs WHERE job_type = 'EPISODE_ASSEMBLE' ORDER BY updated_at DESC LIMIT 20").all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare("SELECT * FROM product_dossiers WHERE business_unit_id = 'SKANDORA' ORDER BY created_at_utc DESC LIMIT 20").all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare("SELECT * FROM affiliate_links WHERE business_unit_id = 'SKANDORA' ORDER BY created_at_utc DESC LIMIT 20").all<Record<string, unknown>>().catch(() => ({ results: [] })),
+		db.prepare("SELECT episode_id, title, current_stage, progress_pct, assembly_state, updated_at_utc FROM episode_production_state WHERE business_unit_id = 'SKANDORA' ORDER BY updated_at_utc DESC LIMIT 10").all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT id, content_id, business_unit_id, target_channel_type, status, manifest_json, created_at_utc FROM distribution_packages ORDER BY created_at_utc DESC LIMIT 15').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		db.prepare('SELECT id, working_title, genre, tone, visual_style, status, updated_at_utc FROM mayurix_story_bibles ORDER BY updated_at_utc DESC LIMIT 10').all<Record<string, unknown>>().catch(() => ({ results: [] })),
 		getCanonicalFinanceProjection(db),
@@ -528,6 +530,7 @@ export async function getFounderOperatingConsoleSnapshot(
 		skandora: {
 			dossiers: skandoraDossiers,
 			affiliateLinks: skandoraLinks,
+			campaigns: skandoraCampaignRows.results || [],
 			verifiedCount: skandoraDossiers.filter((d) => String(d.rights_status) === 'verified').length,
 			pendingCount: skandoraDossiers.filter((d) => String(d.rights_status) === 'pending').length,
 			rejectedCount: skandoraDossiers.filter((d) => String(d.rights_status) === 'rejected').length,
@@ -920,10 +923,33 @@ export async function produceSkandoraCampaignInD1(
 	const productName = String(dossier.product_name);
 	const priceMyr = (Number(dossier.price_snapshot_myr_sen || 0) / 100).toFixed(2);
 	const claims = JSON.parse(String(dossier.claims_manifest_json || '[]')) as string[];
-	const narrationLines = [
-		`Discover ${productName}, currently listed at RM${priceMyr}.`,
-		...claims.slice(0, 3).map((c) => `Verified feature: ${c}.`),
-		'Check the verified affiliate link in the description. Affiliate disclosure applies.',
+	const topClaim = claims[0] || 'verified everyday reliability';
+	const secondClaim = claims[1] || `priced at RM${priceMyr}`;
+	const shoppableScript = [
+		{
+			scene: 1,
+			speaker: 'Amina',
+			speakerId: 0,
+			narration: `Wait—why did my setup just die right before the deadline?!`,
+		},
+		{
+			scene: 2,
+			speaker: 'Rizal',
+			speakerId: 12,
+			narration: `Stop panicking. Use ${productName}, only RM${priceMyr} on our verified pick.`,
+		},
+		{
+			scene: 3,
+			speaker: 'Amina',
+			speakerId: 0,
+			narration: `Whoa, ${topClaim}—and ${secondClaim}!`,
+		},
+		{
+			scene: 4,
+			speaker: 'Rizal',
+			speakerId: 12,
+			narration: `Grab it via the verified affiliate link in the description. Affiliate disclosure applies.`,
+		},
 	];
 
 	await db
@@ -942,7 +968,7 @@ export async function produceSkandoraCampaignInD1(
 			`AG-CREAT-001 & AG-QA-001 prepared verified script for ${productName}`,
 			'Run off-laptop Piper TTS (skandora_commerce) and compliance assembly.',
 			JSON.stringify({ dossierId: params.dossierId, productName, priceMyr, claims }),
-			JSON.stringify(narrationLines.map((line, i) => ({ scene: i + 1, narration: line }))),
+			JSON.stringify(shoppableScript),
 			JSON.stringify(['PRODUCT_VERIFIED', 'SCRIPT_WRITTEN', 'CLAIMS_QA_PASSED', 'MEDIA_ASSEMBLY', 'FOUNDER_APPROVAL']),
 			now
 		)
@@ -1872,6 +1898,36 @@ export async function recoverStaleShotPilotJobs(
 		resumedCount++;
 		if (res.status === 'FOUNDER_VISUAL_QA_REQUIRED') {
 			completedCount++;
+		}
+	}
+
+	// Also re-enqueue any FOUNDER_SPEND_APPROVED shots that stalled in QUEUED state
+	if (env.VELORYN_JOBS?.send) {
+		const queuedRows = await db
+			.prepare(
+				`SELECT job_id, episode_id, shot_id, generation_attempt FROM paid_video_pilot_jobs
+				 WHERE status = 'FOUNDER_SPEND_APPROVED'
+				   AND (provider_request_id IS NULL OR provider_request_id = '')
+				   AND updated_at_utc <= ?`
+			)
+			.bind(cutoffIso)
+			.all<Record<string, unknown>>()
+			.catch(() => ({ results: [] }));
+		for (const q of queuedRows.results || []) {
+			const episodeId = String(q.episode_id);
+			const shotId = String(q.shot_id);
+			const pilotJobId = String(q.job_id);
+			const jobId = `CPJ-${episodeId}-${shotId}-A${Number(q.generation_attempt || 1)}`;
+			await env.VELORYN_JOBS.send({
+				kind: 'shot_pilot_generation',
+				jobId,
+				pilotJobId,
+				episodeId,
+				shotId,
+				businessUnitId: 'MAYURIX',
+				autonomousMode: true,
+			});
+			resumedCount++;
 		}
 	}
 

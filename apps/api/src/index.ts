@@ -192,6 +192,7 @@ import {
 	recordSystemIncident,
 	requestEpisodeAssembly,
 	runMayurixAutonomousLoopTick,
+	runRndModelAndTrendEvaluationInD1,
 	runSkandoraDiscoveryTick,
 	runWeeklyGovernanceAuditInD1,
 	submitEpisodeFounderDecision,
@@ -3754,6 +3755,10 @@ export default {
 					youtubeApiKey: env.YOUTUBE_API_KEY,
 				});
 				await runSkandoraDiscoveryTick(env.DB as D1Database, {
+					searchApiKey: env.SEARCH_API_KEY,
+					killSwitchActive: emergency.killSwitchActive,
+				});
+				await runRndModelAndTrendEvaluationInD1(env.DB as D1Database, {
 					searchApiKey: env.SEARCH_API_KEY,
 					killSwitchActive: emergency.killSwitchActive,
 				});

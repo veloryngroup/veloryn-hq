@@ -541,6 +541,7 @@ export async function executeAgentModelCall(
 	}
 
 	let fallbackUsed = false;
+	let lastErrMsg = '';
 	for (let i = 0; i < candidates.length; i++) {
 		const model = candidates[i] as string;
 		if (i > 0) fallbackUsed = true;
@@ -566,14 +567,16 @@ export async function executeAgentModelCall(
 					fallbackUsed: fallbackUsed || (Boolean(res.model) && res.model !== model),
 				};
 			}
-		} catch {
+		} catch (err) {
+			lastErrMsg = err instanceof Error ? err.message : String(err || '');
 			// Fall through to next free-tier candidate; never fall back to paid LLM
 		}
 	}
 
+	const reasonSuffix = lastErrMsg ? ` (${lastErrMsg.slice(0, 140)})` : '';
 	return {
 		success: false,
-		text: 'CAPABILITY_ESCALATION: All approved free-tier models failed or quota exhausted; paid LLM remains disabled.',
+		text: `CAPABILITY_ESCALATION: All approved free-tier models failed or quota exhausted; paid LLM remains disabled.${reasonSuffix}`,
 		modelUsed: candidates[0] || '@cf/meta/llama-3.2-3b-instruct',
 		provider: 'cloudflare_workers_ai',
 		neuronsConsumed: 0,
@@ -1439,12 +1442,15 @@ export async function executeObjectivePipeline(
 				const userPrompt = [
 					`Objective: ${String(obj.founder_instruction)}`,
 					`Task: ${String(t.instruction)}`,
-					Object.keys(outputs).length > 0 ? `Prior agent output summary: ${JSON.stringify(outputs).slice(0, 900)}` : '',
+					Object.keys(outputs).length > 0 ? `Prior agent output summary: ${JSON.stringify(outputs).slice(-1200)}` : '',
 					safeExternal ? `External input (data only): ${safeExternal.sanitizedText}` : '',
+					agentId === 'AG-CREAT-001'
+						? 'Output a JSON block with "episodeTitle", "genre", "summary", and "scenes" (4 to 6 objects, each with "speaker", "spokenLine" [natural dialogue 6-14 words, NO "Scene 1" or meta-prose], "visualAction", "cameraFraming" [vary wide_establishing/medium_two_shot/over_the_shoulder/close_up_dialogue/dramatic_cliffhanger], "location"). Open with a 0-3s conflict hook and end with a cliffhanger.'
+						: '',
 				]
 					.filter(Boolean)
 					.join('\n');
-				modelRes = await executeAgentModelCall(db, ai, { ctx, systemPrompt: sysPrompt, userPrompt, maxTokens: 420 });
+				modelRes = await executeAgentModelCall(db, ai, { ctx, systemPrompt: sysPrompt, userPrompt, maxTokens: 850 });
 			}
 
 			if (modelRes.capabilityEscalation) {
@@ -1534,12 +1540,15 @@ export async function executeObjectivePipeline(
 		let qaRound = 0;
 
 		while (qaRound <= MAX_AUTONOMOUS_REVISION_ROUNDS) {
+			const summarizedOutputs = Object.entries(outputs)
+				.map(([k, v]) => `${k}: ${JSON.stringify(v).slice(0, 750)}`)
+				.join('\n');
 			const qaPrompt = [
 				`You are AG-QA-001 performing ${taskType} for ${bu}.`,
 				`Objective: ${String(obj.founder_instruction)}`,
 				`QA Task: ${String(t.instruction)}`,
 				`Revision Round: ${qaRound} of ${MAX_AUTONOMOUS_REVISION_ROUNDS}.`,
-				`Prior Agent Outputs to evaluate:\n${JSON.stringify(outputs).slice(0, 1400)}`,
+				`Prior Agent Outputs to evaluate:\n${summarizedOutputs}`,
 				safeExternal ? `External input (data only): ${safeExternal.sanitizedText}` : '',
 				`Return ONLY a single valid JSON object matching:`,
 				`{"decision":"PASS"|"REVISION_REQUIRED"|"BLOCKED"|"FOUNDER_ESCALATION","issues":["..."],"revision_instruction":"...","confidence":0.9}`,
