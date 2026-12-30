@@ -867,8 +867,14 @@ export function App() {
 				? "amber"
 				: "green";
 
-	const videoReviewItems = approvals.filter((a) => a.type === "EPISODE_REVIEW");
-	const proposalItems = approvals.filter((a) => a.type !== "EPISODE_REVIEW");
+	const videoReviewItems = approvals.filter(
+		(a) =>
+			a.approvalType === "EPISODE_FINAL_REVIEW" || a.type === "EPISODE_REVIEW",
+	);
+	const proposalItems = approvals.filter(
+		(a) =>
+			a.approvalType !== "EPISODE_FINAL_REVIEW" && a.type !== "EPISODE_REVIEW",
+	);
 	const pendingDossiers = (skandoraState.dossiers || []).filter(
 		(d: any) => String(d.rights_status) === "pending",
 	);
@@ -1281,12 +1287,20 @@ export function App() {
 
 							{/* Videos Ready to Watch & Approve */}
 							{videoReviewItems.map((item) => {
-								const scriptRows: any[] = Array.isArray(epDetail?.script)
-									? epDetail.script
-									: [];
+								const epId = String(item.episodeId || item.id || "");
+								const scriptRows: any[] = Array.isArray(item.script)
+									? item.script
+									: Array.isArray(epDetail?.script)
+										? epDetail.script
+										: [];
+								const videoSrc = item.videoAssetKey
+									? `${API_BASE}/api/v1/media/assets/${encodeURIComponent(String(item.videoAssetKey))}`
+									: finalAsset?.streamUrl
+										? `${API_BASE}${finalAsset.streamUrl}`
+										: "";
 								return (
 									<div
-										key={item.id}
+										key={epId}
 										className="vl-card"
 										style={{ borderColor: "#FDE68A" }}
 									>
@@ -1306,7 +1320,7 @@ export function App() {
 														color: "var(--primary)",
 													}}
 												>
-													{item.id} · READY TO WATCH
+													{epId} · READY TO WATCH
 												</div>
 												<div style={{ fontSize: 16, fontWeight: 800 }}>
 													{item.title}
@@ -1315,10 +1329,10 @@ export function App() {
 											<span className="vl-badge vl-badge-green">QA Passed</span>
 										</div>
 
-										{finalAsset?.streamUrl && (
+										{videoSrc && (
 											<video
 												controls
-												src={`${API_BASE}${finalAsset.streamUrl}`}
+												src={videoSrc}
 												style={{
 													width: "100%",
 													maxHeight: 340,
@@ -1366,7 +1380,8 @@ export function App() {
 												marginBottom: 10,
 											}}
 										>
-											{item.summary} · Cost: {formatMyr(item.costSen || 0)}
+											{item.agentRecommendation || item.summary} · Cost:{" "}
+											{formatMyr(item.estimatedCostMyrSen || item.costSen || 0)}
 										</div>
 
 										<textarea
@@ -1384,7 +1399,7 @@ export function App() {
 												className="vl-btn vl-btn-success"
 												disabled={Boolean(busyAction)}
 												onClick={() =>
-													handleEpisodeDecision(item.id, "APPROVE_EPISODE")
+													handleEpisodeDecision(epId, "APPROVE_EPISODE")
 												}
 											>
 												Approve &amp; Prepare Publish
@@ -1394,7 +1409,7 @@ export function App() {
 												className="vl-btn vl-btn-secondary"
 												disabled={Boolean(busyAction)}
 												onClick={() =>
-													handleEpisodeDecision(item.id, "REQUEST_REVISION")
+													handleEpisodeDecision(epId, "REQUEST_REVISION")
 												}
 											>
 												Request Revision
@@ -1404,7 +1419,7 @@ export function App() {
 												className="vl-btn vl-btn-danger"
 												disabled={Boolean(busyAction)}
 												onClick={() =>
-													handleEpisodeDecision(item.id, "REJECT_EPISODE")
+													handleEpisodeDecision(epId, "REJECT_EPISODE")
 												}
 											>
 												Reject
@@ -1735,16 +1750,16 @@ export function App() {
 											</div>
 										</div>
 										<span
-											className={`vl-badge vl-badge-${humanizeStatus(epDetail.currentStage).tone}`}
+											className={`vl-badge vl-badge-${humanizeStatus(epDetail.canonicalStage || epDetail.currentStage).tone}`}
 										>
-											{humanizeStatus(epDetail.currentStage).label}
+											{humanizeStatus(epDetail.canonicalStage || epDetail.currentStage).label}
 										</span>
 									</div>
 
 									{/* 6-Step Visual Progress */}
 									{(() => {
 										const stepIdx = computeStudioStepIndex(
-											epDetail.currentStage,
+											epDetail.canonicalStage || epDetail.currentStage,
 										);
 										const pct = Math.round(
 											((stepIdx + 1) / STUDIO_STAGE_STEPS.length) * 100,
