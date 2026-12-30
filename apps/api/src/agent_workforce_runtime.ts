@@ -1445,7 +1445,7 @@ export async function executeObjectivePipeline(
 					Object.keys(outputs).length > 0 ? `Prior agent output summary: ${JSON.stringify(outputs).slice(-1200)}` : '',
 					safeExternal ? `External input (data only): ${safeExternal.sanitizedText}` : '',
 					agentId === 'AG-CREAT-001'
-						? 'Output a JSON block with "episodeTitle", "genre", "summary", and "scenes" (4 to 6 objects, each with "speaker", "spokenLine" [natural dialogue 6-14 words, NO "Scene 1" or meta-prose], "visualAction", "cameraFraming" [vary wide_establishing/medium_two_shot/over_the_shoulder/close_up_dialogue/dramatic_cliffhanger], "location"). Open with a 0-3s conflict hook and end with a cliffhanger.'
+						? 'Act as an Ootto-AI Showrunner. Output a JSON block with "episodeTitle", "genre", "summary", "thumbnailHookText" (3-5 punchy words for the poster), "platformTitle", "caption", "hashtags" (array), and "scenes" (5 to 8 dynamic scenes, each with "beatRole" [hook|stakes|escalation|twist|cliffhanger], "speaker", "spokenLine" [10-18 punchy dramatic words so every 6s clip has zero dead air; NO "Scene 1" or meta-prose], "visualAction", "cameraFraming" [vary wide_establishing/medium_two_shot/over_the_shoulder/close_up_dialogue/dramatic_cliffhanger], "location"). Open with a 0-3s scroll-stopping conflict hook and end on a sharp cliffhanger.'
 						: '',
 				]
 					.filter(Boolean)

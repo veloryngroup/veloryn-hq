@@ -738,6 +738,8 @@ export async function completeEpisodeAssemblyInD1(
 		titleCaptionEvidence?: string;
 		resolution?: string;
 		ffprobeVerified?: boolean;
+		thumbnailAssetKey?: string;
+		spokenCoverageRatio?: number;
 	}
 ) {
 	const now = new Date().toISOString();
@@ -849,7 +851,11 @@ export async function completeEpisodeAssemblyInD1(
 			params.audioPresent ? 1 : 0,
 			params.resolution || '1080x1920',
 			qa.score,
-			JSON.stringify(qa),
+			JSON.stringify({
+				...qa,
+				...(params.thumbnailAssetKey ? { thumbnailAssetKey: params.thumbnailAssetKey } : {}),
+				...(typeof params.spokenCoverageRatio === 'number' ? { spokenCoverageRatio: params.spokenCoverageRatio } : {}),
+			}),
 			totalCostUsd,
 			totalCostSen,
 			assetClassification,
@@ -1590,7 +1596,11 @@ export async function runMayurixAutonomousLoopTick(
 			} catch {
 				conceptScreenplay = [];
 			}
-			const maxShots = policy.targetEpisodeDurationSec >= 30 && conceptScreenplay.length >= 6 ? 6 : 4;
+			const maxAffordableShots = Math.max(4, Math.min(8, Math.floor(policy.maxSpendPerEpisodeSen / 108)));
+			const maxShots =
+				conceptScreenplay.length >= 4
+					? Math.min(maxAffordableShots, conceptScreenplay.length)
+					: Math.min(maxAffordableShots, 6);
 			const shotIds = Array.from({ length: maxShots }, (_, i) => `SH-${String(i + 1).padStart(2, '0')}`);
 			const activeScenes: DialogueScreenplayScene[] =
 				conceptScreenplay.length >= maxShots
@@ -1601,12 +1611,16 @@ export async function runMayurixAutonomousLoopTick(
 							speakerId: i % 2 === 0 ? 0 : 12,
 							spokenLine:
 								i === 0
-									? `Wait—something just moved inside ${String(nextConcept.title)}.`
+									? `Wait—why is ${String(nextConcept.title)} pulsing inside our locked server vault at midnight?!`
 									: i === 1
-										? 'Don’t touch it! The seal was broken an hour ago.'
+										? 'Don’t get closer! Someone broke the biometric seal twenty minutes before we arrived.'
 										: i === 2
-											? 'It knows my name. Why is it calling for me?'
-											: 'Because you were never supposed to survive the first timeline.',
+											? 'That’s impossible—only two people in the entire company have that clearance key.'
+											: i === 3
+												? 'Look at the security log. Your own brother signed in right before the alarm died.'
+												: i === 4
+													? 'He told me he was in Singapore tonight—so who is standing behind that door?'
+													: 'The vault is locking us in from the outside. We have thirty seconds to run.',
 							visualAction: `Character performs distinct dramatic beat ${i + 1}`,
 							cameraFraming: ['wide_establishing', 'medium_two_shot', 'close_up_dialogue', 'dramatic_cliffhanger'][i % 4]!,
 							location: ['Entry Corridor', 'Main Chamber', 'Control Pedestal', 'Portal Threshold'][i % 4]!,
@@ -1617,7 +1631,7 @@ export async function runMayurixAutonomousLoopTick(
 				{ stage: 'Strategy & Story', status: 'COMPLETED', owner: 'AG-STRAT-001' },
 				{ stage: 'Script & Direction', status: 'COMPLETED', owner: 'AG-CREAT-001' },
 				{ stage: 'Character & World Canon', status: 'COMPLETED', owner: 'AG-HIST-001' },
-				{ stage: 'Video Production (SH-01..SH-04)', status: 'IN_PROGRESS', owner: 'AG-PROD-001' },
+				{ stage: `Video Production (SH-01..${shotIds[shotIds.length - 1]})`, status: 'IN_PROGRESS', owner: 'AG-PROD-001' },
 			];
 			await db
 				.prepare(

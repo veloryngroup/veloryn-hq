@@ -1298,6 +1298,9 @@ export function App() {
 									: finalAsset?.streamUrl
 										? `${API_BASE}${finalAsset.streamUrl}`
 										: "";
+								const posterSrc = item.thumbnailAssetKey
+									? `${API_BASE}/api/v1/media/assets/${encodeURIComponent(String(item.thumbnailAssetKey))}`
+									: undefined;
 								return (
 									<div
 										key={epId}
@@ -1332,17 +1335,30 @@ export function App() {
 										{videoSrc && (
 											<video
 												controls
+												poster={posterSrc}
 												src={videoSrc}
 												style={{
 													width: "100%",
 													maxHeight: 340,
 													borderRadius: 10,
 													background: "#0F172A",
-													marginBottom: 12,
+													marginBottom: 8,
 												}}
 											>
 												<track kind="captions" label="English" />
 											</video>
+										)}
+										{posterSrc && (
+											<div style={{ marginBottom: 10 }}>
+												<a
+													href={posterSrc}
+													target="_blank"
+													rel="noopener noreferrer"
+													style={{ fontSize: 12, fontWeight: 600, color: "var(--primary)", textDecoration: "none" }}
+												>
+													Open Episode Poster Thumbnail ↗
+												</a>
+											</div>
 										)}
 
 										{scriptRows.length > 0 && (

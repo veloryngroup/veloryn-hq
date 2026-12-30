@@ -641,6 +641,7 @@ export async function getFounderOperatingConsoleSnapshot(
 					provider: 'fal / MiniMax H3 Max Turbo + FFmpeg + Piper TTS',
 					videoAssetKey: String(ep.final_asset_key),
 					videoSha256: String(ep.final_sha256),
+					thumbnailAssetKey: parsedQa?.thumbnailAssetKey ? String(parsedQa.thumbnailAssetKey) : null,
 					durationSec: Number(ep.duration_sec),
 					technicalQaStatus: String(ep.technical_qa_status),
 					finalQaScore: Number(ep.final_qa_score),

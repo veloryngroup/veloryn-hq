@@ -442,6 +442,8 @@ export default {
 					titleCaptionEvidence?: string;
 					resolution?: string;
 					ffprobeVerified?: boolean;
+					thumbnailAssetKey?: string;
+					spokenCoverageRatio?: number;
 				};
 				if (parsed.finalAssetKey && parsed.outputSha256) {
 					await completeEpisodeAssemblyInD1(env.DB as D1Database, {
@@ -457,6 +459,8 @@ export default {
 						titleCaptionEvidence: typeof parsed.titleCaptionEvidence === "string" ? parsed.titleCaptionEvidence : undefined,
 						resolution: parsed.resolution || "1080x1920",
 						ffprobeVerified: parsed.ffprobeVerified !== false,
+						thumbnailAssetKey: typeof parsed.thumbnailAssetKey === "string" ? parsed.thumbnailAssetKey : undefined,
+						spokenCoverageRatio: typeof parsed.spokenCoverageRatio === "number" ? parsed.spokenCoverageRatio : undefined,
 					});
 				}
 			}

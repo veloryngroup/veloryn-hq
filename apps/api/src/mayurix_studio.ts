@@ -1376,8 +1376,8 @@ export function validateDialogueScreenplay(scenes: DialogueScreenplayScene[]): {
 			errors.push(`META_PROSE_DETECTED_AT_${i + 1}`);
 		}
 		const wordCount = line.split(/\s+/).filter(Boolean).length;
-		if (wordCount > 22) {
-			errors.push(`SPOKEN_LINE_TOO_LONG_AT_${i + 1}: ${wordCount} words (max 22)`);
+		if (wordCount > 45) {
+			errors.push(`SPOKEN_LINE_TOO_LONG_AT_${i + 1}: ${wordCount} words (max 45)`);
 		}
 		if (seenLines.has(norm)) {
 			errors.push(`DUPLICATE_SPOKEN_LINE_AT_${i + 1}`);

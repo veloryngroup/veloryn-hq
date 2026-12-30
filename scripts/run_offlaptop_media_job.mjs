@@ -40,25 +40,33 @@ export function generateSuspenseAudioWav(durationSec, outputPath) {
 
   for (let i = 0; i < totalSamples; i++) {
     const t = i / sampleRate;
-    const fadeIn = Math.min(1, t / 1.5);
+    const fadeIn = Math.min(1, t / 1.2);
     const fadeOut = Math.min(1, Math.max(0, (durationSec - t) / 1.5));
     const env = fadeIn * fadeOut;
-    // Cinematic suspense drone (D2 73.42Hz + A2 110Hz + subtle shimmer 220Hz + slow pulse)
-    const pulse = 0.72 + 0.28 * Math.sin(2 * Math.PI * 0.45 * t);
+    // 4-bar cinematic drama chord progression (Dm -> Bb -> C -> Am) every 3 seconds
+    const bar = Math.floor(t / 3) % 4;
+    const roots = [73.42, 58.27, 65.41, 55.0]; // D2, Bb1, C2, A1
+    const fifths = [110.0, 87.31, 98.0, 82.41];
+    const thirds = [174.61, 146.83, 164.81, 130.81];
+    const f1 = roots[bar];
+    const f2 = fifths[bar];
+    const f3 = thirds[bar];
+    // Rhythmic tension pulse (120 BPM quarter-note feel)
+    const beatPhase = (t * 2.0) % 1;
+    const bassPulse = 0.65 + 0.35 * Math.exp(-beatPhase * 4.5);
+    const swell = 0.8 + 0.2 * Math.sin(2 * Math.PI * 0.25 * t);
     const lSample =
-      (0.45 * Math.sin(2 * Math.PI * 73.42 * t) +
-        0.30 * Math.sin(2 * Math.PI * 110.0 * t) +
-        0.15 * Math.sin(2 * Math.PI * 220.0 * t + 0.3)) *
-      pulse *
+      (0.42 * Math.sin(2 * Math.PI * f1 * t) * bassPulse +
+        0.28 * Math.sin(2 * Math.PI * f2 * t + 0.2) +
+        0.18 * Math.sin(2 * Math.PI * f3 * t + 0.5) * swell) *
       env *
-      0.38;
+      0.46;
     const rSample =
-      (0.45 * Math.sin(2 * Math.PI * 73.42 * t + 0.15) +
-        0.30 * Math.sin(2 * Math.PI * 110.0 * t + 0.4) +
-        0.15 * Math.sin(2 * Math.PI * 220.0 * t)) *
-      pulse *
+      (0.42 * Math.sin(2 * Math.PI * f1 * t + 0.12) * bassPulse +
+        0.28 * Math.sin(2 * Math.PI * f2 * t + 0.45) +
+        0.18 * Math.sin(2 * Math.PI * f3 * t + 0.1) * swell) *
       env *
-      0.38;
+      0.46;
     const offset = 44 + i * 4;
     buffer.writeInt16LE(Math.max(-32767, Math.min(32767, Math.round(lSample * 32767))), offset);
     buffer.writeInt16LE(Math.max(-32767, Math.min(32767, Math.round(rSample * 32767))), offset + 2);
@@ -131,13 +139,13 @@ export function assembleEpisodeOffLaptop({
       const events = [];
       if (i === 0 && cleanTitle) {
         const safeAssTitle = cleanTitle.replace(/[\r\n{}]/g, ' ');
-        events.push(`Dialogue: 0,0:00:00.00,0:00:03.20,Title,,0,0,0,,{\\an5\\pos(540,260)}${safeAssTitle}`);
+        events.push(`Dialogue: 0,0:00:00.00,0:00:02.80,Title,,0,0,0,,{\\an5\\pos(540,260)\\fscx108\\fscy108\\t(0,180,\\fscx100\\fscy100)}${safeAssTitle}`);
       }
       if (sceneLine) {
         const safeCaption = sceneLine.replace(/[\r\n{}]/g, ' ');
         const endSec = Math.max(1.0, durSec - 0.15).toFixed(2);
         const endFormatted = `0:00:${Number(endSec) < 10 ? '0' : ''}${endSec}`;
-        events.push(`Dialogue: 0,0:00:00.15,${endFormatted},Caption,,0,0,0,,{\\an2\\pos(540,1620)}${safeCaption}`);
+        events.push(`Dialogue: 0,0:00:00.12,${endFormatted},Caption,,0,0,0,,{\\an2\\pos(540,1620)\\fscx106\\fscy106\\t(0,120,\\fscx100\\fscy100)}${safeCaption}`);
       }
       const assContent = [
         '[Script Info]',
@@ -181,16 +189,17 @@ export function assembleEpisodeOffLaptop({
 
   let resolvedNarrationWav = '';
   let narrationEvidence = 'NONE';
+  let totalVoiceSec = 0;
   if (narrationWavPath) {
     const info = inspectWavFile(narrationWavPath);
     resolvedNarrationWav = narrationWavPath;
+    totalVoiceSec = Number(info.durationSec || 0);
     narrationEvidence = `Pre-synthesized narration WAV (${info.durationSec}s, ${info.sampleRate}Hz)`;
   } else if (cleanLines.length > 0) {
     const piper = new PiperTtsAdapter();
     try {
       const alignedInputs = [];
       const filterParts = [];
-      let totalVoiceSec = 0;
       let modelUsed = 'en_US-libritts_r-medium.onnx';
       for (let i = 0; i < cleanLines.length; i++) {
         const lineObj = cleanLines[i];
@@ -259,7 +268,7 @@ export function assembleEpisodeOffLaptop({
         '-i',
         suspenseWav,
         '-filter_complex',
-        '[1:a]aresample=44100,volume=1.0[narr];[2:a]aresample=44100,volume=0.18[bgm];[narr][bgm]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]',
+        '[1:a]aresample=44100,volume=1.0[narr];[2:a]aresample=44100,volume=0.24[bgm];[narr][bgm]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]',
         '-map',
         '0:v:0',
         '-map',
@@ -313,10 +322,62 @@ export function assembleEpisodeOffLaptop({
   const finalBytes = fs.readFileSync(outputPath);
   const sha256Digest = crypto.createHash('sha256').update(finalBytes).digest('hex');
 
+  // Generate Poster-Grade Episode Thumbnail (_THUMBNAIL.png) from Shot 1
+  let thumbnailPath = '';
+  let thumbnailAssetKey = '';
+  try {
+    const thumbFile = path.join(path.dirname(outputPath), `${episodeId}_THUMBNAIL.png`);
+    const thumbAss = path.join(workDir, `${episodeId}_thumb.ass`);
+    const safePosterTitle = (cleanTitle || episodeId).replace(/[\r\n{}]/g, ' ');
+    const thumbAssContent = [
+      '[Script Info]',
+      'ScriptType: v4.00+',
+      'PlayResX: 1080',
+      'PlayResY: 1920',
+      'WrapStyle: 1',
+      '[V4+ Styles]',
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: Poster,Arial,74,&H00FFFFFF,&H0000FFFF,&H00000000,&HC0000000,-1,0,0,0,100,100,1,0,3,4,2,2,60,60,220,1',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      `Dialogue: 0,0:00:00.00,0:00:05.00,Poster,,0,0,0,,{\\an2\\pos(540,1560)}${safePosterTitle}`,
+    ].join('\n');
+    fs.writeFileSync(thumbAss, thumbAssContent, 'utf8');
+    const escThumbAss = thumbAss.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-ss',
+        '1.0',
+        '-i',
+        normalizedShots[0] || shotFiles[0],
+        '-vframes',
+        '1',
+        '-vf',
+        `scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,ass='${escThumbAss}'`,
+        thumbFile,
+      ],
+      { stdio: 'pipe', shell: false }
+    );
+    if (fs.existsSync(thumbFile) && fs.statSync(thumbFile).size > 1000) {
+      thumbnailPath = thumbFile;
+      thumbnailAssetKey = path.basename(thumbFile);
+    }
+  } catch {
+    // Thumbnail generation is best-effort; never block episode assembly if draw/ass fails
+  }
+
+  const spokenCoverageRatio =
+    finalProbe.durationSec > 0 ? Number((totalVoiceSec / finalProbe.durationSec).toFixed(2)) : 0;
+
   return {
     episodeId,
     finalAssetKey: path.basename(outputPath),
     outputPath,
+    thumbnailPath,
+    thumbnailAssetKey,
+    spokenCoverageRatio,
     sha256Digest,
     byteSize: finalBytes.length,
     durationSec: Number(finalProbe.durationMs ? finalProbe.durationMs / 1000 : totalDuration),
@@ -476,6 +537,30 @@ async function main() {
         if (!upRes.ok) throw new Error(`Chunk upload ${idx} failed: HTTP ${upRes.status}`);
       }
 
+      if (assembled.thumbnailPath && assembled.thumbnailAssetKey && fs.existsSync(assembled.thumbnailPath)) {
+        const thumbBytes = fs.readFileSync(assembled.thumbnailPath);
+        const thumbSha = crypto.createHash('sha256').update(thumbBytes).digest('hex');
+        const thumbBody = JSON.stringify({
+          assetKey: assembled.thumbnailAssetKey,
+          episodeId,
+          shotId: 'THUMBNAIL',
+          mimeType: 'image/png',
+          byteLength: thumbBytes.length,
+          sha256: thumbSha,
+          chunkCount: 1,
+          chunkIndex: 0,
+          dataBase64: thumbBytes.toString('base64'),
+        });
+        await fetch(`${apiBase}${chunkPath}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...signHmacHeaders(callbackSecret, 'POST', chunkPath, assembled.thumbnailAssetKey, thumbBody),
+          },
+          body: thumbBody,
+        }).catch(() => null);
+      }
+
       payload = {
         jobId,
         businessUnitId,
@@ -483,6 +568,8 @@ async function main() {
         status: 'succeeded',
         outputUri: `/api/v1/media/assets/${assembled.finalAssetKey}`,
         finalAssetKey: assembled.finalAssetKey,
+        thumbnailAssetKey: assembled.thumbnailAssetKey || undefined,
+        spokenCoverageRatio: assembled.spokenCoverageRatio,
         outputSha256: assembled.sha256Digest,
         byteSize: assembled.byteSize,
         durationSec: assembled.durationSec,
